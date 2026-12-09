@@ -6,6 +6,65 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-09
+
+### Added
+- **Zero-dependency opt-in Vision Fallback & local offline OS OCR (`gateway/vision_bridge.py`, `files_read_image`, `/ui`)**: Addresses [#1](https://github.com/mingzi206-gh/GemBridge/issues/1) for text-only MCP hosts (such as Gemini Web) that strip standard MCP `ImageContent` blocks before model inference while keeping GemBridge strictly limited to `starlette` + `uvicorn` and zero API keys by default (`TASK_GATEWAY_VISION_PROVIDER=off`).
+  - **Opt-in Vision API fallback (`gemini` / `openai`)**: Pure Python `stdlib` HTTP client (`urllib.request`, redirects blocked so credentials never cross origins, API keys sent strictly in headers and auto-redacted globally via `GatewayContext.redact`). Supports Gemini REST API (`gemini-2.5-flash`, skipping `thought` parts) and any OpenAI-compatible vision endpoint (local Ollama / LM Studio without an API key, or cloud OpenAI-compatible APIs).
+  - **Zero-API-key offline OS OCR (`ocr=true` or `TASK_GATEWAY_VISION_PROVIDER=ocr`)**: Runs native `Windows.Media.Ocr` (Windows 10/11), Apple `Vision` `VNRecognizeTextRequest` (macOS), or `tesseract` (Linux) with `shell=False` and strict fail-open error handling.
+  - **Local Console `/ui` hot-reload controls**: Added an **Image vision fallback** panel and configuration dialog in `/ui` -> **Workspace** with quick templates (Ollama, LM Studio, Gemini API, OS offline OCR); API keys stay strictly in local `gateway.env` and are never echoed to `/ui`, `/_local/api/overview`, or audit logs.
+- **Stdlib pixel dimensions & anti-hallucination metadata (`file_ops.py`, `rest_routes.py`, `mcp_server.py`)**: Added fail-open `_parse_image_dimensions` for PNG, GIF (87a/89a), JPEG (SOF0–SOF15), and WebP (`VP8 `/`VP8L`/`VP8X`), returning `width`/`height` and a concise compatibility `note` alongside standard MCP `ImageContent` without touching Turn-0 `initialize.instructions`.
+- **Local MCP Hub media-only text summary fallback (`mcp_hub.py`)**: When a bridged `stdio` MCP tool (e.g., `chrome-devtools` or `playwright` screenshots) returns only `image`/`audio` blocks with no `text` block, `_sanitize_tool_result` prepends a compact `[GemBridge Hub]` text summary so text-only hosts never receive an empty result.
+- **Documentation & regression tests (`README.md`, `README_zh.md`, `tests/test_image_and_hub_media.py`)**: Documented Gemini Web's `ImageContent` limitation and all four workflows in English and Chinese; added 7 new unit/ASGI tests covering all image formats, malformed fail-open parsing, vision/OCR protocol behavior, redirect blocking, secret redaction, `/ui` hot-reload isolation, and Hub media fallback (82 unit tests + 39 E2E checks).
+
+## [0.9.4] - 2026-12-09
+
+### Fixed
+- **Fix `git diff` `exit_code=128` on dirty repositories (`exec_policy.py`)**: Removed broken `-c diff.external=` (which caused Git to attempt spawning an empty-string binary whenever files had diffs) and replaced it with native `--no-ext-diff --no-textconv` injected directly on `git diff`, `git show`, and `git log`.
+- **Restore `rg --no-ignore` / `--no-ignore-vcs` for build-artifact debugging (`exec_policy.py`)**: Re-allowed `--no-ignore` and `--no-ignore-vcs` so developers can search gitignored `dist/` / `build/` / `.next/` outputs while `-u`/`--unrestricted`, high-precedence `--iglob !` secret exclusions, dynamic `home_dir`/OS exclusions, and fail-closed `filter_rg_sensitive_output` remain enforced.
+- **Template exemptions & expanded modern source extensions (`security.py`)**: Exempted safe template files (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `*.example`/`*.sample`/`*.template`) and expanded `SAFE_SOURCE_CODE_EXTS` with modern languages/templates (`.dart`, `.astro`, `.zig`, `.lua`, `.ex`, `.exs`, `.sol`, `.tf`, `.hcl`, `.prisma`, `.mdx`, `.gd`, `.wgsl`, `.glsl`, etc.) while keeping real secrets and config stores strictly blocked.
+- **Zero-lag interactive REPL prompts & `wait_pattern` matching (`runtime_extras.py`)**: Added `:` to interactive prompt endings and enabled immediate flush when `wait_pattern` / `ready_pattern` matches non-secret `pending_tail` content.
+- **Priority-preserving `initialize.instructions` truncation (`mcp_server.py`)**: When a workspace has many mounts or Hub servers exceeding the `1,400`-char Turn-0 ceiling, low-priority verbose segments are trimmed first so `Power mode`, `NEVER run sleep`, `broad drive root`, handoff beacons, and external memory notices are never dropped.
+
+## [0.9.3] - 2026-12-09
+
+### Security
+- **Block `git grep -O` / `--open-files-in-pager` execution (`exec_policy.py`)**: Added `--open-files-in-pager` to `GIT_FORBIDDEN_LONG_FLAGS` and blocked any short flag containing `O` (`-O`, `-Oprog`, `-nOprog`) on `git grep`, preventing external program invocation in `readonly` and `standard` profiles.
+- **Fail-closed `rg` output filtering & format lock (`exec_policy.py`)**: Removed `-I`, `-0`, `--no-filename`, `--heading`, and `--json` from the `rg` flag allowlist, placed mandatory `--with-filename --no-heading --line-number --color=never` flags AFTER user flags, excluded custom `home_dir` relative to both `cwd` and `workspace_root`, and converted `filter_rg_sensitive_output` to strict fail-closed handling (including `-C`/`-A`/`-B` `path-lineno-text` context lines, NUL bytes, JSON paths, and parse errors).
+- **Runner write & `:ro` mount jails (`exec_policy.py`)**: Blocked `pytest --debug` and write-jailed `--cov-report` `:` target paths; enforced `for_write=True` on mutating `ruff format` (without `--check`/`--diff`) and `--fix`/`--fix-only`/`--unsafe-fixes`; jailed `mypy --custom-typeshed-dir` (read) and 7 `*-report` / `--export-types` flags (write); changed `cargo --target-dir` validation to `for_write=True`.
+
+### Fixed
+- **Append-only monotonic cursor in `PersistentProcessManager` (`runtime_extras.py`)**: Replaced in-place tail re-redaction with an uncommitted `pending_tail` line buffer (`stage_raw_output_locked` / `flush_pending_locked`) so early polls never leak partial split tokens and committed ring-buffer offsets stay strictly monotonic without dropping subsequent log lines.
+- **Safe `local_http_check` IPv6 fallback & bare timeout handling (`rest_routes.py`)**: Restricted `[::1]` fallback strictly to immediate connect-refused/unreachable errors (eliminating duplicate `POST`/`PUT`/`DELETE` replays on timeouts or connection resets) and mapped bare `(TimeoutError, socket.timeout)` to `502` instead of `400`.
+- **Smart `.venv` module probing (`exec_policy.py`)**: Added zero-subprocess `_venv_has_module` checks to `_resolve_project_python` so `pytest` / `ruff` / `mypy` skip project `.venv` directories that lack those tools and cleanly fall back to an interpreter/PATH binary that has them.
+- **CLI `--allow-broad-workspace` flag separation (`cli.py`)**: Split `--allow-broad-workspace` from `--allow-self-workspace` into an independent `dest` and propagated `TASK_GATEWAY_ALLOW_BROAD_ROOTS=1` into init, `gateway.env`, and gateway subprocesses.
+- **Broad-root checkpoint scoping & `SECURITY.md` alignment (`rest_routes.py`, `SECURITY.md`)**: Filtered `collab_board(action="resume", scope="project:<name>")` `recent_checkpoints` by project path segment on broad drive roots, and updated `SECURITY.md` to `0.9.x` support and `24 / 22 / 15` native MCP tool counts.
+- **Expanded regression tests**: Added 3 new regression groups (`test_16`, `test_17`, `test_18`) in `tests/test_v092_security_and_reliability_audit.py` (74 unit tests + 39 E2E checks).
+
+## [0.9.2] - 2026-12-09
+
+### Security
+- **Cross-chunk secret redaction & live cursor stability (`runtime_extras.py`, `jobs_store.py`)**: Re-redacts an overlapping tail window (`max(2048, len(chunk)+512)`) in place inside `PersistentProcessManager` ring buffers and applies 256-char lookbehind redaction on `read(cursor)` so credentials split across flush boundaries never remain in plaintext or leak via mid-buffer cursors; aligns live `jobs_store` flushes to newline/whitespace boundaries to eliminate mid-token leaks and `stdout_next_offset` shrinkage.
+- **Strict `session_sync` flag allowlist & `allow_abbrev=False` (`exec_policy.py`, `session_sync.py`)**: Disables `argparse` prefix abbreviation on root and all subparsers, enforces per-subcommand flag whitelists rejecting `--fi`/`--proj`/`--work` bypasses, and aligns `session_sync` sensitive-path isolation with `HOME_DIR` and OS protected directories.
+- **Read-only guard for `git reflog expire/delete` (`exec_policy.py`)**: Classifies `git reflog expire` and `git reflog delete` as mutating operations so they are blocked in `readonly` mode, `writes_paused` (`423`), and `:ro` mounts.
+- **Full `exec_tool(tool="rg")` parity with `files_search` (`exec_policy.py`, `rest_routes.py`, `jobs_store.py`)**: Removes `-u`, `--unrestricted`, `--no-ignore`, and `--no-ignore-vcs` from the `rg` flag allowlist, expands `_RG_DENY_IGLOBS` with dynamic `home_dir`/OS-dir exclusions, and post-filters `rg` output lines through `_is_sensitive_path`.
+- **Tighter sensitive file filtering (`security.py`)**: Removes `.txt` from `SAFE_SOURCE_CODE_EXTS` (keeping explicit exemptions for safe engineering manifests like `requirements*.txt` and `CMakeLists.txt`) and unconditionally blocks `*.jks`, `*.keystore`, `*.kdbx`, `*.cred`, `*.secret`, and `*.secrets` so `passwords.txt`, `my_secret_notes.txt`, `tokens.txt`, and `api_keys.txt` cannot bypass sensitive-file isolation.
+- **Expanded loopback control-port protection (`rest_routes.py`, `file_ops.py`)**: Blocks Node.js Inspector `9229`, `8765`, `8766`, and `19222`-`19229` in `local_http_check`, and removes `9222`/`9229` and all protected control ports from `workspace_spec(ports)` recommendations.
+
+### Fixed
+- **Broad-root activity scope & missing audit trails (`rest_routes.py`)**: Imported `memory_store` to fix silent `NameError` in `_derive_activity_scope`, resolved nested `.git` repo ancestors to `project:<repo>`, and wired `_record_auto_activity` into `files_move`, `files_delete`, and `checkpoints_restore`.
+- **Inline `files_patch(verify=...)` parsing (`verify_and_compact.py`)**: Preserved `go test/vet/build` and `cargo check/test/clippy/build` subcommands and stopped swallowing Windows backslash paths (e.g. `pytest tests\test_foo.py`).
+- **Windows process cleanup & ACL lock performance (`exec_policy.py`, `cli.py`, `task_gateway_ctl.py`, `config.py`, `mcp_discovery.py`)**: Added 5s timeout + fallback termination on all `taskkill` invocations and cached parent `(OI)(CI)(F)` owner-only directory inheritance to eliminate 10s+ `icacls` stalls under `McpHub._config_lock`.
+- **MCP Turn-0 instructions budget & Schema alignment (`mcp_server.py`)**: Compressed `_build_initialize_instructions` under a hard `1,400`-char ceiling so clients with a 1,500-char limit never truncate Power mode or anti-sleep guidance; added `max_symbols` to `files_search_batch` and aligned `collab_board` `ttl_hours` (`>=1`) / `ttl_sec` (`>=60`) minimums.
+- **Path hygiene, IPv6 loopback fallback & UI/CLI consistency (`security.py`, `rest_routes.py`, `runtime_extras.py`, `app.js`, `cli.py`)**: Blocked bare Windows drive `"D:"` and `@mount//foo`; enforced `reject_links=True` consistently on `files_read` and `files_read_batch`; added `TASK_GATEWAY_BUILTIN_MEMORY` to `ENV_UPSERT_ALLOWED_KEYS`; added automatic IPv6 `[::1]` fallback to `local_http_check` and `proc_manage(wait_port=...)`; updated `/ui` `buildHandoffPrompt()` when built-in memory is disabled and aligned CLI startup banner tool counts.
+- **New regression suite**: Added `tests/test_v092_security_and_reliability_audit.py` (expanding automated unit coverage to 71 tests + 39 E2E checks).
+
+## [0.9.1] - 2026-12-09
+
+### Changed
+- **Multi-client / multi-agent terminology alignment**: Updated MCP tool descriptions (`collab_board`), Turn-0 `initialize.instructions`, OAuth 2.1 consent labels/placeholders, `/ui` strings (`console.html`, `i18n.js`, `app.js`), and English/Chinese READMEs to consistently frame collaboration features around cross-client / multi-agent workflows (e.g. web architecture review to local CLI/IDE implementation) without changing any runtime behavior.
+- **Open-source non-affiliation notice**: Added explicit independent open-source project notices to `README.md` and `README_zh.md`.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
@@ -126,7 +185,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.4...v0.9.5
+[0.9.4]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...v0.9.4
+[0.9.3]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...v0.9.3
+[0.9.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...v0.9.2
+[0.9.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...v0.7.1

@@ -699,6 +699,16 @@ class CheckpointStore:
             }
 
 
+_PARTIAL_SECRET_TAIL_RE = re.compile(
+    r"(?:gh[pousr]_|sk-[A-Za-z0-9]|AIza|AKIA|xox[baprs]-|tskey-|pypi-|Bearer\s+\S|(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY)\s*[=:])",
+    re.IGNORECASE,
+)
+
+
+def _is_partial_secret_tail(text: str) -> bool:
+    return bool(text and _PARTIAL_SECRET_TAIL_RE.search(text))
+
+
 class _ManagedProcess:
     def __init__(
         self,
@@ -727,9 +737,12 @@ class _ManagedProcess:
         self.stdin_lock = threading.Lock()
         self.buf = ""
         self.base_offset = 0
+        self.pending_tail = ""
+        self.pending_updated_at = 0.0
         self.active_readers = 2
 
     def append_output_locked(self, chunk: str) -> None:
+        """Strictly append-only ring buffer write so cursor offsets stay monotonic and never drop chars."""
         if not chunk:
             return
         self.buf += chunk
@@ -738,6 +751,59 @@ class _ManagedProcess:
             self.buf = self.buf[drop:]
             self.base_offset += drop
         self.cond.notify_all()
+
+    def stage_raw_output_locked(self, raw_text: str, redact_fn: Callable[[str], str]) -> None:
+        """Buffer incomplete trailing lines until newline/whitespace boundary before redacting & committing."""
+        if not raw_text:
+            return
+        self.pending_tail += raw_text
+        self.pending_updated_at = time.monotonic()
+        last_nl = self.pending_tail.rfind("\n")
+        if last_nl >= 0:
+            head = self.pending_tail[: last_nl + 1]
+            self.pending_tail = self.pending_tail[last_nl + 1 :]
+            self.append_output_locked(redact_fn(head))
+            return
+        if len(self.pending_tail) > 4096:
+            last_ws = max(self.pending_tail.rfind(" "), self.pending_tail.rfind("\t"))
+            cut = (last_ws + 1) if last_ws > 0 else (len(self.pending_tail) - 512)
+            head = self.pending_tail[:cut]
+            self.pending_tail = self.pending_tail[cut:]
+            self.append_output_locked(redact_fn(head))
+            return
+        self.cond.notify_all()
+
+    def flush_pending_locked(
+        self,
+        redact_fn: Callable[[str], str],
+        *,
+        force: bool = False,
+        idle_sec: float = 0.15,
+        match_re: re.Pattern[str] | None = None,
+        local_start: int = 0,
+    ) -> None:
+        """Commit pending_tail on EOF/exit, safe wait_pattern hit, or idle timeout without leaking split secrets."""
+        if not self.pending_tail:
+            return
+        if not force:
+            if (
+                match_re is not None
+                and not _is_partial_secret_tail(self.pending_tail)
+                and match_re.search(self.buf[local_start:] + self.pending_tail)
+            ):
+                force = True
+        if not force:
+            eff_idle = idle_sec
+            # Hold open token-like tails slightly longer so split flushes can complete before commit.
+            if _is_partial_secret_tail(self.pending_tail) or not self.pending_tail.endswith(
+                (" ", "\t", ">", "?", "$", "#", ":")
+            ):
+                eff_idle = max(eff_idle, 0.28)
+            if (time.monotonic() - self.pending_updated_at) < eff_idle:
+                return
+        raw_tail = self.pending_tail
+        self.pending_tail = ""
+        self.append_output_locked(redact_fn(raw_tail))
 
     def refresh_status_locked(self) -> None:
         if self.status != "running":
@@ -838,16 +904,16 @@ class PersistentProcessManager:
                     combined = pending + decoded
                     emit, pending = self._split_clixml_pending(combined)
                     if emit:
-                        cleaned = self._redact_fn(self._clean_fn(emit))
+                        cleaned = self._clean_fn(emit)
                         if cleaned:
                             with mp.lock:
-                                mp.append_output_locked(cleaned)
+                                mp.stage_raw_output_locked(cleaned, self._redact_fn)
             tail = pending + decoder.decode(b"", final=True)
             if tail:
-                cleaned = self._redact_fn(self._clean_fn(tail))
+                cleaned = self._clean_fn(tail)
                 if cleaned:
                     with mp.lock:
-                        mp.append_output_locked(cleaned)
+                        mp.stage_raw_output_locked(cleaned, self._redact_fn)
         except Exception:
             pass
         finally:
@@ -858,6 +924,7 @@ class PersistentProcessManager:
             with mp.lock:
                 mp.active_readers -= 1
                 if mp.active_readers <= 0:
+                    mp.flush_pending_locked(self._redact_fn, force=True)
                     if mp.proc.poll() is None:
                         try:
                             mp.proc.wait(timeout=0.5)
@@ -868,11 +935,13 @@ class PersistentProcessManager:
 
     @staticmethod
     def _probe_loopback_port(port: int) -> bool:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return True
-        except OSError:
-            return False
+        for host in ("127.0.0.1", "::1"):
+            try:
+                with socket.create_connection((host, port), timeout=0.2):
+                    return True
+            except OSError:
+                continue
+        return False
 
     def start(
         self,
@@ -955,8 +1024,9 @@ class PersistentProcessManager:
             while True:
                 with mp.lock:
                     mp.refresh_status_locked()
-                    buf_snapshot = mp.buf
                     exited = mp.status != "running" and mp.active_readers <= 0
+                    mp.flush_pending_locked(self._redact_fn, force=exited, match_re=ready_re, local_start=0)
+                    buf_snapshot = mp.buf
                 # Run user regex outside mp.lock so reader threads are never blocked.
                 pat_ok = True if ready_re is None else bool(ready_re.search(buf_snapshot))
                 port_ok = True if port_int == 0 else self._probe_loopback_port(port_int)
@@ -974,6 +1044,7 @@ class PersistentProcessManager:
 
         with mp.lock:
             mp.refresh_status_locked()
+            mp.flush_pending_locked(self._redact_fn, force=(mp.status != "running" and mp.active_readers <= 0))
             raw_slice = mp.buf[:16000]
             initial_out = self._redact_fn(raw_slice)
             next_cursor = mp.base_offset + len(raw_slice)
@@ -1020,10 +1091,11 @@ class PersistentProcessManager:
             while True:
                 with mp.lock:
                     mp.refresh_status_locked()
+                    exited = mp.status != "running" and mp.active_readers <= 0
                     eff_start = max(cur, mp.base_offset)
                     local_start = eff_start - mp.base_offset
+                    mp.flush_pending_locked(self._redact_fn, force=exited, match_re=wait_re, local_start=local_start)
                     avail = mp.buf[local_start:]
-                    exited = mp.status != "running" and mp.active_readers <= 0
                     cur_end = mp.base_offset + len(mp.buf)
                 if wait_re is not None:
                     if wait_re.search(avail):
@@ -1039,19 +1111,32 @@ class PersistentProcessManager:
                     mp.refresh_status_locked()
                     if (mp.base_offset + len(mp.buf)) != cur_end or (mp.status != "running" and mp.active_readers <= 0):
                         continue
-                    mp.cond.wait(timeout=min(0.25, remaining))
+                    mp.cond.wait(timeout=min(0.15, remaining))
 
         with mp.lock:
             mp.refresh_status_locked()
+            mp.flush_pending_locked(self._redact_fn, force=(mp.status != "running" and mp.active_readers <= 0))
             eff_start = max(cur, mp.base_offset)
             dropped = max(0, mp.base_offset - cur)
             local_start = eff_start - mp.base_offset
             avail_all = mp.buf[local_start:]
             chunk = avail_all[:limit]
+            ctx_start = max(0, local_start - 256)
+            ctx_prefix = mp.buf[ctx_start:local_start]
             next_cursor = eff_start + len(chunk)
             has_more = next_cursor < (mp.base_offset + len(mp.buf))
             status = mp.status
             exit_code = mp.exit_code
+
+        if ctx_prefix:
+            combined_redacted = self._redact_fn(ctx_prefix + chunk)
+            prefix_redacted = self._redact_fn(ctx_prefix)
+            if combined_redacted.startswith(prefix_redacted):
+                safe_chunk = combined_redacted[len(prefix_redacted):]
+            else:
+                safe_chunk = self._redact_fn(chunk)
+        else:
+            safe_chunk = self._redact_fn(chunk)
 
         matched_pattern = bool(wait_re.search(avail_all)) if wait_re is not None else False
         return {
@@ -1062,7 +1147,7 @@ class PersistentProcessManager:
             "cwd": mp.display_cwd,
             "status": status,
             "exit_code": exit_code,
-            "output": self._redact_fn(chunk),
+            "output": safe_chunk,
             "cursor": eff_start,
             "next_cursor": next_cursor,
             "has_more": has_more,

@@ -301,6 +301,15 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
         sub = args[idx]
         if sub not in ("status", "diff", "log", "show", "rev-parse", "ls-files", "branch", "blame", "grep", "reflog"):
             return False
+        if sub == "reflog":
+            for tok in args[idx + 1 :]:
+                if tok == "--":
+                    break
+                if tok.startswith("-"):
+                    continue
+                if tok.lower() in ("expire", "delete"):
+                    return False
+                break
         if sub == "branch":
             mutating_branch_flags = {
                 "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
@@ -369,6 +378,7 @@ GIT_FORBIDDEN_LONG_FLAGS = (
     "--file",
     "--template",
     "--separate-git-dir",
+    "--open-files-in-pager",
 )
 GIT_VALUE_SKIP_BY_SUBCMD: dict[str, set[str]] = {
     "commit": {"-m", "--message"},
@@ -408,7 +418,28 @@ def _build_rg_deny_iglobs() -> list[str]:
     flags: list[str] = []
     for d in sorted(DENIED_DIR_NAMES | {"node_modules"}):
         flags.extend(["--iglob", f"!**/{d}/**", "--iglob", f"!{d}/**", "--iglob", f"!**/{d}"])
-    for pat in (*DENIED_NAME_GLOBS, *SECRET_CONFIG_GLOBS, "mcp_config.json", ".git-credentials"):
+    extra_secret_globs = (
+        "*.properties",
+        "*.jks",
+        "*.keystore",
+        "*.kdbx",
+        "*.cred",
+        "*.secret",
+        "*.secrets",
+        "*secret*.txt",
+        "*secret*.bak",
+        "*secret*.csv",
+        "*credential*.txt",
+        "*credential*.bak",
+        "*credential*.csv",
+        "*password*.txt",
+        "*password*.bak",
+        "*password*.csv",
+        "passwords.*",
+        "tokens.txt",
+        "api_keys.txt",
+    )
+    for pat in (*DENIED_NAME_GLOBS, *SECRET_CONFIG_GLOBS, *extra_secret_globs, "mcp_config.json", ".git-credentials"):
         if pat == ".git":
             continue
         flags.extend(["--iglob", f"!{pat}"])
@@ -417,7 +448,7 @@ def _build_rg_deny_iglobs() -> list[str]:
 
 _RG_DENY_IGLOBS = _build_rg_deny_iglobs()
 
-_RG_BOOL_SHORT = frozenset("incvlsSwFoHIuUPaq0xbN")
+_RG_BOOL_SHORT = frozenset("incvlsSwFoHUPaqxbN")
 _RG_VAL_SHORT = frozenset("CABgtTemM")
 _RG_BOOL_LONG = frozenset(
     {
@@ -439,18 +470,14 @@ _RG_BOOL_LONG = frozenset(
         "--hidden",
         "--no-ignore",
         "--no-ignore-vcs",
-        "--unrestricted",
         "--multiline",
         "--multiline-dotall",
         "--pcre2",
-        "--json",
         "--vimgrep",
         "--stats",
         "--quiet",
         "--with-filename",
-        "--no-filename",
         "--no-heading",
-        "--heading",
         "--text",
         "--trim",
         "--passthru",
@@ -673,8 +700,6 @@ def _build_git_argv(
             "core.pager=cat",
             "-c",
             "protocol.ext.allow=never",
-            "-c",
-            "diff.external=",
             *rest,
         ], effective_cwd, active_root
 
@@ -736,6 +761,11 @@ def _build_git_argv(
                 if subcmd == "grep" and a.startswith("-e") and len(a) > 2:
                     continue
                 short_chars = a[1:]
+                if subcmd == "grep" and "O" in short_chars:
+                    raise GatewayPermissionError(
+                        f"git grep pager execution flag not allowed: {a}",
+                        hint="Flags -O and --open-files-in-pager can launch external programs and are blocked.",
+                    )
                 if any(ch in short_chars for ch in ("f", "F", "D", "B")):
                     raise GatewayPermissionError(
                         f"git flag not allowed: {a}",
@@ -870,6 +900,9 @@ def _build_git_argv(
             else:
                 rest = [*rest, *GIT_SENSITIVE_ADD_EXCLUDES]
 
+    if subcmd in ("diff", "show", "log"):
+        rest = [subcmd, "--no-ext-diff", "--no-textconv", *rest[1:]]
+
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
     return [
         git_bin,
@@ -880,8 +913,6 @@ def _build_git_argv(
         "core.pager=cat",
         "-c",
         "protocol.ext.allow=never",
-        "-c",
-        "diff.external=",
         *rest,
     ], effective_cwd, active_root
 
@@ -931,7 +962,7 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
             else:
                 raise GatewayPermissionError(
                     f"rg flag not allowed: {a}",
-                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, --no-ignore, -n, -C, -e).",
+                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, --no-ignore, -n, -C, -e); -u/--unrestricted/--pre/-I/--json are blocked.",
                 )
         elif a.startswith("-") and len(a) > 1:
             chars = a[1:]
@@ -976,20 +1007,110 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
         resolved_p, _ = _resolve_relative_to_cwd(ctx, p, cwd_resolved, for_write=False, must_exist=True)
         validated_paths.append(str(resolved_p))
 
+    dynamic_deny: list[str] = []
+    home_res = ctx.home_dir.resolve(strict=False)
+    for anc in (cwd_resolved.resolve(strict=False), ctx.get_workspace_root().resolve(strict=False)):
+        try:
+            rel_home = home_res.relative_to(anc)
+            rel_home_p = rel_home.as_posix().strip("/")
+            if rel_home_p and rel_home_p != ".":
+                dynamic_deny.extend(["--iglob", f"!{rel_home_p}/**", "--iglob", f"!{rel_home_p}", "--iglob", f"!**/{rel_home_p}/**"])
+        except ValueError:
+            pass
+    if home_res.name and home_res.name not in (".", ".."):
+        dynamic_deny.extend(
+            [
+                "--iglob",
+                f"!**/{home_res.name}/gateway.env",
+                "--iglob",
+                f"!**/{home_res.name}/task_gateway.env",
+            ]
+        )
+    if cfg.is_broad_root_dir(cwd_resolved) or cwd_resolved == cwd_resolved.parent:
+        sys_dirs = cfg._OS_TOP_SYSTEM_DIRS_WIN if os.name == "nt" else cfg._OS_TOP_SYSTEM_DIRS_POSIX
+        for sd in sorted(sys_dirs):
+            dynamic_deny.extend(["--iglob", f"!{sd}/**", "--iglob", f"!{sd}"])
+
+    # Place mandatory format flags AFTER user validated_flags so output structure can never be overridden.
     cmd = [
         _resolve_rg_exec(ctx),
-        "--no-heading",
-        "--line-number",
         "--max-columns=2048",
         "--max-columns-preview",
         *validated_flags,
+        "--with-filename",
+        "--no-heading",
+        "--line-number",
+        "--color=never",
         *_RG_DENY_IGLOBS,
+        *dynamic_deny,
         "--",
     ]
     if pattern_arg is not None:
         cmd.append(pattern_arg)
     cmd.extend(validated_paths)
     return cmd
+
+
+_RG_MATCH_OR_CTX_RE = re.compile(r"^((?:[A-Za-z]:)?[^\r\n]+?)([:\-])(\d+)\2")
+_RG_COUNT_LINE_RE = re.compile(r"^((?:[A-Za-z]:)?[^:\r\n]+):(\d+)$")
+_RG_COLON_PATH_RE = re.compile(r"^((?:[A-Za-z]:)?[^:\r\n]+):")
+
+
+def filter_rg_sensitive_output(ctx: GatewayContext, cwd_resolved: Path, stdout_text: str) -> str:
+    """Fail-closed post-filter for exec_tool/job_submit rg output (handles match, -C context, count, and --files lines)."""
+    if not stdout_text:
+        return stdout_text
+    kept: list[str] = []
+    base_ws = ctx.get_workspace_root()
+    for line in stdout_text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if not stripped or stripped == "--":
+            kept.append(line)
+            continue
+        if "\x00" in stripped:
+            # Fail-closed on NUL-delimited lines.
+            continue
+        raw_path = ""
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                obj = json.loads(stripped)
+                raw_path = str(((obj.get("data") or {}).get("path") or {}).get("text") or "")
+            except Exception:
+                continue
+            if not raw_path:
+                continue
+        else:
+            m_mc = _RG_MATCH_OR_CTX_RE.match(stripped)
+            if m_mc:
+                raw_path = m_mc.group(1)
+            else:
+                m_cnt = _RG_COUNT_LINE_RE.match(stripped)
+                if m_cnt:
+                    raw_path = m_cnt.group(1)
+                else:
+                    m_col = _RG_COLON_PATH_RE.match(stripped)
+                    if m_col:
+                        raw_path = m_col.group(1)
+                    else:
+                        raw_path = stripped
+        if not raw_path or any(ch in raw_path for ch in ("\x00", '"', "{", "}")):
+            continue
+        try:
+            cand = Path(raw_path)
+            if not cand.is_absolute():
+                cand = cwd_resolved / cand
+            resolved = cand.resolve(strict=False)
+            try:
+                rel_p = resolved.relative_to(base_ws).as_posix()
+            except ValueError:
+                rel_p = raw_path.replace("\\", "/")
+            if _is_sensitive_path(ctx, resolved, rel_p):
+                continue
+        except Exception:
+            # Fail-closed: never leak lines whose path cannot be safely parsed/verified.
+            continue
+        kept.append(line)
+    return "".join(kept)
 
 
 def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
@@ -1003,6 +1124,7 @@ def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path,
         "--cov-config",
         "--html",
         "--self-contained-html",
+        "--debug",
     )
     jailed_read_flags = ("-c", "--config-file", "--rootdir")
     jailed_write_flags = ("--junitxml", "--junit-xml")
@@ -1018,7 +1140,6 @@ def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path,
         "-n",
         "--dist",
         "--cov",
-        "--cov-report",
         "--timeout",
         "--color",
         "--verbosity",
@@ -1086,6 +1207,22 @@ def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path,
         if matched_jailed:
             continue
 
+        if low == "--cov-report" or low.startswith("--cov-report="):
+            if low == "--cov-report":
+                if idx + 1 >= len(args):
+                    raise ValueError("pytest flag --cov-report requires a value")
+                cov_val = args[idx + 1]
+                step_cov = 2
+            else:
+                cov_val = a.split("=", 1)[1]
+                step_cov = 1
+            if ":" in cov_val:
+                cov_target = cov_val.split(":", 1)[1].strip()
+                if cov_target:
+                    _resolve_relative_to_cwd(ctx, cov_target, cwd_resolved, for_write=True, must_exist=False)
+            idx += step_cov
+            continue
+
         if a in value_skip:
             idx += 2
             continue
@@ -1130,6 +1267,12 @@ def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
             "--select", "--ignore", "--extend-select", "--target-version",
             "--line-length", "--output-format", "--exclude", "--stdin-filename",
         }
+        ruff_sub = args[1] if (len(args) > 1 and not args[1].startswith("-")) else ""
+        ruff_flags_low = {tok.lower().split("=", 1)[0] for tok in args[1:] if tok.startswith("-")}
+        ruff_mutating = (
+            (ruff_sub == "format" and "--check" not in ruff_flags_low and "--diff" not in ruff_flags_low)
+            or bool(ruff_flags_low & {"--fix", "--fix-only", "--unsafe-fixes"})
+        )
         idx = 1
         while idx < len(args):
             a = args[idx]
@@ -1160,20 +1303,22 @@ def _build_python_check_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
             if idx == 1 and a in ("check", "format", "rule", "linter", "version"):
                 idx += 1
                 continue
-            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=ruff_mutating, must_exist=False)
             idx += 1
         ruff_bin = cfg.find_executable_safe(("ruff.exe", "ruff") if os.name == "nt" else ("ruff",), exclude_dirs=(ws,))
         return [ruff_bin, *args[1:]] if ruff_bin else [py_exe, "-m", "ruff", *args[1:]]
 
     if sub == "mypy":
-        jailed_read = ("--config-file",)
+        jailed_read = ("--config-file", "--custom-typeshed-dir")
         jailed_write = (
             "--cache-dir", "--html-report", "--xml-report", "--junit-xml",
             "--txt-report", "--cobertura-xml-report", "--linecount-report",
+            "--export-types", "--any-exprs-report", "--linecoverage-report",
+            "--lineprecision-report", "--old-html-report", "--xslt-html-report", "--xslt-txt-report",
         )
         val_skip = {
             "--python-version", "--platform", "--exclude", "--package", "-p",
-            "--module", "-m", "--follow-imports", "--custom-typeshed-dir",
+            "--module", "-m", "--follow-imports",
         }
         idx = 1
         while idx < len(args):
@@ -1514,16 +1659,17 @@ def _build_cargo_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) 
                 )
         matched_j = False
         for fl in jailed:
+            for_w = fl == "--target-dir"
             must_ex = fl == "--manifest-path"
             if a == fl:
                 if idx + 1 >= len(args):
                     raise ValueError(f"cargo flag {a} requires a path")
-                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=False, must_exist=must_ex)
+                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=must_ex)
                 idx += 2
                 matched_j = True
                 break
             if a.startswith(fl + "="):
-                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=False, must_exist=must_ex)
+                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=must_ex)
                 idx += 1
                 matched_j = True
                 break
@@ -1541,34 +1687,72 @@ def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
             "session_sync subcommand not allowed",
             hint="Allowed session_sync subcommands: list, resume, report, start, finish, render.",
         )
+    subcmd = args[0]
+    _ss_bool_flags: dict[str, set[str]] = {
+        "start": set(),
+        "resume": {"--latest", "--brief", "--json"},
+        "report": {"--stdin"},
+        "finish": {"--stdin"},
+        "list": {"--json"},
+        "render": set(),
+    }
+    _ss_val_flags: dict[str, set[str]] = {
+        "start": {"--project", "--branch", "--worktree", "--actor"},
+        "resume": {"--actor"},
+        "report": {"--file", "--next", "--blockers", "--findings", "--project", "--branch", "--worktree", "--actor"},
+        "finish": {"--file", "--actor"},
+        "list": {"--status"},
+        "render": set(),
+    }
+    allowed_bool = _ss_bool_flags[subcmd]
+    allowed_val = _ss_val_flags[subcmd]
+
     idx = 1
+    after_dashdash = False
     while idx < len(args):
         a = args[idx]
-        for fl in ("--file", "--project", "--worktree"):
-            val: str | None = None
-            step = 1
-            if a == fl:
+        if after_dashdash:
+            idx += 1
+            continue
+        if a == "--":
+            after_dashdash = True
+            idx += 1
+            continue
+        if a.startswith("-"):
+            if "=" in a:
+                fl, val = a.split("=", 1)
+                if fl not in allowed_val:
+                    raise GatewayPermissionError(
+                        f"session_sync flag not allowed for '{subcmd}': {fl}",
+                        hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
+                    )
+                step = 1
+            elif a in allowed_bool:
+                idx += 1
+                continue
+            elif a in allowed_val:
+                fl = a
                 if idx + 1 >= len(args):
                     raise ValueError(f"session_sync flag {fl} requires a value")
                 val = args[idx + 1]
                 step = 2
-            elif a.startswith(fl + "="):
-                val = a.split("=", 1)[1]
-                step = 1
-            if val is not None:
-                if fl == "--file":
-                    p_res, _ = _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=True)
-                    if not p_res.is_file():
-                        raise ValueError(f"session_sync --file is not a regular file: {val}")
-                    if p_res.stat().st_size > ctx.max_session_file_bytes:
-                        raise GatewayPermissionError(
-                            f"session_sync --file exceeds 32 KiB limit: {val}",
-                            hint="Pass summaries directly in args (up to 8192 chars) or use a file <= 32 KiB inside WORKSPACE_ROOT.",
-                        )
-                elif val.strip():
-                    _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=False)
-                idx += step
-                break
+            else:
+                raise GatewayPermissionError(
+                    f"session_sync flag not allowed for '{subcmd}': {a}",
+                    hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
+                )
+            if fl == "--file":
+                p_res, _ = _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=True)
+                if not p_res.is_file():
+                    raise ValueError(f"session_sync --file is not a regular file: {val}")
+                if p_res.stat().st_size > ctx.max_session_file_bytes:
+                    raise GatewayPermissionError(
+                        f"session_sync --file exceeds 32 KiB limit: {val}",
+                        hint="Pass summaries directly in args (up to 8192 chars) or use a file <= 32 KiB inside WORKSPACE_ROOT.",
+                    )
+            elif fl in ("--project", "--worktree") and val.strip():
+                _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=False)
+            idx += step
         else:
             idx += 1
     return [py_exe, str(ctx.script_dir / "session_sync.py"), *args]
@@ -1702,7 +1886,47 @@ def _build_shell_argv(ctx: GatewayContext, command: str, *, interactive_stdin: b
     return [sh_bin, "-c", command]
 
 
-def _resolve_project_python(cwd_resolved: Path, base_root: Path) -> str:
+def _venv_has_module(venv_dir: Path, required_module: str) -> bool:
+    """Zero-subprocess check whether a candidate .venv installs `required_module` (e.g. pytest/ruff/mypy)."""
+    mod = (required_module or "").strip().lower()
+    if not mod:
+        return True
+    bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    exe_names = (f"{mod}.exe", mod) if os.name == "nt" else (mod,)
+    for en in exe_names:
+        try:
+            if (bin_dir / en).is_file():
+                return True
+        except OSError:
+            pass
+    site_dirs: list[Path] = []
+    if os.name == "nt":
+        sp = venv_dir / "Lib" / "site-packages"
+        if sp.is_dir():
+            site_dirs.append(sp)
+    else:
+        lib_dir = venv_dir / "lib"
+        if lib_dir.is_dir():
+            try:
+                for sub in lib_dir.iterdir():
+                    if sub.is_dir() and sub.name.startswith("python"):
+                        sp = sub / "site-packages"
+                        if sp.is_dir():
+                            site_dirs.append(sp)
+            except OSError:
+                pass
+    for sp in site_dirs:
+        try:
+            if (sp / mod).is_dir() or (sp / f"{mod}.py").is_file():
+                return True
+            if any(sp.glob(f"{mod}-*.dist-info")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_project_python(cwd_resolved: Path, base_root: Path, *, required_module: str = "") -> str:
     """Walk upward from cwd_resolved to base_root looking for a local .venv/venv Python interpreter."""
     try:
         root_res = base_root.resolve(strict=False)
@@ -1730,6 +1954,8 @@ def _resolve_project_python(cwd_resolved: Path, base_root: Path) -> str:
                 cand = venv_dir / rel_py
                 try:
                     if cand.is_file() and cand.stat().st_size > 0 and (os.name == "nt" or os.access(cand, os.X_OK)):
+                        if required_module and not _venv_has_module(venv_dir, required_module):
+                            continue
                         return str(cand)
                 except OSError:
                     continue
@@ -1779,10 +2005,18 @@ def _build_allowlisted_argv(
     if tool == "rg":
         return _build_rg_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
     if tool == "pytest":
-        proj_py = _resolve_project_python(cwd_resolved, eff_root)
-        return _build_pytest_argv(ctx, args, cwd_resolved, proj_py), cwd_resolved, eff_root
+        proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module="pytest")
+        argv_pt = _build_pytest_argv(ctx, args, cwd_resolved, proj_py)
+        if proj_py == sys.executable:
+            import importlib.util
+            if importlib.util.find_spec("pytest") is None:
+                pt_bin = cfg.find_executable_safe(("pytest.exe", "pytest") if os.name == "nt" else ("pytest",), exclude_dirs=(eff_root,))
+                if pt_bin:
+                    argv_pt = [pt_bin, *argv_pt[3:]]
+        return argv_pt, cwd_resolved, eff_root
     if tool == "python_check":
-        proj_py = _resolve_project_python(cwd_resolved, eff_root)
+        req_mod = args[0] if (args and args[0] in ("ruff", "mypy")) else ""
+        proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module=req_mod)
         return _build_python_check_argv(ctx, args, cwd_resolved, proj_py), cwd_resolved, eff_root
     if tool in ("npm_test", "bun_test"):
         return _build_npm_bun_argv(ctx, tool, args, cwd_resolved), cwd_resolved, eff_root
@@ -1808,11 +2042,20 @@ def _kill_proc_tree(pid: int) -> None:
     if pid <= 0:
         return
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
     else:
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)

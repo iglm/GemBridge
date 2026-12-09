@@ -79,7 +79,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.0")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.5")
 
 SSE_MAX_GLOBAL_STREAMS = 8
 SSE_MAX_SESSION_STREAMS = 2
@@ -337,6 +337,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "path": {"type": "string", "default": ".", "description": "Relative directory or file inside workspace or '@mount/...' (default '.')."},
                             "glob": {"type": "string", "default": "", "description": "Optional filename/path glob filter for type='search'."},
                             "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
+                            "max_symbols": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 500,
+                                "default": 200,
+                                "description": "Optional max symbols for type='outline'.",
+                            },
                             "case_sensitive": {"type": "boolean", "description": "Optional case-sensitivity toggle for type='search'."},
                             "output_mode": {
                                 "type": "string",
@@ -429,11 +436,14 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_image",
-        "description": "Read a PNG, JPEG, WebP, or GIF image inside the workspace (<=4 MiB, magic-byte verified) and return it as native multimodal MCP image content so vision models can inspect UI screenshots, diagrams, and rendered frames.",
+        "description": "Read a PNG, JPEG, WebP, or GIF image inside the workspace or @mount (<=4 MiB, magic-byte verified) and return it as native multimodal MCP image content plus pixel dimensions. Supports optional local offline OS OCR (`ocr=true`, zero API key) and opt-in server-side vision description (`question` / `describe`) when configured in /ui for text-only MCP hosts such as Gemini Web.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative image file path inside workspace (.png, .jpg, .jpeg, .webp, .gif)."},
+                "path": {"type": "string", "description": "Relative image file path inside workspace or '@mount/...' (.png, .jpg, .jpeg, .webp, .gif)."},
+                "question": {"type": "string", "description": "Optional specific visual question for the configured server-side vision fallback backend (e.g. 'Read the error dialog and describe button layout')."},
+                "describe": {"type": "boolean", "description": "Optional override to force (true) or skip (false) the configured server-side vision fallback backend."},
+                "ocr": {"type": "boolean", "default": False, "description": "Set true to extract visible text locally using built-in offline OS OCR (Windows.Media.Ocr / macOS Vision / tesseract) with zero API key."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -764,7 +774,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "worktree_path": {"type": "string", "description": "Optional worktree path metadata (for post or claim_lease)."},
                 "branch": {"type": "string", "description": "Optional git branch name (for action='post')."},
-                "ttl_hours": {"type": "number", "minimum": 0.1, "maximum": 720, "description": "Optional post expiry TTL in hours (for action='post')."},
+                "ttl_hours": {"type": "number", "minimum": 1, "maximum": 720, "description": "Optional post expiry TTL in hours (for action='post')."},
                 "since_seq": {"type": "integer", "minimum": 0, "description": "Return posts with seq > since_seq (for action='read')."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "Max posts/threads to return."},
                 "paths": {
@@ -772,7 +782,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Relative workspace paths or directory prefixes (for claim_lease or release_lease).",
                 },
-                "ttl_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "Advisory lease TTL in seconds (for action='claim_lease')."},
+                "ttl_sec": {"type": "integer", "minimum": 60, "maximum": 3600, "default": 600, "description": "Advisory lease TTL in seconds (for action='claim_lease')."},
                 "note": {"type": "string", "description": "Optional lease reason/note (for action='claim_lease')."},
                 "takeover": {"type": "boolean", "default": False, "description": "Explicitly take over an existing advisory lease (for action='claim_lease')."},
                 "lease_id": {"type": "string", "description": "Specific lease ID to release (for action='release_lease')."},
@@ -1284,12 +1294,51 @@ def build_mcp_and_oauth_routes(
             if not is_err and isinstance(data.get("data_base64"), str):
                 b64 = data["data_base64"]
                 mime = str(data.get("mime_type") or "image/png")
-                meta = {
+                meta: dict[str, Any] = {
                     "ok": True,
                     "path": data.get("path"),
                     "mime_type": mime,
                     "bytes": data.get("bytes"),
                 }
+                w = data.get("width")
+                h = data.get("height")
+                if (
+                    isinstance(w, int)
+                    and not isinstance(w, bool)
+                    and w > 0
+                    and isinstance(h, int)
+                    and not isinstance(h, bool)
+                    and h > 0
+                ):
+                    meta["width"] = w
+                    meta["height"] = h
+                for extra_k in (
+                    "vision_provider",
+                    "vision_model",
+                    "vision_description",
+                    "ocr_engine",
+                    "ocr_text",
+                    "vision_error",
+                ):
+                    if extra_k in data and data[extra_k] is not None:
+                        meta[extra_k] = data[extra_k]
+                if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
+                    meta["note"] = (
+                        "Image attached as MCP ImageContent with server-side vision_description "
+                        "fallback for text-only MCP hosts."
+                    )
+                elif "ocr_text" in meta:
+                    meta["note"] = (
+                        "Image attached as MCP ImageContent with local offline ocr_text "
+                        "(visible text only; colors and layout are not analyzed)."
+                    )
+                else:
+                    meta["note"] = (
+                        "Image attached as MCP ImageContent. If your client drops image blocks "
+                        "(e.g. Gemini Web), do not guess visual details—call again with ocr=true "
+                        "for offline text extraction, configure Vision Fallback in /ui, or ask the "
+                        "user to paste the image directly."
+                    )
                 return {
                     "content": [
                         {"type": "text", "text": _compact_json(meta)},
@@ -1718,15 +1767,12 @@ def build_mcp_and_oauth_routes(
         if hub_text:
             parts.append(hub_text)
             parts.append(
-                "All bridged MCP Hub calls (both direct tools and mcp_hub_call) auto-promote to background hub_* jobs if they exceed 40s without cancelling the child call; "
-                "poll via job_status(job_id, wait_sec=25) or pass wait_sec=0 to mcp_hub_call for immediate async submission."
+                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=25) or pass wait_sec=0 to mcp_hub_call."
             )
 
         spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
         parts.append(
-            f"Web-speed discipline: orient in 1 call via workspace_spec(include={spec_includes}); "
-            "batch searches/globs/outlines with files_search_batch (1-8 queries) and reads with files_read_batch (up to 10 slices / 2000 lines); "
-            "use files_outline before reading large files and files_read_image for visuals."
+            f"Orient in 1 call via workspace_spec(include={spec_includes}); batch via files_search_batch / files_read_batch; use files_outline for large files."
         )
         ext_mem_raw = st.get("external_memory_servers")
         ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
@@ -1734,23 +1780,22 @@ def build_mcp_and_oauth_routes(
         if eff_builtin_memory:
             if ext_mem:
                 parts.append(
-                    f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal/cross-project memory there and use memory_manage only for repo-shared rules, or disable built-in memory in /ui). "
-                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before handing off between clients/sessions or after multi-agent reviews."
+                    f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal memory there or disable built-in memory in /ui). "
+                    "Use collab_board quietly for handoffs/reviews."
                 )
             else:
                 parts.append(
-                    "Use memory_manage to persist durable, user-approved project rules, architecture decisions, and pitfalls across sessions and clients (not casual chat). "
-                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before handing off between clients/sessions or after multi-agent reviews; use advisory leases when editing concurrently."
+                    "Persist approved rules/decisions via memory_manage; use collab_board quietly for handoffs, reviews, and advisory leases."
                 )
         else:
             if ext_mem:
                 parts.append(
-                    f"Built-in memory_manage is disabled (delegated to external memory MCP: {ext_mem_label}). "
-                    "Use collab_board for cross-client handoffs, multi-agent findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
+                    f"Built-in memory disabled (delegated to external memory MCP: {ext_mem_label}). "
+                    "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
                 )
             else:
                 parts.append(
-                    "Use collab_board for cross-client handoffs, multi-agent findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
+                    "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
                 )
         beacon = st.get("handoff_beacon")
         if isinstance(beacon, dict):
@@ -1774,38 +1819,59 @@ def build_mcp_and_oauth_routes(
                     "if the user asks to continue prior work, call collab_board(action='resume') first."
                 )
         if eff_ro:
-            parts.append("Running in READ-ONLY audit mode (file writes, shell, and desktop handoff disabled).")
+            parts.append("READ-ONLY mode (writes/shell disabled).")
         else:
             parts.append(
-                "Edit with files_patch (single or atomic multi-file up to 20 files; pass verify='pytest ...' + optional rollback_on_fail=true to edit and test in 1 turn), "
-                "files_write (<=2 MiB), files_move, or files_delete; "
-                "roll back any edit atomically with checkpoints_manage(action='list'|'diff'|'restore'); "
-                "probe dev servers with local_http_check; run <=30s tools via exec_tool(compact=true) and long commands via job_submit(wait_sec=25, compact=true) + job_status(wait_sec=25, stdout_offset=...)."
+                "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
+                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit/job_status(wait_sec=25)."
             )
             if st.get("is_broad_workspace"):
-                if eff_builtin_memory:
-                    parts.append(
-                        "Workspace is a broad drive root; when calling memory_manage or collab_board with a project scope, ALWAYS pass an explicit 'project:<repo>' scope or 'project' param (never the bare drive root)."
-                    )
-                else:
-                    parts.append(
-                        "Workspace is a broad drive root; when calling collab_board with a project scope, ALWAYS pass an explicit 'project:<repo>' scope (never the bare drive root)."
-                    )
+                target_lbl = "memory_manage/collab_board" if eff_builtin_memory else "collab_board"
+                parts.append(
+                    f"Workspace is a broad drive root: pass explicit 'project:<repo>' scope to {target_lbl} (never bare drive)."
+                )
             if eff_shell:
                 parts.append(
-                    "Power mode enabled: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25), and proc_manage(wait_sec=25, wait_pattern=...) for dev servers/REPLs. "
-                    "NEVER run pure Start-Sleep/sleep commands; use built-in wait_sec/wait_pattern instead."
+                    "Power mode: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25), proc_manage(wait_sec=25, wait_pattern=...). "
+                    "NEVER run sleep; use wait_sec/wait_pattern."
                 )
                 d_clis = st.get("desktop_clis")
                 if isinstance(d_clis, list) and "agent-desktop" in d_clis:
-                    parts.append(
-                        "Local desktop GUI CLI on PATH: agent-desktop (invoke via shell_exec; on PowerShell quote '@ref' ids)."
-                    )
+                    parts.append("Desktop CLI on PATH: agent-desktop (quote '@ref' in PowerShell).")
             else:
-                parts.append("NEVER waste turns sleeping; use job_submit/job_status wait_sec (up to 25s).")
+                parts.append("NEVER run sleep; use job_submit/job_status wait_sec (<=25s).")
             if eff_desktop:
-                parts.append("Opt-in desktop_handoff is enabled.")
-        return " ".join(parts)
+                parts.append("desktop_handoff enabled.")
+
+        _MAX_INSTR_CHARS = 1400
+        joined = " ".join(parts)
+        if len(joined) > _MAX_INSTR_CHARS:
+            # Drop lower-priority verbose segments first (keeping identity, handoff beacon,
+            # external-memory notice, broad-root guardrail, and Power mode / anti-sleep intact).
+            def _seg_priority(seg: str, idx: int) -> int:
+                if idx == 0:
+                    return 0
+                if seg.startswith(("Power mode:", "NEVER run sleep", "READ-ONLY mode", "Workspace is a broad drive root")):
+                    return 0
+                if seg.startswith(("Active handoff available", "Recent local activity detected")):
+                    return 0
+                if "external memory" in seg.lower() or "auto-promote to background hub_* jobs" in seg:
+                    return 1
+                if seg.startswith(("Edit with files_patch", "Orient in 1 call")):
+                    return 2
+                return 3
+
+            indexed = list(enumerate(parts))
+            # Greedily keep highest-priority segments within budget, then restore original order.
+            selected_idxs: set[int] = set()
+            used = 0
+            for idx_s, seg in sorted(indexed, key=lambda pair: (_seg_priority(pair[1], pair[0]), pair[0])):
+                add = len(seg) + (1 if selected_idxs else 0)
+                if used + add <= _MAX_INSTR_CHARS:
+                    selected_idxs.add(idx_s)
+                    used += add
+            joined = " ".join(seg for idx_s, seg in indexed if idx_s in selected_idxs)[:_MAX_INSTR_CHARS]
+        return joined
 
     async def _handle_jsonrpc_message(
         orig_request: Request,
