@@ -45,3 +45,13 @@ memoria en `memory_bank` y se supervisa en `worker_panel`.
   genérica madura (candidata natural: mission_queue + memory_bank +
   worker_panel como sistema de obreros verificables), con pruebas,
   ejemplo mínimo y sin datos ni método privado.
+
+## Enjambre supervisado (`supervised_swarm`)
+
+Roles productor/evaluador/decisor/memoria/despachador, evaluador siempre
+distinto del productor, decisor distinto en riesgo alto, memoria
+compartida con decisiones y lecciones con fuente, presupuesto por misión
+que autoriza antes de gastar (gratuito primero, reserva y liquidación),
+enrutamiento por capacidad, calidad medida, costo y riesgo, y panel en
+vivo que extiende `worker_panel`. No ejecuta agentes ni gasta por sí
+mismo: planifica, autoriza, registra y muestra evidencia.
