@@ -10,7 +10,7 @@ lo construido: se ordena por madurez para no vender humo ni inundar al upstream.
 | `mission_queue` | Cola por tandas, 6 estados, bloqueo codificado, resultado estructurado, reapertura enlazada, JSON atómico con lock portable (fcntl/msvcrt/O_EXCL, sin dependencia nueva; CI Windows lo prueba) | Suite verde; tests de fallos en `tests/test_failure_modes.py` |
 | `context_tools` | Selector visual de contexto con presupuesto de tokens, diff/rollback por checkpoint reversible, tarjetas de recuperación de sesión desde snapshots cola/memoria | Nuevo 2026-12-09; suite propia 8 tests; CLI `python -m context_tools` |
 | `mission_queue/templates_generic.py` | Plantillas genéricas de desarrollo (refactor, review, bugfix, migración, onboarding, release) sin vocabulario de dominio | Nuevo 2026-12-09; test anti-dominio |
-| `memory_bank` | Memoria de proyecto: decisiones con cita, hechos verificados / por verificar, recall, briefs, compactación sin borrar, barrido de secretos | Suite verde; **ya no es PR de memoria genérica**: upstream v0.9.0 trae `memory_store`; se conserva por briefs ligados a tandas y digest trazable (ver `docs/V090-INTEGRACION.md`) |
+| `memory_bank` | Memoria de proyecto: decisiones con cita, hechos verificados / por verificar, recall, briefs, compactación sin borrar, barrido de secretos | Suite verde; **ya no es PR de memoria genérica**: upstream v0.9.5 trae `memory_store`; se conserva por briefs ligados a tandas y digest trazable (ver `docs/V090-INTEGRACION.md`) |
 
 Regla del núcleo: quien produce no se aprueba (`en-curso → en-verificacion →
 terminada` es obligatorio y está probado), toda reescritura exige suite completa
@@ -34,12 +34,12 @@ inmediata, y ningún secreto entra a JSON/memoria (barrido al escribir).
 3. Doctor de 3 segundos (`scripts/doctor_casa.py`) e instalador de un comando
    (`install.sh`).
 4. README con 3 casos concretos, sin jerga interna.
-5. PRs que complementen v0.9.0 (checklist de cierre, brief Turn-0, bloqueos, tablero), uno por PR, solo con palabra de Lucas. El PR de `memory_bank` como memoria quedó superado por `memory_store`.
+5. PRs que complementen v0.9.5 (checklist de cierre, brief Turn-0, bloqueos, tablero), uno por PR, solo con palabra de Lucas. El PR de `memory_bank` como memoria quedó superado por `memory_store`.
 6. Validación con usuarios externos reales antes de declarar v0.9.
 
 ## Límites que no cambian
 
-- `main` = espejo limpio de upstream (v0.9.0 integrado 2026-12-09; ver `docs/V090-INTEGRACION.md`). Mejoras en `casa` / `casa/*`.
+- `main` = espejo limpio de upstream (v0.9.5 integrado 2026-12-09; ver `docs/V090-INTEGRACION.md`). Mejoras en `casa` / `casa/*`.
 - Sin pull request sin palabra expresa; nada de inundar al dueño original.
 - Gemini solo por interfaz normal y conector emparejado; sin evadir límites.
 - Sin secretos, sin datos de clientes, sin caso Luisa en este repo.

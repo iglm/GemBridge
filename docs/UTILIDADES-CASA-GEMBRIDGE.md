@@ -2,7 +2,7 @@
 
 Mejoras revolucionarias y genéricas construidas sobre el fork
 `iglm/GemBridge`, sin tocar `main` (espejo limpio del upstream
-`mingzi206-gh/GemBridge`; `casa` integrada sobre v0.9.0 el 2026-12-09, ver `docs/V090-INTEGRACION.md`) y sin pull request todavía: el PR al
+`mingzi206-gh/GemBridge`; `casa` integrada sobre v0.9.5 el 2026-12-09, ver `docs/V090-INTEGRACION.md`) y sin pull request todavía: el PR al
 dueño original será después, cada tanto, solo con mejoras genéricas
 maduras, probadas y sin método privado de la casa.
 
@@ -72,10 +72,38 @@ mismo: planifica, autoriza, registra y muestra evidencia.
 - CLI: `python -m context_tools select|checkpoint|diff|rollback|resume`.
 
 
-## Integración v0.9.0 (2026-12-09)
+## Integración v0.9.5 (2026-12-09)
 
-Upstream v0.9.0 aporta `memory_store` y `collab_board`; casa no los
+Upstream v0.9.5 aporta `memory_store` y `collab_board`; casa no los
 duplica. La diferenciación casa es workflow con garantías
 (`mission_queue`), briefs/digest por tanda (`memory_bank` redefinido) y
 `context_tools`. Detalle y resolución de duplicados:
 `docs/V090-INTEGRACION.md`.
+
+
+## Casos Muse 6/8 aplicados (2026-12-09, sobre v0.9.5)
+
+Entregas revisadas en `iglm/respaldo-muse`
+`gembridge-casos-2026-12-09/`: Muse 6 agricultura (12 casos, ack
+terminada, revisión en frío APLICAR) y Muse 8 agentes/operación
+(12 casos). Muse 7 data science no consta entregado en el repo al
+revisar (sin archivo ni ack M7-14); no se inventa su contenido.
+
+Aplicado al núcleo genérico, sin vocabulario de dominio:
+
+- `blocker_inbox` (M8 top-3 #2): vista única de misiones bloqueadas
+  ordenada por antigüedad, con dueño, quién desbloquea, qué sí avanza
+  y conteo de bloqueos incompletos; dict + Markdown, desde
+  `BatchQueue` o snapshot JSON. Complementa `collab_board` sin
+  duplicarlo: el tablón es libre, la cola exige bloqueo codificado.
+- `context_tools.csv_table` (M6 top-3 #2, generalizado): perfil de
+  CSV local sin subirlo y comparación contra rangos citados; rango
+  sin fuente se rechaza, columna sin rango queda sin verificar y sin
+  recomendación, CSV mal formado falla en voz alta.
+- Puerta de cierre (M8 top-3 #1) ya existía y está probada:
+  `en-verificacion`/`terminada` exigen diff/tests/risks/next_step.
+
+Lo específico de agricultura (fichas, recetas, dosis) queda como
+plantillas/ejemplos de usuario, nunca en el núcleo. PR upstream:
+checklist de cierre estructurado para `collab_board(kind="done")`,
+pieza quirúrgica separada desde `main` v0.9.5.

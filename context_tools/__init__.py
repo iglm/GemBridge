@@ -9,8 +9,10 @@ from .diff_rollback import (create_checkpoint, diff_checkpoint,
                             list_checkpoints, rollback)
 from .session_resume import (build_resume_cards, opening_brief_text,
                              render_cards_html, render_cards_markdown)
+from .csv_table import compare_csv_to_ranges, profile_csv
 
 __all__ = ["estimate_tokens", "render_selection_markdown", "select_context",
            "create_checkpoint", "diff_checkpoint", "list_checkpoints",
            "rollback", "build_resume_cards", "opening_brief_text",
-           "render_cards_html", "render_cards_markdown"]
+           "render_cards_html", "render_cards_markdown",
+           "profile_csv", "compare_csv_to_ranges"]

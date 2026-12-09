@@ -177,10 +177,10 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 
 ## Fork iglm/GemBridge (rama casa)
 
-Rama `casa` integrada sobre upstream v0.9.0: el gateway, `memory_store`
+Rama `casa` integrada sobre upstream v0.9.5: el gateway, `memory_store`
 (memoria persistente SQLite+FTS5) y `collab_board` (tablón multiagente)
 son del upstream y no se duplican. Casa añade la capa de trabajo con
-garantías que v0.9.0 no trae: (1) cola por tandas con 6 estados, bloqueo
+garantías que v0.9.5 no trae: (1) cola por tandas con 6 estados, bloqueo
 codificado y verificación obligatoria antes de terminar
 (`mission_queue`); (2) briefs de apertura/cierre y compactación con
 digest trazable ligados a tandas (`memory_bank`, ya no memoria genérica:
@@ -189,6 +189,6 @@ diff/rollback por checkpoint y tarjetas de recuperación de sesión
 (`context_tools`, CLI `python -m context_tools`); (4) diagnóstico e
 instalador (`scripts/doctor_casa.py`, `install.sh`). Enjambre, panel,
 paralelismo y métricas siguen experimentales internos. Clasificación y
-resolución de duplicados con v0.9.0: `docs/CORE-EXPERIMENTAL.md` y
+resolución de duplicados con v0.9.5: `docs/CORE-EXPERIMENTAL.md` y
 `docs/V090-INTEGRACION.md`. `main` sigue siendo espejo limpio del
 upstream; sin pull request sin palabra expresa del dueño del fork.
