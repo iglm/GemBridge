@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -57,27 +56,81 @@ def render_template_text(template_text: str, parameters: Dict[str, Any]) -> str:
 
 @contextmanager
 def file_lock(lock_path: str | Path, timeout_sec: float = 5.0, poll_interval: float = 0.02) -> Iterator[None]:
-    """Bloqueo simple de concurrencia basado en archivo (.lock) y fcntl.flock."""
+    """Portable advisory file lock (no third-party dependency).
+
+    POSIX uses fcntl.flock, Windows uses msvcrt.locking, and any other
+    platform falls back to an O_EXCL spin lock. Same signature and timeout
+    semantics on every platform; raises TimeoutError when the deadline
+    passes. Replaces the previous fcntl-only implementation, which broke
+    imports on Windows.
+    """
     target = Path(lock_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_sec
-    fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o666)
     try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Tiempo de espera agotado al adquirir bloqueo en '{target}'.")
-                time.sleep(poll_interval)
+        import fcntl  # POSIX only
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
+    if fcntl is not None:
+        fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o666)
         try:
-            yield
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring lock '{target}'.")
+                    time.sleep(poll_interval)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        return
+    try:
+        import msvcrt  # Windows only
+    except ImportError:
+        msvcrt = None  # type: ignore[assignment]
+    if msvcrt is not None:
+        fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring lock '{target}'.")
+                    time.sleep(poll_interval)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+        return
+    # Last-resort O_EXCL spin lock.
+    while True:
+        try:
+            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring lock '{target}'.")
+            time.sleep(poll_interval)
+    try:
+        yield
     finally:
         os.close(fd)
-
+        try:
+            target.unlink()
+        except OSError:
+            pass
 
 @dataclass
 class MissionTemplate:

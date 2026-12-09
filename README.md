@@ -165,6 +165,8 @@ Tres casos concretos, sin jerga: (1) una tanda de trabajo que no se pierde
 entre sesiones — cola por estados con bloqueo codificado (mission_queue);
 (2) memoria de proyecto verificada que Gemini relee al abrir sesion, sin
 secretos (memory_bank); (3) diagnostico en segundos e instalador de un
-comando (scripts/doctor_casa.py, install.sh). El resto (enjambre, panel,
+comando (scripts/doctor_casa.py, install.sh); (4) recuperar sesion en
+segundos y elegir contexto con presupuesto de tokens, con diff y
+rollback por checkpoint (context_tools, CLI python -m context_tools). El resto (enjambre, panel,
 paralelismo, metricas) es experimental interno. Clasificacion completa:
 docs/CORE-EXPERIMENTAL.md. main sigue siendo espejo limpio del upstream.

@@ -16,8 +16,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile casa modules
-        run: python -m compileall -q mission_queue memory_bank worker_panel parallel_workspaces assisted_update agent_metrics supervised_swarm scripts
+        run: python -m compileall -q mission_queue memory_bank context_tools worker_panel parallel_workspaces assisted_update agent_metrics supervised_swarm scripts
       - name: Casa test suites (core + failure modes + experimental)
-        run: python -m unittest tests.test_mission_queue tests.test_memory_bank tests.test_utilidades_casa tests.test_supervised_swarm tests.test_failure_modes -v
+        run: python -m unittest tests.test_mission_queue tests.test_memory_bank tests.test_utilidades_casa tests.test_supervised_swarm tests.test_failure_modes tests.test_context_tools tests.test_templates_generic -v
       - name: Doctor smoke
         run: python scripts/doctor_casa.py --json
+
+  casa-tests-windows:
+    # Proves the portable file lock: fcntl does not exist on Windows.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Core suites on Windows
+        run: python -m unittest tests.test_mission_queue tests.test_memory_bank tests.test_context_tools tests.test_templates_generic tests.test_failure_modes -v

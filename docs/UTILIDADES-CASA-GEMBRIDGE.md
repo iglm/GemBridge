@@ -55,3 +55,18 @@ que autoriza antes de gastar (gratuito primero, reserva y liquidación),
 enrutamiento por capacidad, calidad medida, costo y riesgo, y panel en
 vivo que extiende `worker_panel`. No ejecuta agentes ni gasta por sí
 mismo: planifica, autoriza, registra y muestra evidencia.
+
+## Tier 1 genérico (2026-12-09)
+
+- `context_tools.select_context`: selector de contexto con presupuesto
+  de tokens, salta binarios, VCS, dependencias y nombres tipo secreto.
+- `context_tools` checkpoints: snapshot con manifiesto sha256, diff
+  unificado y rollback en un paso que primero fotografía el estado
+  actual (el rollback también es reversible).
+- `context_tools.build_resume_cards`: tarjetas de recuperación de
+  sesión (estados, activas, bloqueos, decisiones) desde snapshots JSON
+  de cola/memoria; corrupto o ausente avisa, no explota. HTML listo
+  para incrustar en `/ui`, texto breve para abrir sesión del agente.
+- `mission_queue.templates_generic`: refactor-with-tests, review-pr,
+  fix-bug, migration, onboarding, release-check.
+- CLI: `python -m context_tools select|checkpoint|diff|rollback|resume`.

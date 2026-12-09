@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+"""DOMAIN EXAMPLES -- not core.
+
+The 9 templates below are one operator's real workflows (courses, podcast,
+field sheets, dosing). They stay as worked examples of MissionTemplate;
+the generic, upstream-friendly registry is
+mission_queue/templates_generic.py. Do not add domain vocabulary to core
+modules; add it here or under examples/ instead.
+"""
+
 import json
 import sys
 from pathlib import Path

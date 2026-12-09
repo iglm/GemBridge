@@ -15,7 +15,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-CORE = ["mission_queue", "memory_bank"]
+CORE = ["mission_queue", "memory_bank", "context_tools"]
 EXPERIMENTAL = ["worker_panel", "parallel_workspaces", "assisted_update",
                 "agent_metrics", "supervised_swarm"]
 

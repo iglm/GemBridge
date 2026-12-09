@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from memory_bank import WorkspaceMemoryBank, scan_for_secrets
-from mission_queue import BatchQueue, MissionStatus, MissionTemplate
+from mission_queue import BatchQueue, MissionStatus, MissionTemplate, file_lock
 
 
 def _queue_with_mission() -> BatchQueue:
@@ -59,7 +59,7 @@ class FailureModesTests(unittest.TestCase):
         for s in samples:
             self.assertTrue(scan_for_secrets(s), f"no detecto: {list(s)}")
         self.assertFalse(scan_for_secrets(
-            {"nota": "patron 280 g leonardita + 90 g KOH, drench 3 cc/L"}))
+            {"nota": "release 1.2.3 shipped on friday, no secrets here"}))
 
     def test_memory_rejects_secret_entry(self) -> None:
         bank = WorkspaceMemoryBank(bank_id="b", workspace_label="w")
@@ -87,6 +87,14 @@ class FailureModesTests(unittest.TestCase):
             leftovers = [p for p in Path(td).iterdir()
                          if p.suffix == ".tmp"]
             self.assertEqual(leftovers, [])
+
+    def test_lock_contention_times_out_not_hangs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = Path(td) / "x.lock"
+            with file_lock(lock, timeout_sec=1.0):
+                with self.assertRaises(TimeoutError):
+                    with file_lock(lock, timeout_sec=0.2):
+                        pass
 
     def test_missing_parameter_rejected(self) -> None:
         tpl = MissionTemplate(

@@ -7,7 +7,9 @@ lo construido: se ordena por madurez para no vender humo ni inundar al upstream.
 
 | Módulo | Qué resuelve | Estado |
 |---|---|---|
-| `mission_queue` | Cola por tandas, 6 estados, bloqueo codificado, resultado estructurado, reapertura enlazada, JSON atómico con lock | Suite verde; tests de fallos en `tests/test_failure_modes.py` |
+| `mission_queue` | Cola por tandas, 6 estados, bloqueo codificado, resultado estructurado, reapertura enlazada, JSON atómico con lock portable (fcntl/msvcrt/O_EXCL, sin dependencia nueva; CI Windows lo prueba) | Suite verde; tests de fallos en `tests/test_failure_modes.py` |
+| `context_tools` | Selector visual de contexto con presupuesto de tokens, diff/rollback por checkpoint reversible, tarjetas de recuperación de sesión desde snapshots cola/memoria | Nuevo 2026-12-09; suite propia 8 tests; CLI `python -m context_tools` |
+| `mission_queue/templates_generic.py` | Plantillas genéricas de desarrollo (refactor, review, bugfix, migración, onboarding, release) sin vocabulario de dominio | Nuevo 2026-12-09; test anti-dominio |
 | `memory_bank` | Memoria de proyecto: decisiones con cita, hechos verificados / por verificar, recall, briefs, compactación sin borrar, barrido de secretos | Suite verde; **primer PR quirúrgico propuesto** (ver `docs/PR-MEMORY-BANK-DRAFT.md`, no enviado) |
 
 Regla del núcleo: quien produce no se aprueba (`en-curso → en-verificacion →
@@ -41,3 +43,17 @@ inmediata, y ningún secreto entra a JSON/memoria (barrido al escribir).
 - Sin pull request sin palabra expresa; nada de inundar al dueño original.
 - Gemini solo por interfaz normal y conector emparejado; sin evadir límites.
 - Sin secretos, sin datos de clientes, sin caso Luisa en este repo.
+
+## Limpieza quirúrgica 2026-12-09
+
+- Verificado contra el árbol real: ningún módulo casa está vacío
+  (mission_queue 18,5 KB, memory_bank 19,8 KB, supervised_swarm 16 KB,
+  worker_panel/agent_metrics/parallel_workspaces/assisted_update
+  2,8-4,5 KB). La afirmación externa de `__init__.py` vacíos era falsa.
+- `fcntl` eliminado como import de módulo: lock portable con fallback.
+  SQLite para memoria/cola queda como paso futuro deliberado, no parche.
+- Dominio (cursos/podcast/campo/dosis) fuera del núcleo: vive en
+  `mission_queue/fabrica_flujos.py` y `ejemplo_*.py`, marcados como
+  ejemplos; el registro genérico es `templates_generic.py`.
+- Utilidades Tier 1 nuevas en `context_tools`: selector de contexto,
+  diff/rollback visual por checkpoint, recuperación de sesión.
