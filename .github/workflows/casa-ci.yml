@@ -1,0 +1,23 @@
+name: casa-ci
+on:
+  push:
+    branches: [casa, "casa/*"]
+  pull_request:
+    branches: [casa]
+jobs:
+  casa-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile casa modules
+        run: python -m compileall -q mission_queue memory_bank worker_panel parallel_workspaces assisted_update agent_metrics supervised_swarm scripts
+      - name: Casa test suites (core + failure modes + experimental)
+        run: python -m unittest tests.test_mission_queue tests.test_memory_bank tests.test_utilidades_casa tests.test_supervised_swarm tests.test_failure_modes -v
+      - name: Doctor smoke
+        run: python scripts/doctor_casa.py --json
