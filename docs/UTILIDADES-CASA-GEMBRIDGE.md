@@ -2,7 +2,7 @@
 
 Mejoras revolucionarias y genéricas construidas sobre el fork
 `iglm/GemBridge`, sin tocar `main` (espejo limpio del upstream
-`mingzi206-gh/GemBridge` v0.8.0) y sin pull request todavía: el PR al
+`mingzi206-gh/GemBridge`; `casa` integrada sobre v0.9.0 el 2026-12-09, ver `docs/V090-INTEGRACION.md`) y sin pull request todavía: el PR al
 dueño original será después, cada tanto, solo con mejoras genéricas
 maduras, probadas y sin método privado de la casa.
 
@@ -70,3 +70,12 @@ mismo: planifica, autoriza, registra y muestra evidencia.
 - `mission_queue.templates_generic`: refactor-with-tests, review-pr,
   fix-bug, migration, onboarding, release-check.
 - CLI: `python -m context_tools select|checkpoint|diff|rollback|resume`.
+
+
+## Integración v0.9.0 (2026-12-09)
+
+Upstream v0.9.0 aporta `memory_store` y `collab_board`; casa no los
+duplica. La diferenciación casa es workflow con garantías
+(`mission_queue`), briefs/digest por tanda (`memory_bank` redefinido) y
+`context_tools`. Detalle y resolución de duplicados:
+`docs/V090-INTEGRACION.md`.

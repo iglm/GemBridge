@@ -1,4 +1,7 @@
-# PR draft (NO ENVIADO) — feat: project memory bank with secret scrubbing
+# PR draft SUPERADO por upstream v0.9.0 (NO ENVIADO, NO ENVIAR como memoria genérica)
+
+> Upstream v0.9.0 ya trae `memory_store` (SQLite+FTS5, trust tiers).
+> Este borrador queda como registro histórico; ver `docs/V090-INTEGRACION.md`.
 
 > Estado: preparado, **no enviado**. Se envía solo con palabra expresa de
 > Lucas, cada tanto, sin inundar al dueño original. Este archivo es el texto
