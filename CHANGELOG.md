@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Conditional `files_read` with `known_etag`**: Re-reading an unchanged line slice or symbol can return a compact receipt (`unchanged: true`, fresh pagination metadata, `saved_chars`) instead of re-sending the exact redacted content; changed or malformed-ETag reads behave as before plus a short `etag`.
+
 ## [0.9.7] - 2026-12-10
 
 ### Added
