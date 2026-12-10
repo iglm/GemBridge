@@ -468,6 +468,11 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
                 mode=payload["mode"] if "mode" in payload else None,
                 read_only=payload["read_only"] if "read_only" in payload else None,
                 keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+                refresh_cached_tools_on_start=(
+                    payload["refresh_cached_tools_on_start"]
+                    if "refresh_cached_tools_on_start" in payload
+                    else None
+                ),
             )
         return ctx.mcp_hub.toggle_server(
             name,
@@ -475,6 +480,11 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
             mode=payload["mode"] if "mode" in payload else None,
             read_only=payload["read_only"] if "read_only" in payload else None,
             keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+            refresh_cached_tools_on_start=(
+                payload["refresh_cached_tools_on_start"]
+                if "refresh_cached_tools_on_start" in payload
+                else None
+            ),
         )
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
