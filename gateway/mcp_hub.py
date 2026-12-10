@@ -251,6 +251,8 @@ class _ServerRuntime:
     last_used: float = 0.0
     started_at: float | None = None
     last_probe_at: float | None = None
+    last_live_tool_count: int | None = None
+    last_live_tools_at: float | None = None
     last_error: str = ""
     restart_timestamps: collections.deque[float] = field(default_factory=collections.deque)
     circuit_open_until: float = 0.0
@@ -444,7 +446,12 @@ class McpHub:
     def _eligible_prewarm_servers_locked(self, now: float, cooldown_sec: float) -> list[str]:
         out: list[str] = []
         for name, entry in self._servers.items():
-            if not entry.get("enabled", False) or entry.get("cached_tools"):
+            if not entry.get("enabled", False):
+                continue
+            # Non-empty caches are normally trusted at startup. The explicit
+            # per-server opt-in is the escape hatch for children that upgrade
+            # their tool list without emitting notifications/tools/list_changed.
+            if entry.get("cached_tools") and not entry.get("refresh_cached_tools_on_start", False):
                 continue
             last_try = self._prewarm_attempted_at.get(name)
             if last_try is not None and (now - last_try) < cooldown_sec:
@@ -458,7 +465,7 @@ class McpHub:
         timeout_sec: float = 12.0,
         cooldown_sec: float | None = None,
     ) -> asyncio.Task[dict[str, Any]] | None:
-        """Start a tracked background prewarm task on the running loop for cold enabled servers (lifespan startup)."""
+        """Start background prewarm for cold servers and opt-in cached-tool refreshes."""
         eff_cd = self._prewarm_cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
         now = time.monotonic()
         with self._config_lock:
@@ -670,6 +677,15 @@ class McpHub:
             }
             for t in cached_tools
         ]
+        cached_updated_at = entry.get("cached_tools_updated_at")
+        if not isinstance(cached_updated_at, (int, float)) or isinstance(cached_updated_at, bool):
+            cached_updated_at = None
+        cache_age_sec = (
+            max(0.0, time.time() - float(cached_updated_at))
+            if cached_updated_at is not None
+            else None
+        )
+        live_tool_count = rt.last_live_tool_count if rt else None
         return {
             "name": name,
             "command": entry["command"],
@@ -680,6 +696,15 @@ class McpHub:
             "mode": entry["mode"],
             "read_only": bool(entry["read_only"]),
             "keep_alive": bool(entry["keep_alive"]),
+            "refresh_cached_tools_on_start": bool(entry.get("refresh_cached_tools_on_start", False)),
+            "cached_tool_count": len(cached_tools),
+            "live_tool_count": live_tool_count,
+            "cached_tools_updated_at": cached_updated_at,
+            "cached_tools_age_sec": cache_age_sec,
+            "cached_tools_stale": (
+                live_tool_count is not None and live_tool_count != len(cached_tools)
+            ),
+            "last_live_tools_at": rt.last_live_tools_at if rt else None,
             "status": status,
             "running": running,
             "pid": rt.pid if (rt and running) else None,
@@ -805,7 +830,13 @@ class McpHub:
                             "mode": mode,
                             "read_only": default_read_only,
                             "keep_alive": keep_alive,
+                            "refresh_cached_tools_on_start": (
+                                prev.get("refresh_cached_tools_on_start", False) if prev else False
+                            ),
                             "cached_tools": prev.get("cached_tools", []) if prev else [],
+                            "cached_tools_updated_at": (
+                                prev.get("cached_tools_updated_at") if prev else None
+                            ),
                         },
                         reject_forbidden_env=False,
                     )
@@ -909,6 +940,7 @@ class McpHub:
         mode: str = "direct",
         read_only: bool = False,
         keep_alive: bool = False,
+        refresh_cached_tools_on_start: bool | None = None,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
     ) -> tuple[str, dict[str, Any], bool]:
@@ -937,7 +969,13 @@ class McpHub:
                     "mode": mode,
                     "read_only": read_only,
                     "keep_alive": keep_alive,
+                    "refresh_cached_tools_on_start": (
+                        bool(refresh_cached_tools_on_start)
+                        if refresh_cached_tools_on_start is not None
+                        else bool(prev.get("refresh_cached_tools_on_start", False)) if prev else False
+                    ),
                     "cached_tools": prev.get("cached_tools", []) if prev else [],
+                    "cached_tools_updated_at": prev.get("cached_tools_updated_at") if prev else None,
                 },
                 reject_forbidden_env=True,
             )
@@ -967,6 +1005,7 @@ class McpHub:
         mode: str = "direct",
         read_only: bool = False,
         keep_alive: bool = False,
+        refresh_cached_tools_on_start: bool | None = None,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
@@ -981,6 +1020,7 @@ class McpHub:
             mode=mode,
             read_only=read_only,
             keep_alive=keep_alive,
+            refresh_cached_tools_on_start=refresh_cached_tools_on_start,
             preserve_existing_env=preserve_existing_env,
             remove_env_keys=remove_env_keys,
         )
@@ -1001,6 +1041,7 @@ class McpHub:
         mode: str = "direct",
         read_only: bool = False,
         keep_alive: bool = False,
+        refresh_cached_tools_on_start: bool | None = None,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
@@ -1016,6 +1057,7 @@ class McpHub:
             mode=mode,
             read_only=read_only,
             keep_alive=keep_alive,
+            refresh_cached_tools_on_start=refresh_cached_tools_on_start,
             preserve_existing_env=preserve_existing_env,
             remove_env_keys=remove_env_keys,
         )
@@ -1135,6 +1177,11 @@ class McpHub:
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
             keep_alive=bool(obj.get("keep_alive", False)),
+            refresh_cached_tools_on_start=(
+                bool(obj["refresh_cached_tools_on_start"])
+                if "refresh_cached_tools_on_start" in obj
+                else None
+            ),
             preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
             remove_env_keys=obj.get("remove_env_keys", ()),
         )
@@ -1188,6 +1235,11 @@ class McpHub:
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
             keep_alive=bool(obj.get("keep_alive", False)),
+            refresh_cached_tools_on_start=(
+                bool(obj["refresh_cached_tools_on_start"])
+                if "refresh_cached_tools_on_start" in obj
+                else None
+            ),
             preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
             remove_env_keys=obj.get("remove_env_keys", ()),
         )
@@ -1200,6 +1252,7 @@ class McpHub:
         mode: str | None = None,
         read_only: bool | None = None,
         keep_alive: bool | None = None,
+        refresh_cached_tools_on_start: bool | None = None,
     ) -> tuple[str, dict[str, Any], bool]:
         hub_name = validate_server_name(name)
         need_stop = False
@@ -1225,6 +1278,8 @@ class McpHub:
                 entry["read_only"] = bool(read_only)
             if keep_alive is not None:
                 entry["keep_alive"] = bool(keep_alive)
+            if refresh_cached_tools_on_start is not None:
+                entry["refresh_cached_tools_on_start"] = bool(refresh_cached_tools_on_start)
             self._save_config_locked()
             masked = self._mask_server_entry(hub_name, entry)
         return hub_name, masked, need_stop
@@ -1237,14 +1292,16 @@ class McpHub:
         mode: str | None = None,
         read_only: bool | None = None,
         keep_alive: bool | None = None,
+        refresh_cached_tools_on_start: bool | None = None,
     ) -> dict[str, Any]:
-        """Toggle server flags (`enabled`, `mode`, `read_only`, `keep_alive`) without touching env."""
+        """Toggle server flags without touching env."""
         hub_name, masked, need_stop = self._toggle_server_core(
             name,
             enabled=enabled,
             mode=mode,
             read_only=read_only,
             keep_alive=keep_alive,
+            refresh_cached_tools_on_start=refresh_cached_tools_on_start,
         )
         if need_stop:
             self._schedule_stop_runtime(hub_name)
@@ -1259,6 +1316,7 @@ class McpHub:
         mode: str | None = None,
         read_only: bool | None = None,
         keep_alive: bool | None = None,
+        refresh_cached_tools_on_start: bool | None = None,
     ) -> dict[str, Any]:
         """Async toggle awaiting clean stop when a running server is disabled."""
         self._capture_loop()
@@ -1268,6 +1326,7 @@ class McpHub:
             mode=mode,
             read_only=read_only,
             keep_alive=keep_alive,
+            refresh_cached_tools_on_start=refresh_cached_tools_on_start,
         )
         if need_stop:
             await self.stop_server(hub_name)
@@ -2178,6 +2237,38 @@ class McpHub:
         redacted_tools = self._redact_value(collected, extra_secrets)
         return _normalize_cached_tools(redacted_tools)
 
+    def _replace_cached_tools_locked(
+        self,
+        name: str,
+        normalized: list[dict[str, Any]],
+        *,
+        probed_at: float,
+    ) -> bool:
+        """Atomically replace one server's cached tools after a successful probe.
+
+        Caller must hold ``_config_lock``. The previous list stays in place
+        until the complete normalized live list is available. Identical lists
+        are a no-op: no config write, no index rebuild, and no tools-changed
+        generation churn. If persistence fails, in-memory state is restored.
+        """
+        entry = self._servers.get(name)
+        if entry is None:
+            raise KeyError(f"Unknown MCP server: {name}")
+        previous_tools = entry.get("cached_tools", [])
+        if previous_tools == normalized:
+            return False
+        previous_updated_at = entry.get("cached_tools_updated_at")
+        entry["cached_tools"] = normalized
+        entry["cached_tools_updated_at"] = probed_at
+        try:
+            self._save_config_locked()
+        except Exception:
+            entry["cached_tools"] = previous_tools
+            entry["cached_tools_updated_at"] = previous_updated_at
+            self._rebuild_exposed_index_locked()
+            raise
+        return True
+
     def _schedule_tools_refresh(self, rt: _ServerRuntime, gen: int) -> None:
         if self._closed or rt.stopping or rt.generation != gen:
             return
@@ -2210,13 +2301,16 @@ class McpHub:
                 normalized = await self._fetch_tools_list(rt, timeout_sec=self.probe_timeout_sec)
                 if self._closed or rt.stopping or rt.generation != gen:
                     return
+                probed_at = time.time()
+                rt.last_live_tool_count = len(normalized)
+                rt.last_live_tools_at = probed_at
                 updated = False
                 with self._config_lock:
                     if rt.name in self._servers:
-                        self._servers[rt.name]["cached_tools"] = normalized
-                        self._save_config_locked()
-                        rt.last_probe_at = time.time()
-                        updated = True
+                        updated = self._replace_cached_tools_locked(
+                            rt.name, normalized, probed_at=probed_at
+                        )
+                        rt.last_probe_at = probed_at
                 if updated:
                     self._emit_tools_changed()
         except asyncio.CancelledError:
@@ -2641,17 +2735,40 @@ class McpHub:
 
             normalized = await self._fetch_tools_list(rt, timeout_sec=timeout)
             extra_secrets = self._collect_secret_values(hub_name)
+            probed_at = time.time()
+            rt.last_live_tool_count = len(normalized)
+            rt.last_live_tools_at = probed_at
 
             with self._config_lock:
                 if hub_name not in self._servers:
                     raise KeyError(f"Server '{hub_name}' was deleted during probe")
-                self._servers[hub_name]["cached_tools"] = normalized
+                previous_mode = self._servers[hub_name].get("mode")
                 if auto_catalog and len(normalized) > max(1, int(auto_catalog_threshold)):
-                    if self._servers[hub_name].get("mode") != "catalog":
-                        self._servers[hub_name]["mode"] = "catalog"
+                    if previous_mode != "catalog":
                         auto_switched = True
-                self._save_config_locked()
-                rt.last_probe_at = time.time()
+                if auto_switched:
+                    # Mode and tools persist in the same atomic config write.
+                    # Keep the old tools visible until that write succeeds.
+                    previous_tools = self._servers[hub_name].get("cached_tools", [])
+                    previous_updated_at = self._servers[hub_name].get("cached_tools_updated_at")
+                    cache_changed = previous_tools != normalized
+                    self._servers[hub_name]["mode"] = "catalog"
+                    if cache_changed:
+                        self._servers[hub_name]["cached_tools"] = normalized
+                        self._servers[hub_name]["cached_tools_updated_at"] = probed_at
+                    try:
+                        self._save_config_locked()
+                    except Exception:
+                        self._servers[hub_name]["mode"] = previous_mode
+                        self._servers[hub_name]["cached_tools"] = previous_tools
+                        self._servers[hub_name]["cached_tools_updated_at"] = previous_updated_at
+                        self._rebuild_exposed_index_locked()
+                        raise
+                else:
+                    cache_changed = self._replace_cached_tools_locked(
+                        hub_name, normalized, probed_at=probed_at
+                    )
+                rt.last_probe_at = probed_at
                 rt.last_error = ""
                 masked = self._mask_server_entry(hub_name, self._servers[hub_name])
 
@@ -2661,11 +2778,16 @@ class McpHub:
                     if hub_name in self._servers:
                         masked = self._mask_server_entry(hub_name, self._servers[hub_name])
 
-            self._emit_tools_changed()
+            if cache_changed or auto_switched:
+                self._emit_tools_changed()
             return {
                 "ok": True,
                 "name": hub_name,
                 "tool_count": len(normalized),
+                "cached_tool_count": masked["cached_tool_count"],
+                "live_tool_count": len(normalized),
+                "cache_changed": cache_changed,
+                "cached_tools_age_sec": masked["cached_tools_age_sec"],
                 "auto_switched_catalog": auto_switched,
                 "server_info": self._redact_value(rt.server_info, extra_secrets),
                 "server": masked,
@@ -2695,7 +2817,7 @@ class McpHub:
         timeout_sec: float = 12.0,
         cooldown_sec: float | None = None,
     ) -> dict[str, Any]:
-        """Asynchronously pre-discover tool schemas for cold enabled servers with per-server cooldown."""
+        """Pre-discover cold servers and refresh opt-in non-empty caches in background."""
         self._capture_loop()
         eff_cd = self._prewarm_cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
         now = time.monotonic()

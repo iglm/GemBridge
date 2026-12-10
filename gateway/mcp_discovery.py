@@ -25,6 +25,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1346,6 +1347,13 @@ def _normalize_server_entry(
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
 
+    raw_cached_updated_at = raw.get("cached_tools_updated_at")
+    cached_tools_updated_at: float | None = None
+    if isinstance(raw_cached_updated_at, (int, float)) and not isinstance(raw_cached_updated_at, bool):
+        candidate = float(raw_cached_updated_at)
+        if math.isfinite(candidate) and candidate > 0:
+            cached_tools_updated_at = candidate
+
     return {
         "command": command,
         "args": args,
@@ -1355,5 +1363,9 @@ def _normalize_server_entry(
         "mode": mode,
         "read_only": bool(raw.get("read_only", False)),
         "keep_alive": bool(raw.get("keep_alive", False)),
+        # Opt-in only: when true, startup background prewarm re-probes this
+        # server even if a non-empty cached tool list already exists.
+        "refresh_cached_tools_on_start": bool(raw.get("refresh_cached_tools_on_start", False)),
         "cached_tools": _normalize_cached_tools(raw.get("cached_tools", [])),
+        "cached_tools_updated_at": cached_tools_updated_at,
     }
