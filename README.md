@@ -209,3 +209,17 @@ paralelismo y métricas siguen experimentales internos. Clasificación y
 resolución de duplicados con v0.9.5: `docs/CORE-EXPERIMENTAL.md` y
 `docs/V090-INTEGRACION.md`. `main` sigue siendo espejo limpio del
 upstream; sin pull request sin palabra expresa del dueño del fork.
+
+Nota de la casa (2026-12-10, Lucas Mateo Tabares Franco): este fork es
+el bus de datos de un **sistema operativo de agentes** — Muse 1
+procesador verificador, Muse 6/7/8/9/10 núcleos, Hermes planificador,
+cola de misiones como tabla de procesos, beacon firmado como
+interrupciones, watchdog de leases, RAM de intermedios que se libera
+al completar, GitHub como disco/cerebro y Lucas como root. Estado
+honesto: en observación, sin sonda limpia completa todavía por núcleo.
+Mapa completo en el companion:
+[docs/agent-operating-system.md](https://github.com/iglm/gembridge-companion/blob/main/docs/agent-operating-system.md)
+y en el repo cerebro `iglm/respaldo-muse`,
+`sucesion/metodologia-casa/SISTEMA-OPERATIVO-DE-AGENTES-2026-12-10.md`.
+Esta nota vive solo en la rama `casa`; `main` sigue espejo limpio del
+upstream.
