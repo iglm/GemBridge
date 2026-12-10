@@ -173,14 +173,14 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 
 ---
 
-*GemBridge is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google, Anthropic, or any AI provider.*
+*GemBridge is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google, Anthropic, Meta, or any AI provider.*
 
 ## Fork iglm/GemBridge (rama casa)
 
-Rama `casa` integrada sobre upstream v0.9.5: el gateway, `memory_store`
+Rama `casa` integrada sobre upstream v0.9.7: el gateway, `memory_store`
 (memoria persistente SQLite+FTS5) y `collab_board` (tablón multiagente)
 son del upstream y no se duplican. Casa añade la capa de trabajo con
-garantías que v0.9.5 no trae: (1) cola por tandas con 6 estados, bloqueo
+garantías que el upstream no trae: (1) cola por tandas con 6 estados, bloqueo
 codificado y verificación obligatoria antes de terminar
 (`mission_queue`); (2) briefs de apertura/cierre y compactación con
 digest trazable ligados a tandas (`memory_bank`, ya no memoria genérica:
