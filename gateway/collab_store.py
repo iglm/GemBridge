@@ -45,6 +45,13 @@ STRUCTURED_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "blocked": ("blocked_by", "unblocked_by", "advances_while_blocked"),
     "done": ("diff", "tests", "risks", "next_step"),
 }
+# Optional structured fields accepted in addition to the required ones.
+# `done.report` is a workspace-relative path to the full report file, so a
+# peer agent can read the deliverable from the shared workspace instead of
+# relying on chat history.
+STRUCTURED_OPTIONAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "done": ("report",),
+}
 MAX_STRUCTURED_FIELD_CHARS = 1000
 VALID_TRUST_TIERS: tuple[str, ...] = ("human", "agent")
 
@@ -157,6 +164,9 @@ class CollabStore:
         self._extra_secrets_fn = extra_secrets_fn
         self.max_posts = max(100, int(max_posts))
         self._lock = threading.RLock()
+        self._beacon_lock = threading.Lock()
+        self._beacon_gen = 0
+        self._beacon_cache: dict[float, tuple[int, float, dict[str, Any] | None]] = {}
         self._acl_ok = False
         self._acl_err = ""
         self._init_db()
@@ -301,8 +311,14 @@ class CollabStore:
             finally:
                 conn.close()
 
+    def _invalidate_beacon_cache(self) -> None:
+        with self._beacon_lock:
+            self._beacon_gen += 1
+            self._beacon_cache.clear()
+
     def close(self) -> None:
         """Flush and truncate WAL journal cleanly for lifespan teardown / Windows temp cleanup."""
+        self._invalidate_beacon_cache()
         with self._lock:
             if not self.db_path.exists():
                 return
@@ -447,11 +463,13 @@ class CollabStore:
             )
         if not isinstance(structured, dict):
             raise ValueError("'structured' must be an object of string fields")
-        unknown = sorted(str(k) for k in structured if str(k) not in required)
+        optional = STRUCTURED_OPTIONAL_FIELDS.get(kind, ())
+        allowed = required + optional
+        unknown = sorted(str(k) for k in structured if str(k) not in allowed)
         if unknown:
             raise ValueError(
                 f"unknown 'structured' field(s) for kind={kind!r}: {', '.join(unknown)} "
-                f"(allowed: {', '.join(required)})"
+                f"(allowed: {', '.join(allowed)})"
             )
         clean: dict[str, str] = {}
         missing: list[str] = []
@@ -477,6 +495,41 @@ class CollabStore:
                 f"kind={kind!r} structured post is missing non-empty field(s): {', '.join(missing)} "
                 f"(required: {', '.join(required)})"
             )
+        for field in optional:
+            if field not in structured:
+                continue
+            value = structured.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"'structured.{field}' must be a non-empty string when supplied")
+            if "\x00" in value or "\r" in value or "\n" in value:
+                raise ValueError(f"'structured.{field}' must be a single-line workspace-relative path")
+            text = value.strip().replace("\\", "/")
+            if text.startswith("/"):
+                raise ValueError(
+                    f"'structured.{field}' must be a workspace-relative path "
+                    "(no absolute paths, drive letters, URLs, or '..' segments)"
+                )
+            text = re.sub(r"/{2,}", "/", text)
+            while text.startswith("./"):
+                text = text[2:]
+            text = text.rstrip("/")
+            if not text or text == ".":
+                raise ValueError(f"'structured.{field}' must name a file inside the workspace")
+            if (
+                text.startswith("/")
+                or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", text)
+                or ".." in text.split("/")
+            ):
+                raise ValueError(
+                    f"'structured.{field}' must be a workspace-relative path "
+                    "(no absolute paths, drive letters, URLs, or '..' segments)"
+                )
+            if len(text) > MAX_STRUCTURED_FIELD_CHARS:
+                raise ValueError(
+                    f"'structured.{field}' exceeds max length of {MAX_STRUCTURED_FIELD_CHARS} chars"
+                )
+            self._guard_secret(text, f"structured.{field}")
+            clean[field] = text
         return clean
 
     def post_message(
@@ -625,6 +678,7 @@ class CollabStore:
 
                     row = conn.execute("SELECT * FROM collab_posts WHERE seq = ?", (new_seq,)).fetchone()
                     conn.execute("COMMIT;")
+                    self._invalidate_beacon_cache()
                     post = self._post_row_to_dict(row)
                     return {"ok": True, "seq": new_seq, "post": post}
                 except Exception:
@@ -1503,6 +1557,7 @@ class CollabStore:
                             (total - 200,),
                         )
                     conn.execute("COMMIT;")
+                    self._invalidate_beacon_cache()
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
@@ -1535,7 +1590,13 @@ class CollabStore:
         NEVER includes untrusted post body text so it is safe to inject into `initialize.instructions`.
         """
         now = time.time()
-        cutoff = now - max(1.0, float(max_age_hours)) * 3600.0
+        age_key = max(1.0, float(max_age_hours))
+        with self._beacon_lock:
+            gen_before = self._beacon_gen
+            cached = self._beacon_cache.get(age_key)
+            if cached is not None and cached[0] == gen_before and 0.0 <= (now - cached[1]) < 30.0:
+                return dict(cached[2]) if cached[2] is not None else None
+        cutoff = now - age_key * 3600.0
         conn = self._connect()
         try:
             h_row = conn.execute(
@@ -1556,6 +1617,11 @@ class CollabStore:
                 (cutoff,),
             ).fetchone()
             if h_row is None and act_cnt == 0:
+                with self._beacon_lock:
+                    if self._beacon_gen == gen_before:
+                        if len(self._beacon_cache) >= 32:
+                            self._beacon_cache.clear()
+                        self._beacon_cache[age_key] = (gen_before, now, None)
                 return None
             out: dict[str, Any] = {
                 "has_handoff": h_row is not None,
@@ -1570,6 +1636,11 @@ class CollabStore:
                 "last_action": str(last_act["action"]) if last_act is not None else "",
                 "last_age_min": max(0, int((now - float(last_act["created_at"])) // 60)) if last_act is not None else None,
             }
+            with self._beacon_lock:
+                if self._beacon_gen == gen_before:
+                    if len(self._beacon_cache) >= 32:
+                        self._beacon_cache.clear()
+                    self._beacon_cache[age_key] = (gen_before, now, dict(out))
             return out
         finally:
             conn.close()
