@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Per-tool schema quota ledger (`token_budget.top_schema_tools`)**: The local overview now lists the priciest native tool schemas first (`name`, `chars`, `est_tokens`, optional `toolset`, capped at 8), so schema-slimming work targets the tools that actually pay the per-turn tax instead of guessing from toolset totals alone. Purely additive telemetry; no tool, preset, or wire behavior changes.
+
 ## [0.9.7] - 2026-12-10
 
 ### Added
