@@ -15,12 +15,16 @@ import asyncio
 import collections
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import secrets
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator, Sequence
@@ -37,6 +41,8 @@ BIND_HOST = "127.0.0.1"
 
 MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB streaming cap
 MAX_READ_LINES = 800
+MIN_READ_LINES = 100
+MAX_READ_LINES_CEILING = 2000
 MAX_READ_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB pre-check cap
 MAX_IMAGE_READ_BYTES = 4 * 1024 * 1024  # 4 MiB image vision cap
 DEFAULT_MAX_FILE_WRITE_BYTES = 2 * 1024 * 1024
@@ -44,6 +50,9 @@ MAX_FILE_PATCH_BYTES = 4 * 1024 * 1024  # 4 MiB surgical patch cap
 MAX_SESSION_FILE_BYTES = 32 * 1024  # 32 KiB cap for session_sync --file
 MAX_SHELL_COMMAND_CHARS = 8192
 MAX_OUTPUT_CHARS = 32000
+MIN_OUTPUT_CHARS = 4000
+MAX_OUTPUT_CHARS_CEILING = 80000
+MAX_EXTRA_PATH_ENTRIES = 16
 MAX_SYNC_TIMEOUT = 30
 MAX_JOB_TIMEOUT = 600
 MAX_CONCURRENT_JOBS = 3
@@ -110,6 +119,8 @@ class RuntimeConfig:
         allow_desktop_handoff: bool = False,
         allow_clipboard_read: bool = False,
         builtin_memory_enabled: bool = True,
+        disabled_toolsets: tuple[str, ...] = (),
+        auto_compact_large_outputs: bool = False,
         vision_provider: str = "off",
         vision_base_url: str = "",
         vision_model: str = "",
@@ -132,6 +143,12 @@ class RuntimeConfig:
         self._allow_desktop_handoff = bool(allow_desktop_handoff)
         self._allow_clipboard_read = bool(allow_clipboard_read)
         self._builtin_memory_enabled = bool(builtin_memory_enabled)
+        self._disabled_toolsets: tuple[str, ...] = mcp_server.normalize_disabled_toolsets(disabled_toolsets)
+        if not self._builtin_memory_enabled and "memory" not in self._disabled_toolsets:
+            self._disabled_toolsets = mcp_server.normalize_disabled_toolsets((*self._disabled_toolsets, "memory"))
+        elif "memory" in self._disabled_toolsets:
+            self._builtin_memory_enabled = False
+        self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
         self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider)
         self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url)
         self._vision_model = vision_bridge.validate_vision_model(vision_model)
@@ -156,6 +173,8 @@ class RuntimeConfig:
                 "allow_desktop_handoff": self._allow_desktop_handoff,
                 "allow_clipboard_read": self._allow_clipboard_read,
                 "builtin_memory_enabled": self._builtin_memory_enabled,
+                "disabled_toolsets": self._disabled_toolsets,
+                "auto_compact_large_outputs": self._auto_compact_large_outputs,
                 "vision_provider": self._vision_provider,
                 "vision_base_url": self._vision_base_url,
                 "vision_model": self._vision_model,
@@ -222,6 +241,18 @@ class RuntimeConfig:
         with self._lock:
             return self._builtin_memory_enabled
 
+    def get_disabled_toolsets(self) -> tuple[str, ...]:
+        with self._lock:
+            return self._disabled_toolsets
+
+    def is_toolset_enabled(self, name: str) -> bool:
+        with self._lock:
+            return name.strip().lower() not in self._disabled_toolsets
+
+    def is_auto_compact_enabled(self) -> bool:
+        with self._lock:
+            return self._auto_compact_large_outputs
+
     def get_vision_api_key(self) -> str:
         with self._lock:
             return self._vision_api_key
@@ -246,6 +277,8 @@ class RuntimeConfig:
         allow_desktop_handoff: bool | None = None,
         allow_clipboard_read: bool | None = None,
         builtin_memory_enabled: bool | None = None,
+        disabled_toolsets: tuple[str, ...] | list[str] | None = None,
+        auto_compact_large_outputs: bool | None = None,
         vision_provider: str | None = None,
         vision_base_url: str | None = None,
         vision_model: str | None = None,
@@ -261,6 +294,7 @@ class RuntimeConfig:
             prev_setup = self._setup_required
             prev_desktop = self._allow_desktop_handoff
             prev_builtin_memory = self._builtin_memory_enabled
+            prev_disabled_toolsets = self._disabled_toolsets
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -282,8 +316,18 @@ class RuntimeConfig:
                 self._allow_desktop_handoff = bool(allow_desktop_handoff)
             if allow_clipboard_read is not None:
                 self._allow_clipboard_read = bool(allow_clipboard_read)
+            if disabled_toolsets is not None:
+                self._disabled_toolsets = mcp_server.normalize_disabled_toolsets(disabled_toolsets, strict=True)
+                if builtin_memory_enabled is None:
+                    self._builtin_memory_enabled = "memory" not in self._disabled_toolsets
             if builtin_memory_enabled is not None:
                 self._builtin_memory_enabled = bool(builtin_memory_enabled)
+                if not self._builtin_memory_enabled and "memory" not in self._disabled_toolsets:
+                    self._disabled_toolsets = mcp_server.normalize_disabled_toolsets((*self._disabled_toolsets, "memory"))
+                elif self._builtin_memory_enabled and "memory" in self._disabled_toolsets:
+                    self._disabled_toolsets = tuple(ts for ts in self._disabled_toolsets if ts != "memory")
+            if auto_compact_large_outputs is not None:
+                self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
             if vision_provider is not None:
                 self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider, strict=True)
             if vision_base_url is not None:
@@ -305,6 +349,7 @@ class RuntimeConfig:
                 or (self._setup_required != prev_setup)
                 or (self._allow_desktop_handoff != prev_desktop)
                 or (self._builtin_memory_enabled != prev_builtin_memory)
+                or (self._disabled_toolsets != prev_disabled_toolsets)
             )
             snap = self.snapshot()
         if callable(self._on_update):
@@ -365,6 +410,8 @@ class GatewayContext:
     allow_setup_ui: bool = False
     search_engine_pref: str = "auto"
     env_passthrough_keys: set[str] = field(default_factory=set)
+    extra_path_dirs: tuple[str, ...] = ()
+    extra_path_rejected: tuple[str, ...] = ()
 
     max_batch_read_items: int = MAX_BATCH_READ_ITEMS
     max_batch_read_total_lines: int = MAX_BATCH_READ_TOTAL_LINES
@@ -410,6 +457,96 @@ class GatewayContext:
     ui_config_lock: threading.Lock = field(default_factory=threading.Lock)
     local_ui_csrf: str = ""
     _logger_names: tuple[str, str] = field(default=("", ""), repr=False)
+    mcp_metrics_lock: threading.Lock = field(default_factory=threading.Lock)
+    mcp_tool_calls: int = 0
+    mcp_output_chars: int = 0
+    mcp_saved_chars: int = 0
+    mcp_schema_saved_chars: int = 0
+    _mcp_metrics_loaded: bool = field(default=False, repr=False)
+    _last_schema_save_mono: float = field(default=0.0, repr=False)
+
+    def _token_stats_path(self) -> Path:
+        return self.state_dir / "token_stats.json"
+
+    def _ensure_metrics_loaded_locked(self) -> None:
+        if self._mcp_metrics_loaded:
+            return
+        self._mcp_metrics_loaded = True
+        p = self._token_stats_path()
+        try:
+            if p.is_file():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.mcp_tool_calls = max(0, int(raw.get("tool_calls", 0)))
+                    self.mcp_output_chars = max(0, int(raw.get("output_chars", 0)))
+                    self.mcp_saved_chars = max(0, int(raw.get("output_saved_chars", 0)))
+                    self.mcp_schema_saved_chars = max(0, int(raw.get("schema_saved_chars", 0)))
+        except Exception:
+            pass
+
+    def _save_metrics_locked(self) -> None:
+        p = self._token_stats_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {
+                    "tool_calls": self.mcp_tool_calls,
+                    "output_chars": self.mcp_output_chars,
+                    "output_saved_chars": self.mcp_saved_chars,
+                    "schema_saved_chars": self.mcp_schema_saved_chars,
+                },
+                separators=(",", ":"),
+            )
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def record_mcp_tool_call(
+        self,
+        output_chars: int,
+        saved_chars: int = 0,
+        schema_saved_chars: int = 0,
+        *,
+        turn_dedup_sec: float = 2.0,
+    ) -> None:
+        with self.mcp_metrics_lock:
+            self._ensure_metrics_loaded_locked()
+            self.mcp_tool_calls += 1
+            self.mcp_output_chars += max(0, int(output_chars))
+            self.mcp_saved_chars += max(0, int(saved_chars))
+            sc = max(0, int(schema_saved_chars))
+            if sc > 0:
+                now_m = time.monotonic()
+                if (
+                    turn_dedup_sec <= 0.0
+                    or self._last_schema_save_mono <= 0.0
+                    or (now_m - self._last_schema_save_mono) >= turn_dedup_sec
+                ):
+                    self.mcp_schema_saved_chars += sc
+                    self._last_schema_save_mono = now_m
+            self._save_metrics_locked()
+
+    def get_mcp_metrics_snapshot(self) -> dict[str, int]:
+        with self.mcp_metrics_lock:
+            self._ensure_metrics_loaded_locked()
+            calls = self.mcp_tool_calls
+            out_c = self.mcp_output_chars
+            out_saved_c = self.mcp_saved_chars
+            schema_saved_c = self.mcp_schema_saved_chars
+        tot_saved_c = out_saved_c + schema_saved_c
+        return {
+            "session_tool_calls": calls,
+            "session_output_chars": out_c,
+            "session_output_est_tokens": (out_c + 3) // 4,
+            "session_output_saved_chars": out_saved_c,
+            "session_output_saved_est_tokens": (out_saved_c + 3) // 4,
+            "session_schema_saved_chars": schema_saved_c,
+            "session_schema_saved_est_tokens": (schema_saved_c + 3) // 4,
+            "session_saved_chars": tot_saved_c,
+            "session_saved_est_tokens": (tot_saved_c + 3) // 4,
+        }
 
     def get_workspace_root(self) -> Path:
         return self.runtime.get_workspace_root()
@@ -597,7 +734,66 @@ def _resolve_context_security_profile(
     return cfg.get_security_profile(env_map=env_file_map)
 
 
-def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Logger, logging.Logger, tuple[str, str]]:
+DEFAULT_LOG_MAX_BYTES = 25 * 1024 * 1024
+_LOG_ROLLOVER_COOLDOWN_SEC = 30.0
+
+
+class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
+    """Size-bounded RotatingFileHandler resilient against transient Windows WinError 32 file locks."""
+
+    def __init__(self, *args: Any, cooldown_sec: float = _LOG_ROLLOVER_COOLDOWN_SEC, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rollover_cooldown_sec = max(0.0, float(cooldown_sec))
+        self._rollover_blocked_until: float = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        if self._rollover_blocked_until > 0.0 and time.monotonic() < self._rollover_blocked_until:
+            return 0
+        return super().shouldRollover(record)
+
+    def doRollover(self) -> None:
+        now = time.monotonic()
+        if self._rollover_blocked_until > 0.0 and now < self._rollover_blocked_until:
+            return
+        try:
+            super().doRollover()
+            self._rollover_blocked_until = 0.0
+        except PermissionError:
+            self._rollover_blocked_until = time.monotonic() + self._rollover_cooldown_sec
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
+def _resolve_log_max_bytes(
+    *,
+    env_file_map: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> int:
+    raw = ""
+    if env_overrides is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_overrides:
+        raw = str(env_overrides.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    elif env_file_map is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_file_map:
+        raw = str(env_file_map.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    else:
+        raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
+    if raw:
+        try:
+            return max(5, min(100, int(raw))) * 1024 * 1024
+        except ValueError:
+            pass
+    return DEFAULT_LOG_MAX_BYTES
+
+
+def _create_isolated_loggers(
+    log_dir: Path,
+    audit_log: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[logging.Logger, logging.Logger, tuple[str, str]]:
+    cap_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else _resolve_log_max_bytes()
     ctx_tag = secrets.token_hex(6)
     main_name = f"task-gateway.{ctx_tag}"
     audit_name = f"task-gateway-audit.{ctx_tag}"
@@ -605,12 +801,8 @@ def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Lo
     main_log = logging.getLogger(main_name)
     main_log.setLevel(logging.INFO)
     main_log.propagate = False
-    fh = RotatingFileHandler(
-        log_dir / "task_gateway.log",
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-        delay=True,
+    fh = _WindowsSafeRotatingFileHandler(
+        log_dir / "task_gateway.log", maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     main_log.addHandler(fh)
@@ -618,17 +810,189 @@ def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Lo
     audit_log_inst = logging.getLogger(audit_name)
     audit_log_inst.setLevel(logging.INFO)
     audit_log_inst.propagate = False
-    afh = RotatingFileHandler(
-        audit_log,
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-        delay=True,
+    afh = _WindowsSafeRotatingFileHandler(
+        audit_log, maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     afh.setFormatter(logging.Formatter("%(message)s"))
     audit_log_inst.addHandler(afh)
 
     return main_log, audit_log_inst, (main_name, audit_name)
+
+
+_EXTRA_PATH_SPLIT_RE = re.compile(r"[/\\]+")
+
+
+def _is_world_writable_dir(path: Path) -> bool:
+    if os.name == "nt":
+        return False
+    return bool(os.stat(path).st_mode & stat.S_IWOTH)
+
+
+def _path_same_or_inside(candidate: Path, forbidden: Path) -> bool:
+    try:
+        c_norm = Path(os.path.normcase(str(candidate)))
+        f_norm = Path(os.path.normcase(str(forbidden)))
+        return c_norm.is_relative_to(f_norm)
+    except Exception:
+        return False
+
+
+def _collect_forbidden_extra_path_roots(
+    *,
+    workspace_root: Path,
+    extra_mounts: Sequence[dict[str, Any]] | Sequence[Path],
+    home_dir: Path,
+) -> list[Path]:
+    raw_roots: list[Path] = [workspace_root, home_dir]
+    for item in extra_mounts:
+        if isinstance(item, dict):
+            mp = item.get("path")
+            if mp:
+                raw_roots.append(mp if isinstance(mp, Path) else Path(str(mp)))
+        elif isinstance(item, Path):
+            raw_roots.append(item)
+    try:
+        raw_roots.append(Path(tempfile.gettempdir()))
+    except Exception:
+        pass
+    if os.name != "nt":
+        raw_roots.append(Path("/tmp"))
+        raw_roots.append(Path("/var/tmp"))
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in raw_roots:
+        key = os.path.normcase(str(root))
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+        try:
+            res = root.resolve(strict=False)
+            rkey = os.path.normcase(str(res))
+            if rkey not in seen:
+                seen.add(rkey)
+                out.append(res)
+        except OSError:
+            pass
+    return out
+
+
+def validate_extra_path_entries(
+    entries: Sequence[str],
+    *,
+    workspace_root: Path,
+    extra_mounts: Sequence[dict[str, Any]] | Sequence[Path],
+    home_dir: Path,
+    max_entries: int = MAX_EXTRA_PATH_ENTRIES,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """
+    Validate local-only TASK_GATEWAY_EXTRA_PATH directory entries strictly.
+
+    Rejects empty entries, control characters, relative/traversal paths, non-directories,
+    paths overlapping workspace/mounts/home/temp dirs (checking raw/expanded AND resolved targets),
+    POSIX world-writable directories, and entries beyond `max_entries`.
+    """
+    forbidden_roots = _collect_forbidden_extra_path_roots(
+        workspace_root=workspace_root,
+        extra_mounts=extra_mounts,
+        home_dir=home_dir,
+    )
+    accepted: list[str] = []
+    seen_accepted: set[str] = set()
+    rejected: list[str] = []
+
+    for raw_token in entries:
+        entry = str(raw_token).strip()
+        if not entry:
+            rejected.append("<empty>: empty entry")
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in entry):
+            rejected.append(f"{entry!r}: control characters not allowed")
+            continue
+        if entry in (".", "./", ".\\") or ".." in _EXTRA_PATH_SPLIT_RE.split(entry):
+            rejected.append(f"{entry}: path traversal or relative dot component not allowed")
+            continue
+        if entry.startswith(("~/", "~\\")):
+            p_expanded = Path(entry).expanduser()
+        else:
+            p_expanded = Path(entry)
+            if not p_expanded.is_absolute():
+                rejected.append(f"{entry}: relative path not allowed")
+                continue
+        if not p_expanded.is_absolute() or ".." in p_expanded.parts:
+            rejected.append(f"{entry}: expanded path is not absolute")
+            continue
+        try:
+            p_resolved = p_expanded.resolve(strict=True)
+        except OSError:
+            rejected.append(f"{entry}: directory does not exist")
+            continue
+        if not p_resolved.is_dir():
+            rejected.append(f"{entry}: not a directory")
+            continue
+
+        blocked_root: Path | None = None
+        for froot in forbidden_roots:
+            if _path_same_or_inside(p_expanded, froot) or _path_same_or_inside(p_resolved, froot):
+                blocked_root = froot
+                break
+        if blocked_root is not None:
+            rejected.append(f"{entry}: overlaps forbidden directory ({blocked_root})")
+            continue
+
+        try:
+            if _is_world_writable_dir(p_resolved):
+                rejected.append(f"{entry}: world-writable directory not allowed")
+                continue
+        except OSError:
+            rejected.append(f"{entry}: failed to stat directory")
+            continue
+
+        norm_key = os.path.normcase(str(p_resolved))
+        if norm_key in seen_accepted:
+            continue
+        if len(accepted) >= max_entries:
+            rejected.append(f"{entry}: exceeds max {max_entries} extra PATH entries")
+            continue
+        seen_accepted.add(norm_key)
+        accepted.append(str(p_resolved))
+
+    return tuple(accepted), tuple(rejected)
+
+
+def validate_extra_path_raw(
+    raw: str,
+    *,
+    workspace_root: Path,
+    extra_mounts: Sequence[dict[str, Any]] | Sequence[Path],
+    home_dir: Path,
+    max_entries: int = MAX_EXTRA_PATH_ENTRIES,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split raw `os.pathsep`-delimited TASK_GATEWAY_EXTRA_PATH and validate every entry."""
+    if not raw or not raw.strip():
+        return (), ()
+    return validate_extra_path_entries(
+        raw.split(os.pathsep),
+        workspace_root=workspace_root,
+        extra_mounts=extra_mounts,
+        home_dir=home_dir,
+        max_entries=max_entries,
+    )
+
+
+def _read_local_extra_path_raw(
+    *,
+    env_file_map: dict[str, str],
+    env_overrides: dict[str, str] | None,
+) -> str:
+    """Read TASK_GATEWAY_EXTRA_PATH with strict precedence: env_overrides -> env_file_map -> os.environ."""
+    if env_overrides is not None and "TASK_GATEWAY_EXTRA_PATH" in env_overrides:
+        return str(env_overrides.get("TASK_GATEWAY_EXTRA_PATH") or "")
+    if "TASK_GATEWAY_EXTRA_PATH" in env_file_map:
+        fv = str(env_file_map.get("TASK_GATEWAY_EXTRA_PATH") or "")
+        if fv.strip():
+            return fv
+    return os.environ.get("TASK_GATEWAY_EXTRA_PATH", "")
 
 
 def init_context(
@@ -700,6 +1064,19 @@ def init_context(
         1024,
         4 * 1024 * 1024,
     )
+    max_read_lines = _get_int(
+        "TASK_GATEWAY_MAX_READ_LINES",
+        MAX_READ_LINES,
+        MIN_READ_LINES,
+        MAX_READ_LINES_CEILING,
+    )
+    max_batch_read_total_lines = min(4000, max(2000, max_read_lines))
+    max_output_chars = _get_int(
+        "TASK_GATEWAY_MAX_OUTPUT_CHARS",
+        MAX_OUTPUT_CHARS,
+        MIN_OUTPUT_CHARS,
+        MAX_OUTPUT_CHARS_CEILING,
+    )
     trusted_proxy_hops = _get_int("TASK_GATEWAY_TRUSTED_PROXY_HOPS", 1, 0, 10)
     sse_max_global = _get_int(
         "TASK_GATEWAY_SSE_MAX_GLOBAL",
@@ -747,6 +1124,14 @@ def init_context(
     init_allow_clipboard_read = _get_bool("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", False)
     raw_builtin_memory = get_setting("TASK_GATEWAY_BUILTIN_MEMORY", "1").strip().lower()
     init_builtin_memory_enabled = raw_builtin_memory not in ("0", "false", "off", "no")
+    init_disabled_toolsets = mcp_server.normalize_disabled_toolsets(
+        get_setting("TASK_GATEWAY_DISABLED_TOOLSETS", "")
+    )
+    if not init_builtin_memory_enabled and "memory" not in init_disabled_toolsets:
+        init_disabled_toolsets = mcp_server.normalize_disabled_toolsets((*init_disabled_toolsets, "memory"))
+    elif "memory" in init_disabled_toolsets:
+        init_builtin_memory_enabled = False
+    init_auto_compact = _get_bool("TASK_GATEWAY_AUTO_COMPACT", False)
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
     init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
@@ -767,6 +1152,16 @@ def init_context(
     env_passthrough_keys = exec_policy.parse_env_passthrough_raw(
         get_setting("TASK_GATEWAY_ENV_PASSTHROUGH", "")
     )
+    raw_extra_path = _read_local_extra_path_raw(
+        env_file_map=env_file_map,
+        env_overrides=env_overrides,
+    )
+    extra_path_dirs, extra_path_rejected = validate_extra_path_raw(
+        raw_extra_path,
+        workspace_root=init_workspace,
+        extra_mounts=init_extra_mounts,
+        home_dir=resolved_home,
+    )
 
     runtime = RuntimeConfig(
         workspace_root=init_workspace,
@@ -778,6 +1173,8 @@ def init_context(
         allow_desktop_handoff=init_allow_desktop_handoff,
         allow_clipboard_read=init_allow_clipboard_read,
         builtin_memory_enabled=init_builtin_memory_enabled,
+        disabled_toolsets=init_disabled_toolsets,
+        auto_compact_large_outputs=init_auto_compact,
         vision_provider=init_vision_provider,
         vision_base_url=init_vision_base_url,
         vision_model=init_vision_model,
@@ -789,7 +1186,23 @@ def init_context(
         on_update=on_runtime_update,
     )
 
-    main_log, audit_log_inst, logger_names = _create_isolated_loggers(log_dir, audit_log)
+    log_max_bytes = (
+        _get_int(
+            "TASK_GATEWAY_LOG_MAX_MB",
+            DEFAULT_LOG_MAX_BYTES // (1024 * 1024),
+            5,
+            100,
+        )
+        * 1024
+        * 1024
+    )
+    main_log, audit_log_inst, logger_names = _create_isolated_loggers(
+        log_dir,
+        audit_log,
+        max_bytes=log_max_bytes,
+    )
+    for rej in extra_path_rejected:
+        main_log.warning("TASK_GATEWAY_EXTRA_PATH rejected entry: %s", rej)
     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
@@ -817,13 +1230,18 @@ def init_context(
         mcp_hub=None,
         memory=None,
         collab=None,
+        max_read_lines=max_read_lines,
         max_file_write_bytes=max_file_write_bytes,
+        max_output_chars=max_output_chars,
+        max_batch_read_total_lines=max_batch_read_total_lines,
         trusted_proxy_hops=trusted_proxy_hops,
         limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,
         allow_setup_ui=allow_setup_ui,
         search_engine_pref=search_engine_pref,
         env_passthrough_keys=env_passthrough_keys,
+        extra_path_dirs=extra_path_dirs,
+        extra_path_rejected=extra_path_rejected,
         _logger_names=logger_names,
     )
 

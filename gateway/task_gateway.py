@@ -192,9 +192,13 @@ def create_app(
         allow_shell=ctx.runtime.is_allow_shell(),
         read_only=ctx.runtime.is_read_only(),
         get_runtime_state=functools.partial(ui_bridge._get_mcp_runtime_state, ctx),
+        get_capability_state=functools.partial(ui_bridge._get_mcp_capability_state, ctx),
         mcp_hub=ctx.mcp_hub,
         shutdown_event=ctx.shutdown_event,
         notification_hub=ctx.notify_hub,
+        on_tool_result=lambda _name, out_c, out_saved_c, schema_saved_c=0: ctx.record_mcp_tool_call(
+            out_c, out_saved_c, schema_saved_c
+        ),
         handlers=mcp_handlers,
     )
 
@@ -204,10 +208,18 @@ def create_app(
         bind_loop = getattr(ctx.mcp_hub, "bind_loop", None)
         if callable(bind_loop):
             bind_loop(asyncio.get_running_loop())
+        start_prewarm_fn = getattr(ctx.mcp_hub, "start_background_prewarm", None)
+        prewarm_task = start_prewarm_fn() if callable(start_prewarm_fn) else None
         try:
             yield
         finally:
             ctx.shutdown_event.set()
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
+                try:
+                    await prewarm_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             ctx.notify_hub.close_all()
             await asyncio.to_thread(ctx.procs.close_all)
             await ctx.mcp_hub.close_all()
