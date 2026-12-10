@@ -173,7 +173,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (?wait_sec=0..25&stdout_offset=N&stderr_offset=N&tail_chars=N)",
             "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
             "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
-            "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=)",
+            "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=)",
             "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules (?scope=&thread_id=)",
             "GET /v1/collab/leases": "List active advisory file leases",
         }
@@ -3118,7 +3118,13 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             limit = int(qp.get("limit") or 30)
             threads_only = _parse_bool_flag(qp.get("threads_only"), False)
             if _parse_bool_flag(qp.get("blockers_only"), False):
-                res = await asyncio.to_thread(ctx.collab.blocker_inbox, scope=scope, limit=limit)
+                include_resolved = _parse_bool_flag(qp.get("include_resolved"), False)
+                res = await asyncio.to_thread(
+                    ctx.collab.blocker_inbox,
+                    scope=scope,
+                    limit=limit,
+                    include_resolved=include_resolved,
+                )
                 return JSONResponse({"ok": True, **res})
             if threads_only:
                 res = await asyncio.to_thread(ctx.collab.list_threads, scope=scope, limit=limit)
@@ -3168,7 +3174,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             structured = body.get("structured")
             if structured is not None and not isinstance(structured, dict):
                 return _error_json(ctx, 400, "'structured' must be an object of string fields")
-            require_structured = bool(body.get("require_structured"))
+            require_structured = _parse_bool_flag(body.get("require_structured"), False)
             res = await asyncio.to_thread(
                 ctx.collab.post_message,
                 body=post_body,

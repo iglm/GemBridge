@@ -457,7 +457,12 @@ class CollabStore:
         missing: list[str] = []
         for field in required:
             value = structured.get(field)
-            text = value.strip() if isinstance(value, str) else ""
+            if isinstance(value, str):
+                if "\x00" in value:
+                    raise ValueError(f"'structured.{field}' must not contain NUL bytes")
+                text = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+            else:
+                text = ""
             if not text:
                 missing.append(field)
                 continue
@@ -725,9 +730,17 @@ class CollabStore:
         finally:
             conn.close()
 
-    def blocker_inbox(self, *, scope: str = "", limit: int = 30) -> dict[str, Any]:
+    def blocker_inbox(
+        self,
+        *,
+        scope: str = "",
+        limit: int = 30,
+        include_resolved: bool = False,
+    ) -> dict[str, Any]:
         """List active `blocked` posts oldest-first, with `age_sec` per item.
 
+        By default (`include_resolved=False`), `blocked` posts are excluded when a
+        newer active `done` post exists in the same `(scope, thread_id)`.
         The longest-waiting blocker surfaces first so peers can pick what to
         unblock; this is a read view over the same board, not a separate queue.
         """
@@ -737,13 +750,25 @@ class CollabStore:
         conn = self._connect()
         try:
             self._prune_expired_posts_if_any(conn, now)
-            filters = ["expires_at > ?", "kind = 'blocked'"]
+            filters = ["p.expires_at > ?", "p.kind = 'blocked'"]
             params: list[Any] = [now]
             if norm_scope:
-                filters.append("scope = ?")
+                filters.append("p.scope = ?")
                 params.append(norm_scope)
+            if not include_resolved:
+                filters.append(
+                    "NOT EXISTS ("
+                    "SELECT 1 FROM collab_posts d "
+                    "WHERE d.expires_at > ? "
+                    "AND d.kind = 'done' "
+                    "AND d.scope = p.scope "
+                    "AND d.thread_id = p.thread_id "
+                    "AND d.seq > p.seq"
+                    ")"
+                )
+                params.append(now)
             rows = conn.execute(
-                f"SELECT * FROM collab_posts WHERE {' AND '.join(filters)} ORDER BY seq ASC LIMIT ?",
+                f"SELECT p.* FROM collab_posts p WHERE {' AND '.join(filters)} ORDER BY p.seq ASC LIMIT ?",
                 (*params, eff_limit),
             ).fetchall()
             items = []

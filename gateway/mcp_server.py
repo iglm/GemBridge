@@ -783,7 +783,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "action": {
                     "type": "string",
                     "enum": ["read", "post", "resume", "threads", "blockers", "claim_lease", "release_lease", "leases"],
-                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; blockers: oldest-first inbox of active kind='blocked' posts; claim_lease/release_lease/leases: manage advisory file locks.",
+                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; blockers: oldest-first inbox of unresolved kind='blocked' posts; claim_lease/release_lease/leases: manage advisory file locks.",
                 },
                 "body": {"type": "string", "description": "Message body (required for action='post')."},
                 "scope": {"type": "string", "description": "Scope filter or target ('global' or 'project:<name>')."},
@@ -821,6 +821,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "lease_id": {"type": "string", "description": "Specific lease ID to release (for action='release_lease')."},
                 "all_mine": {"type": "boolean", "default": False, "description": "Release all active leases owned by caller (for action='release_lease')."},
                 "include_expired": {"type": "boolean", "default": False, "description": "Include recently expired leases (for action='leases')."},
+                "include_resolved": {"type": "boolean", "default": False, "description": "Include blockers superseded by a newer 'done' post in the same thread/scope (for action='blockers')."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1253,7 +1254,7 @@ def build_mcp_and_oauth_routes(
                     td["annotations"]["destructiveHint"] = False
                     td["annotations"]["idempotentHint"] = True
                 elif td["name"] == "collab_board":
-                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "leases"]
+                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases"]
                     td["annotations"]["readOnlyHint"] = True
                     td["annotations"]["destructiveHint"] = False
                     td["annotations"]["idempotentHint"] = True
@@ -1768,6 +1769,13 @@ def build_mcp_and_oauth_routes(
                     qp_b["scope"] = str(arguments["scope"]).strip()
                 if arguments.get("limit") is not None:
                     qp_b["limit"] = arguments["limit"]
+                if "include_resolved" in arguments and arguments["include_resolved"] is not None:
+                    raw_ir = arguments["include_resolved"]
+                    if isinstance(raw_ir, bool):
+                        if raw_ir:
+                            qp_b["include_resolved"] = "1"
+                    elif str(raw_ir).strip():
+                        qp_b["include_resolved"] = str(raw_ir).strip()
                 st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_b)
             elif act == "resume":
                 if "collab_resume" not in handlers:
