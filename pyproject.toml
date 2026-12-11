@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gembridge"
-version = "0.11.0"
-description = "Local Remote MCP server (/mcp, OAuth 2.1) + Local MCP Hub + loopback desktop console bridging cloud AI clients and local repositories."
+version = "0.11.2"
+description = "Remote MCP server (/mcp, OAuth 2.1) + unified local stdio & remote HTTP MCP Hub with multi-device federation and loopback/opt-in LAN console (--ui-lan) bridging cloud AI clients and local repositories."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -16,11 +16,16 @@ authors = [
 keywords = [
     "mcp",
     "model-context-protocol",
+    "remote-mcp",
     "gemini",
     "claude",
+    "cursor",
+    "codex",
+    "tailscale",
     "oauth2",
     "local-gateway",
     "ai-agent",
+    "meta-muse",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -67,4 +72,4 @@ include-package-data = false
 include = ["gateway*"]
 
 [tool.setuptools.package-data]
-gateway = ["ui_assets/*"]
+gateway = ["ui_assets/*", "ui_assets/locales/*.json"]
