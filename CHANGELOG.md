@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-11
+
+### Performance & Resilience
+- **Eliminated Asyncio Event-Loop Stalls (`gateway/oauth_server.py`, `gateway/hub/manager.py`, `gateway/context.py`)**:
+  - Split `OAuthStore._lock` into memory-only `_cache_lock` and SQLite `_db_lock` (strict `_db_lock -> _cache_lock` ordering) so `resolve_access_token_fast()` never stalls the Uvicorn event loop behind OAuth SQLite writes; added guarded `ctx.oauth_store.close()` during `_lifespan` shutdown.
+  - Moved `McpHub` config persistence (`_atomic_write_json` / `os.fsync` / Windows `icacls`) and source `mtime` checks off `_config_lock` and off the event loop via monotonic async snapshots (`_persist_lock` + `_persist_seq`), and added lightweight `McpHub.get_init_summary()` skipping `RemoteOAuthStore._lock` and masked tool lists during handshake.
+  - Upgraded `audit_event` logging (`_AsyncBufferedRotatingFileHandler`) to a bounded single-writer background queue with deterministic drain on `flush_audit_log()`, `flush_and_close_log_handles()`, and `close_loggers()`.
+- **Coroutine-Level OAuth Single-Flight & Control-Plane Isolation (`gateway/security.py`, `gateway/oauth_server.py`, `gateway/mcp/`, inspired by [#33](https://github.com/mingzi206-gh/GemBridge/pull/33))**:
+  - Added `asyncio.Future` single-flight coalescing in `_authenticate_bearer_async` (0 executor threads consumed by followers, strict exception propagation preventing false `401`/`429` lockouts, and `_mutation_seq` binding preventing broadcast of revoked/downgraded identities).
+  - Added a shared lazy control-plane `ThreadPoolExecutor` (`max_workers=4`, `atexit` cleanup, zero import-time threads) isolating cold OAuth DB lookups, `/oauth/*` endpoints, and MCP handshake from data-plane saturation.
+  - Hardened OAuth token coherency: bumped positive cache TTL to 300s, clamped rotated `access_expires_at` inside `_db_lock` after `BEGIN IMMEDIATE` (handling `grace_sec=0.0` safely on coarse Windows clocks), invalidated cache synchronously on `max_profile` updates and `_prune_tokens_locked` evictions, and cleared cache on `close()`.
+- **O(1) Handshake Runtime Probes & Bounded Memory-Ring Beacon (`gateway/collab_store.py`, `gateway/file_ops.py`, `gateway/ui_bridge.py`, `gateway/office_ops.py`, `gateway/routes/state.py`)**:
+  - Replaced blocking SQLite reads in `CollabStore.get_hot_handoff_beacon()` with a committed bounded memory ring (`<=200` activities / `<=32` handoffs) plus atomic `_act_pending -> _act_inflight -> _ring_activities` read-your-writes overlay (0ms wait, zero race, exact window decay); added `flush_pending_activity()` to `get_spec_summary()` and offloaded `GET /v1/spec` `_get_shell_dialect` off the event loop.
+  - Upgraded `_get_shell_dialect` (3600s, preserving `(ws, PATH)` key) and `_detect_desktop_clis_cached` (600s) to single-flight non-blocking SWR; cached `is_broad_workspace` and `office_ops` `find_spec` safely; eliminated redundant `copy.deepcopy` on read-only `tools/list` hits.
+- **Disconnect `499` Aborts & Per-Principal SSE Storm Protection (`gateway/mcp/transport.py`, `gateway/routes/exec_jobs.py`, inspired by [#33](https://github.com/mingzi206-gh/GemBridge/pull/33))**:
+  - Added race-free `499` client-disconnect handling on body read (`ClientDisconnect`), post-parse, JSON-RPC batch items, write-gate semaphore waits, and `sync_semaphore` waits while preserving v0.11.0 federation context (`with _fed_ctx():`).
+  - Added `_prune_closed_locked()` and per-principal (`family_id`) caps to `MCPNotificationHub` so a looping client minting fresh sessions cannot globally FIFO-evict other healthy clients' SSE streams; upgraded all 15 non-compliant `_asgi_*` test stubs to ASGI 3.0.
+
+### Added
+- **Refined Resume-Bundle Freshness Contract (`gateway/collab_store.py`, `gateway/routes/state.py`, `gateway/mcp/dispatch.py`, `gateway/mcp/schemas.py`, inspired by [#34](https://github.com/mingzi206-gh/GemBridge/pull/34))**:
+  - Added `generated_at`, `latest_handoff_age_sec`, `latest_activity_age_sec`, `stale_after_sec` (`0` disables, default `86400s`), `handoff_status` (`"fresh" | "stale" | "none"`), `handoff_stale`, and `leases_expiring_soon_count` (`LEASE_EXPIRING_SOON_SEC = 120.0s`, strictly below the `300s` auto-renew floor to avoid false alarms), with strict HTTP/MCP validation and compact schema footprint.
+- **Provider Policy & Safe-Use Guide (`docs/PROVIDER-POLICY.md`, `README.md`, `templates/local-architect-skill.tmpl.md`, [#36](https://github.com/mingzi206-gh/GemBridge/pull/36))**:
+  - Documented official provider terms boundaries across Gemini Apps MCP, Gemini API, and Scheduled Tasks, safe-use guardrails, and exact Pause Writes / Revoke Sessions / official verification steps on provider restrictions (thanks `@iglm`).
+
 ## [0.11.0] - 2026-12-11
 
 ### Added

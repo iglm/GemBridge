@@ -48,10 +48,10 @@ except Exception:
         from . import __version__ as _PKG_VERSION  # type: ignore[no-redef]
         from . import config as _cfg  # type: ignore[no-redef]
     except Exception:
-        _PKG_VERSION = "0.11.0"
+        _PKG_VERSION = "0.11.1"
         _cfg = None  # type: ignore[assignment]
 
-UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.0")
+UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.1")
 
 _PROXY_HEADERS = (
     "x-forwarded-for",
