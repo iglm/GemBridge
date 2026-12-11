@@ -61,12 +61,14 @@ async def _asgi_mcp_post(
         "server": ("127.0.0.1", 8787),
     }
     sent = False
+    resp_done = asyncio.Event()
 
     async def receive():
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
+        await resp_done.wait()
         return {"type": "http.disconnect"}
 
     status = 500
@@ -81,6 +83,8 @@ async def _asgi_mcp_post(
                 resp_headers[hk.decode("latin-1").lower()] = hv.decode("latin-1")
         elif msg["type"] == "http.response.body":
             chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                resp_done.set()
 
     await app(scope, receive, send)
     raw = b"".join(chunks).decode("utf-8")
@@ -161,7 +165,7 @@ class TestZeroIoHandshake(unittest.TestCase):
     def test_oauth_cache_instant_invalidation_all_lifecycle_events(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_zero_inv_") as td:
             db_path = Path(td) / "oauth.db"
-            store = mcp_server.OAuthStore(db_path, secrets.token_hex(32), refresh_grace_sec=0.06)
+            store = mcp_server.OAuthStore(db_path, secrets.token_hex(32), refresh_grace_sec=0.5)
             try:
                 cb_uri = "https://client.example/oauth/callback"
                 cid = store.register_client("LifecycleClient", [cb_uri])["client_id"]
@@ -195,14 +199,14 @@ class TestZeroIoHandshake(unittest.TestCase):
                 self.assertIsNotNone(t2)
 
                 # 3. Grace refresh clamps old access token to grace window, and post-grace replay wipes family cache
-                t3 = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=0.05)
+                t3 = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=0.4)
                 self.assertIsNotNone(t3)
                 self.assertIsNotNone(store.resolve_access_token(t2["access_token"]))
                 self.assertIsNotNone(store.resolve_access_token(t3["access_token"]))
-                time.sleep(0.08)
+                time.sleep(0.55)
                 self.assertIsNone(store.resolve_access_token(t2["access_token"]))
                 # Replay old refresh token after grace -> family wipe must immediately evict t3 from memory cache
-                replay = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=0.05)
+                replay = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=0.4)
                 self.assertIsNone(replay)
                 self.assertIsNone(store.resolve_access_token(t3["access_token"]))
 

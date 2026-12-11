@@ -25,6 +25,8 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
+import threading
 from typing import Any, Callable
 import unicodedata
 import urllib.parse
@@ -155,11 +157,28 @@ def office_install_hint(missing_pkg: str = "") -> str:
     )
 
 
+_FIND_SPEC_CACHE_LOCK = threading.Lock()
+_FIND_SPEC_CACHE: dict[tuple[str, tuple[str, ...]], bool] = {}
+_FIND_SPEC_CACHE_MAX = 64
+
+
 def _has_module(mod_name: str) -> bool:
+    if mod_name in sys.modules:
+        return sys.modules[mod_name] is not None
+    cache_key = (mod_name, tuple(sys.path))
+    with _FIND_SPEC_CACHE_LOCK:
+        hit = _FIND_SPEC_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
     try:
-        return importlib.util.find_spec(mod_name) is not None
+        found = importlib.util.find_spec(mod_name) is not None
     except (ImportError, ValueError, AttributeError):
-        return False
+        found = False
+    with _FIND_SPEC_CACHE_LOCK:
+        if len(_FIND_SPEC_CACHE) >= _FIND_SPEC_CACHE_MAX and cache_key not in _FIND_SPEC_CACHE:
+            _FIND_SPEC_CACHE.clear()
+        _FIND_SPEC_CACHE[cache_key] = found
+    return found
 
 
 def has_openpyxl() -> bool:

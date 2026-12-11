@@ -63,12 +63,14 @@ async def _asgi_req(
         "server": ("0.0.0.0", port),
     }
     sent = False
+    resp_done = asyncio.Event()
 
     async def _receive() -> dict[str, Any]:
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": raw_body, "more_body": False}
+        await resp_done.wait()
         return {"type": "http.disconnect"}
 
     status = 500
@@ -83,6 +85,8 @@ async def _asgi_req(
                 resp_headers.append((hk.decode("latin-1").lower(), hv.decode("latin-1")))
         elif msg["type"] == "http.response.body":
             chunks.append(bytes(msg.get("body") or b""))
+            if not msg.get("more_body", False):
+                resp_done.set()
 
     await app(scope, _receive, _send)
     return status, resp_headers, b"".join(chunks)
@@ -345,6 +349,7 @@ class TestLanUiSecurity(unittest.TestCase):
                     self.assertEqual(st_pc, 200)
 
                     # Audit log must record real LAN peer IP ("192.168.1.42"), NOT fake "127.0.0.1"
+                    ctx.flush_audit_log()
                     audit_lines = [
                         json.loads(ln)
                         for ln in ctx.audit_log.read_text(encoding="utf-8").splitlines()

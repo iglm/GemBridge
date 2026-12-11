@@ -103,12 +103,14 @@ async def _asgi_post_json(
         "server": ("127.0.0.1", port),
     }
     sent = False
+    resp_done = asyncio.Event()
 
     async def receive() -> dict[str, Any]:
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
+        await resp_done.wait()
         return {"type": "http.disconnect"}
 
     status = 500
@@ -123,6 +125,8 @@ async def _asgi_post_json(
                 resp_headers[hk.decode("latin-1").lower()] = hv.decode("latin-1")
         elif msg["type"] == "http.response.body":
             chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                resp_done.set()
 
     await app(scope, receive, send)
     return status, resp_headers, b"".join(chunks)
@@ -686,12 +690,14 @@ async def _asgi_post_json_or_get(
         "server": ("127.0.0.1", 18787),
     }
     sent = False
+    resp_done = asyncio.Event()
 
     async def receive() -> dict[str, Any]:
         nonlocal sent
         if not sent:
             sent = True
             return {"type": "http.request", "body": b"", "more_body": False}
+        await resp_done.wait()
         return {"type": "http.disconnect"}
 
     status = 500
@@ -706,6 +712,8 @@ async def _asgi_post_json_or_get(
                 resp_headers[hk.decode("latin-1").lower()] = hv.decode("latin-1")
         elif msg["type"] == "http.response.body":
             chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                resp_done.set()
 
     await app(scope, receive, send)
     return status, resp_headers, b"".join(chunks)

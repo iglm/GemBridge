@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import secrets
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
@@ -741,6 +742,23 @@ async def call_mcp_tool(
                 qp_r["scope"] = str(arguments["scope"]).strip()
             if arguments.get("thread_id"):
                 qp_r["thread_id"] = str(arguments["thread_id"]).strip()
+            if "stale_after_sec" in arguments and arguments["stale_after_sec"] is not None:
+                raw_stale = arguments["stale_after_sec"]
+                if (
+                    isinstance(raw_stale, bool)
+                    or not isinstance(raw_stale, (int, float))
+                    or not math.isfinite(raw_stale)
+                    or float(raw_stale) < 0.0
+                    or float(raw_stale) > 7776000.0
+                    or math.copysign(1.0, float(raw_stale)) < 0.0
+                ):
+                    return tool_err(
+                        {
+                            "ok": False,
+                            "error": "Invalid 'stale_after_sec' (must be a finite number between 0 and 7776000; 0=off)",
+                        }
+                    )
+                qp_r["stale_after_sec"] = str(float(raw_stale))
             st, data = await dispatch_internal(rt, orig_request, "collab_resume", "GET", "/v1/collab/resume", query_params=qp_r)
         elif act == "leases":
             if "collab_leases_list" not in handlers:
@@ -870,7 +888,7 @@ async def handle_jsonrpc_message(
         session_id = f"lagk_mcp_{secrets.token_hex(16)}"
         rt.remember_issued_session(session_id)
         rt.remember_session_client_name(orig_request, session_id, params)
-        st = await asyncio.to_thread(rt.runtime_state)
+        st = await rt.run_in_fast_executor(rt.runtime_state)
         eff_profile = resolve_mcp_effective_profile(rt, orig_request, st)
         ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")
         result = {

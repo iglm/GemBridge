@@ -994,12 +994,14 @@ class TestMcpHttpSecurityAndTransport(unittest.TestCase):
                 "server": ("127.0.0.1", port),
             }
             sent = False
+            resp_done = asyncio.Event()
 
             async def _receive() -> dict:
                 nonlocal sent
                 if not sent:
                     sent = True
                     return {"type": "http.request", "body": raw_body, "more_body": False}
+                await resp_done.wait()
                 return {"type": "http.disconnect"}
 
             status = 500
@@ -1019,6 +1021,8 @@ class TestMcpHttpSecurityAndTransport(unittest.TestCase):
                             set_cookies.append(v_s)
                 elif msg["type"] == "http.response.body":
                     chunks.append(bytes(msg.get("body") or b""))
+                    if not msg.get("more_body", False):
+                        resp_done.set()
 
             await app(scope, _receive, _send)  # type: ignore[misc]
             return status, hdr_map, set_cookies, b"".join(chunks)

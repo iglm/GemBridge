@@ -486,6 +486,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "all_mine": {"type": "boolean", "default": False},
                 "include_expired": {"type": "boolean", "default": False},
                 "include_resolved": {"type": "boolean", "default": False},
+                "stale_after_sec": {"type": "number", "description": "Stale threshold sec (0=off)."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1041,7 +1042,7 @@ def build_effective_tool_defs(
         with rt._tools_cache_lock:
             hit = rt._tools_list_cache.get(cache_key)
             if hit is not None:
-                return copy.deepcopy(hit)
+                return list(hit)
 
     defs = [
         copy.deepcopy(t)
@@ -1168,5 +1169,5 @@ def build_effective_tool_defs(
         with rt._tools_cache_lock:
             if len(rt._tools_list_cache) >= 16:
                 rt._tools_list_cache.clear()
-            rt._tools_list_cache[cache_key] = copy.deepcopy(defs)
-    return defs
+            rt._tools_list_cache[cache_key] = defs
+    return list(defs)

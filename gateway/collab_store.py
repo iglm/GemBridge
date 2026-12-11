@@ -66,6 +66,18 @@ MIN_LEASE_TTL_SEC = 60
 MAX_LEASE_TTL_SEC = 3600
 LEASE_RENEW_FLOOR_SEC = 300.0
 
+# Resume-bundle freshness semantics:
+# - Default staleness window is 24h (`stale_after_sec=0` disables staleness).
+# - `LEASE_EXPIRING_SOON_SEC` is strictly < `LEASE_RENEW_FLOOR_SEC` (300s) so
+#   auto-renewed 300s leases are not permanently flagged as expiring soon.
+DEFAULT_RESUME_STALE_AFTER_SEC = 86400.0
+MAX_RESUME_STALE_AFTER_SEC = 7776000.0
+LEASE_EXPIRING_SOON_SEC = 120.0
+
+_BEACON_RING_MAX_ACTIVITIES = 200
+_BEACON_RING_MAX_HANDOFFS = 32
+_BEACON_RING_WINDOW_HOURS = 72.0
+
 DEFAULT_MAX_POSTS = 4000
 MAX_BODY_CHARS = 4000
 MAX_THREAD_ID_CHARS = 64
@@ -168,8 +180,18 @@ class CollabStore:
         self._beacon_lock = threading.Lock()
         self._beacon_gen = 0
         self._beacon_cache: dict[float, tuple[int, float, dict[str, Any] | None]] = {}
+        self._ring_activities: collections.deque[tuple[float, str, str, str]] = collections.deque(
+            maxlen=_BEACON_RING_MAX_ACTIVITIES
+        )
+        self._ring_activities_complete = False
+        self._ring_handoffs: collections.deque[tuple[int, str, str, str, float, float]] = collections.deque(
+            maxlen=_BEACON_RING_MAX_HANDOFFS
+        )
+        self._ring_handoffs_complete = False
         self._act_lock = threading.Lock()
         self._act_pending: collections.deque[tuple[str, str, str, str, str, str, int, str, float]] = collections.deque(maxlen=256)
+        self._act_inflight: dict[int, list[tuple[str, str, str, str, str, str, int, str, float]]] = {}
+        self._act_batch_seq = 0
         self._act_wake = threading.Event()
         self._act_idle = threading.Event()
         self._act_idle.set()
@@ -316,13 +338,71 @@ class CollabStore:
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
+                act_entries, act_complete, h_entries, h_complete = self._query_beacon_ring_seeds(conn, time.time())
+                with self._beacon_lock:
+                    self._ring_activities = collections.deque(act_entries, maxlen=_BEACON_RING_MAX_ACTIVITIES)
+                    self._ring_activities_complete = act_complete
+                    self._ring_handoffs = collections.deque(h_entries, maxlen=_BEACON_RING_MAX_HANDOFFS)
+                    self._ring_handoffs_complete = h_complete
+                    self._beacon_gen += 1
+                    self._beacon_cache.clear()
             finally:
                 conn.close()
 
-    def _invalidate_beacon_cache(self) -> None:
+    @staticmethod
+    def _query_beacon_ring_seeds(
+        conn: sqlite3.Connection, now: float
+    ) -> tuple[list[tuple[float, str, str, str]], bool, list[tuple[int, str, str, str, float, float]], bool]:
+        cutoff_72h = now - _BEACON_RING_WINDOW_HOURS * 3600.0
+        act_rows = conn.execute(
+            """
+            SELECT created_at, author, scope, action
+            FROM activity_trail
+            WHERE created_at >= ?
+            ORDER BY seq DESC
+            LIMIT ?
+            """,
+            (cutoff_72h, _BEACON_RING_MAX_ACTIVITIES + 1),
+        ).fetchall()
+        act_complete = len(act_rows) <= _BEACON_RING_MAX_ACTIVITIES
+        act_entries = [
+            (float(r["created_at"]), str(r["author"]), str(r["scope"]), str(r["action"]))
+            for r in reversed(act_rows[:_BEACON_RING_MAX_ACTIVITIES])
+        ]
+
+        h_rows = conn.execute(
+            """
+            SELECT seq, author, scope, thread_id, created_at, expires_at
+            FROM collab_posts
+            WHERE kind = 'handoff' AND expires_at > ? AND created_at >= ?
+            ORDER BY seq DESC
+            LIMIT ?
+            """,
+            (now, cutoff_72h, _BEACON_RING_MAX_HANDOFFS + 1),
+        ).fetchall()
+        h_complete = len(h_rows) <= _BEACON_RING_MAX_HANDOFFS
+        h_entries = [
+            (
+                int(r["seq"]),
+                str(r["author"]),
+                str(r["scope"]),
+                str(r["thread_id"]),
+                float(r["created_at"]),
+                float(r["expires_at"]),
+            )
+            for r in reversed(h_rows[:_BEACON_RING_MAX_HANDOFFS])
+        ]
+        return act_entries, act_complete, h_entries, h_complete
+
+    def _invalidate_beacon_cache(self, *, reset_rings: bool = True) -> None:
         with self._beacon_lock:
             self._beacon_gen += 1
             self._beacon_cache.clear()
+            if reset_rings:
+                self._ring_activities.clear()
+                self._ring_activities_complete = False
+                self._ring_handoffs.clear()
+                self._ring_handoffs_complete = False
 
     def close(self) -> None:
         """Flush pending async activity and truncate WAL journal cleanly for Windows teardown."""
@@ -383,6 +463,14 @@ class CollabStore:
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
+                with self._beacon_lock:
+                    if self._ring_handoffs:
+                        self._ring_handoffs = collections.deque(
+                            (h for h in self._ring_handoffs if h[5] > now),
+                            maxlen=_BEACON_RING_MAX_HANDOFFS,
+                        )
+                    self._beacon_gen += 1
+                    self._beacon_cache.clear()
 
     def _prune_expired_leases_if_any(self, conn: sqlite3.Connection, now: float) -> None:
         has_expired = conn.execute(
@@ -670,7 +758,8 @@ class CollabStore:
 
                     # Cap total posts by pruning oldest non-directive posts first
                     total = int(conn.execute("SELECT COUNT(*) FROM collab_posts").fetchone()[0])
-                    if total > self.max_posts:
+                    pruned_excess = total > self.max_posts
+                    if pruned_excess:
                         excess = total - self.max_posts
                         conn.execute(
                             """
@@ -687,7 +776,34 @@ class CollabStore:
 
                     row = conn.execute("SELECT * FROM collab_posts WHERE seq = ?", (new_seq,)).fetchone()
                     conn.execute("COMMIT;")
-                    self._invalidate_beacon_cache()
+                    cutoff_72h = now - _BEACON_RING_WINDOW_HOURS * 3600.0
+                    with self._beacon_lock:
+                        if pruned_excess:
+                            self._ring_handoffs.clear()
+                            self._ring_handoffs_complete = False
+                        elif clean_kind == "handoff":
+                            if self._ring_handoffs_complete:
+                                kept_h = [
+                                    h for h in self._ring_handoffs
+                                    if h[5] > now and h[4] >= cutoff_72h
+                                ]
+                                if len(kept_h) >= _BEACON_RING_MAX_HANDOFFS:
+                                    self._ring_handoffs.clear()
+                                    self._ring_handoffs_complete = False
+                                else:
+                                    self._ring_handoffs = collections.deque(
+                                        kept_h, maxlen=_BEACON_RING_MAX_HANDOFFS
+                                    )
+                                    self._ring_handoffs.append(
+                                        (new_seq, clean_author, clean_scope, clean_thread, now, expires_at)
+                                    )
+                        elif self._ring_handoffs:
+                            self._ring_handoffs = collections.deque(
+                                (h for h in self._ring_handoffs if h[5] > now),
+                                maxlen=_BEACON_RING_MAX_HANDOFFS,
+                            )
+                        self._beacon_gen += 1
+                        self._beacon_cache.clear()
                     post = self._post_row_to_dict(row)
                     return {"ok": True, "seq": new_seq, "post": post}
                 except Exception:
@@ -1273,8 +1389,34 @@ class CollabStore:
             finally:
                 conn.close()
 
-    def get_resume_bundle(self, *, scope: str = "", thread_id: str = "") -> dict[str, Any]:
-        """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases."""
+    def get_resume_bundle(
+        self,
+        *,
+        scope: str = "",
+        thread_id: str = "",
+        stale_after_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases.
+
+        Additive freshness fields (`generated_at`, `latest_handoff_age_sec`,
+        `latest_activity_age_sec`, `stale_after_sec`, `handoff_status`,
+        `handoff_stale`, `leases_expiring_soon_count`) let polling clients assess
+        handoff and lease freshness without client-side clock math.
+        """
+        if stale_after_sec is None:
+            eff_stale_after = DEFAULT_RESUME_STALE_AFTER_SEC
+        elif isinstance(stale_after_sec, bool) or not isinstance(stale_after_sec, (int, float)):
+            raise ValueError(
+                f"stale_after_sec must be a finite number between 0 and {int(MAX_RESUME_STALE_AFTER_SEC)}"
+            )
+        else:
+            val = float(stale_after_sec)
+            if not math.isfinite(val) or val < 0.0 or val > MAX_RESUME_STALE_AFTER_SEC:
+                raise ValueError(
+                    f"stale_after_sec must be between 0 and {int(MAX_RESUME_STALE_AFTER_SEC)}"
+                )
+            eff_stale_after = 0.0 if val == 0.0 else val
+
         self.flush_pending_activity()
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
@@ -1338,15 +1480,45 @@ class CollabStore:
             )
 
             recent_activity = self._fetch_recent_activity_conn(conn, scope=norm_scope, limit=10, max_age_hours=24.0, now=now)
+            active_leases = [self._lease_row_to_dict(r, now) for r in lease_rows]
+            latest_handoff_age_sec = (
+                max(0, int(now - float(handoff_row["created_at"])))
+                if handoff_row is not None
+                else None
+            )
+            latest_activity_age_sec = (
+                max(0, int(now - float(recent_activity[-1]["created_at"])))
+                if recent_activity
+                else None
+            )
+            if latest_handoff_age_sec is None:
+                handoff_status = "none"
+            elif eff_stale_after > 0.0 and latest_handoff_age_sec > eff_stale_after:
+                handoff_status = "stale"
+            else:
+                handoff_status = "fresh"
+            handoff_stale = handoff_status == "stale"
+            leases_expiring_soon_count = sum(
+                1
+                for lse in active_leases
+                if 0.0 < (float(lse["lease_until"]) - now) <= LEASE_EXPIRING_SOON_SEC
+            )
 
             return {
+                "generated_at": round(now, 3),
+                "latest_handoff_age_sec": latest_handoff_age_sec,
+                "latest_activity_age_sec": latest_activity_age_sec,
+                "stale_after_sec": float(eff_stale_after),
+                "handoff_status": handoff_status,
+                "handoff_stale": handoff_stale,
+                "leases_expiring_soon_count": leases_expiring_soon_count,
                 "scope": norm_scope or "all",
                 "thread_id": clean_thread,
                 "latest_handoff": self._post_row_to_dict(handoff_row) if handoff_row else None,
                 "active_directives": [self._post_row_to_dict(r) for r in reversed(directive_rows)],
                 "recent_posts": [self._post_row_to_dict(r) for r in recent_rows],
                 "recent_activity": recent_activity,
-                "active_leases": [self._lease_row_to_dict(r, now) for r in lease_rows],
+                "active_leases": active_leases,
                 "max_seq": max_seq,
                 "trust_note": UNTRUSTED_COLLAB_NOTE,
             }
@@ -1355,6 +1527,7 @@ class CollabStore:
 
     def get_spec_summary(self, *, project: str = "", max_tokens: int = 180) -> dict[str, Any]:
         """Compact Turn-0 summary (latest 2 active handoffs/directives + active lease count)."""
+        self.flush_pending_activity()
         budget = max(40, int(max_tokens))
         proj_scope = normalize_scope(project, allow_empty=True) if (project and project.strip()) else ""
         now = time.time()
@@ -1545,12 +1718,23 @@ class CollabStore:
             now,
         )
 
+    def _discard_inflight(self, inflight_id: int) -> None:
+        with self._act_lock:
+            if inflight_id in self._act_inflight:
+                self._act_inflight.pop(inflight_id, None)
+                with self._beacon_lock:
+                    self._beacon_gen += 1
+                    self._beacon_cache.clear()
+
     def _write_activity_rows_locked(
-        self, rows: Sequence[tuple[str, str, str, str, str, str, int, str, float]]
+        self,
+        rows: Sequence[tuple[str, str, str, str, str, str, int, str, float]],
+        *,
+        inflight_id: int | None = None,
     ) -> None:
         if not rows or not self.db_path.parent.exists():
             return
-        cutoff_72h = time.time() - 72.0 * 3600.0
+        cutoff_72h = time.time() - _BEACON_RING_WINDOW_HOURS * 3600.0
         with self._lock:
             if not self.db_path.exists():
                 return
@@ -1568,13 +1752,24 @@ class CollabStore:
                         rows,
                     )
                     total = int(conn.execute("SELECT COUNT(*) FROM activity_trail").fetchone()[0])
-                    if total > 200:
+                    if total > _BEACON_RING_MAX_ACTIVITIES:
                         conn.execute(
                             "DELETE FROM activity_trail WHERE seq IN (SELECT seq FROM activity_trail ORDER BY seq ASC LIMIT ?)",
-                            (total - 200,),
+                            (total - _BEACON_RING_MAX_ACTIVITIES,),
                         )
                     conn.execute("COMMIT;")
-                    self._invalidate_beacon_cache()
+                    with self._act_lock:
+                        if inflight_id is not None:
+                            self._act_inflight.pop(inflight_id, None)
+                        with self._beacon_lock:
+                            if self._ring_activities_complete:
+                                kept_acts = [a for a in self._ring_activities if a[0] >= cutoff_72h]
+                                ring = collections.deque(kept_acts, maxlen=_BEACON_RING_MAX_ACTIVITIES)
+                                for r in rows:
+                                    ring.append((float(r[8]), str(r[2]), str(r[0]), str(r[1])))
+                                self._ring_activities = ring
+                            self._beacon_gen += 1
+                            self._beacon_cache.clear()
                 except Exception:
                     conn.execute("ROLLBACK;")
                     raise
@@ -1588,16 +1783,22 @@ class CollabStore:
             while True:
                 with self._act_lock:
                     if not self._act_pending:
-                        self._act_idle.set()
+                        if not self._act_inflight:
+                            self._act_idle.set()
                         if self._act_closed:
                             return
                         break
                     batch = list(self._act_pending)
                     self._act_pending.clear()
+                    self._act_batch_seq += 1
+                    bid = self._act_batch_seq
+                    self._act_inflight[bid] = batch
                 try:
-                    self._write_activity_rows_locked(batch)
+                    self._write_activity_rows_locked(batch, inflight_id=bid)
                 except Exception:
                     pass
+                finally:
+                    self._discard_inflight(bid)
 
     def flush_pending_activity(self, *, timeout: float = 2.0, stop: bool = False) -> None:
         """Fast-path O(1) no-op when idle; otherwise flush enqueued activity for read-your-writes consistency."""
@@ -1605,6 +1806,7 @@ class CollabStore:
             return
         thread_to_join: threading.Thread | None = None
         inline_batch: list[tuple[str, str, str, str, str, str, int, str, float]] = []
+        inline_bid: int | None = None
         with self._act_lock:
             if stop:
                 self._act_closed = True
@@ -1616,15 +1818,21 @@ class CollabStore:
             elif self._act_pending:
                 inline_batch = list(self._act_pending)
                 self._act_pending.clear()
-            else:
+                self._act_batch_seq += 1
+                inline_bid = self._act_batch_seq
+                self._act_inflight[inline_bid] = inline_batch
+            elif not self._act_inflight:
                 self._act_idle.set()
         if inline_batch:
             try:
-                self._write_activity_rows_locked(inline_batch)
+                self._write_activity_rows_locked(inline_batch, inflight_id=inline_bid)
             except Exception:
                 pass
+            finally:
+                if inline_bid is not None:
+                    self._discard_inflight(inline_bid)
             with self._act_lock:
-                if not self._act_pending:
+                if not self._act_pending and not self._act_inflight:
                     self._act_idle.set()
         if thread_to_join is not None:
             if stop:
@@ -1633,16 +1841,27 @@ class CollabStore:
                 self._act_idle.wait(timeout=max(0.1, float(timeout)))
             if stop:
                 stragglers: list[tuple[str, str, str, str, str, str, int, str, float]] = []
+                straggler_bid: int | None = None
                 with self._act_lock:
                     if self._act_pending:
                         stragglers = list(self._act_pending)
                         self._act_pending.clear()
-                    self._act_idle.set()
+                        self._act_batch_seq += 1
+                        straggler_bid = self._act_batch_seq
+                        self._act_inflight[straggler_bid] = stragglers
+                    elif not self._act_inflight:
+                        self._act_idle.set()
                 if stragglers:
                     try:
-                        self._write_activity_rows_locked(stragglers)
+                        self._write_activity_rows_locked(stragglers, inflight_id=straggler_bid)
                     except Exception:
                         pass
+                    finally:
+                        if straggler_bid is not None:
+                            self._discard_inflight(straggler_bid)
+                    with self._act_lock:
+                        if not self._act_pending and not self._act_inflight:
+                            self._act_idle.set()
 
     def record_activity_async(
         self,
@@ -1681,7 +1900,9 @@ class CollabStore:
                 self._act_thread = t
                 t.start()
             self._act_wake.set()
-        self._invalidate_beacon_cache()
+            with self._beacon_lock:
+                self._beacon_gen += 1
+                self._beacon_cache.clear()
 
     def record_activity(
         self,
@@ -1729,20 +1950,118 @@ class CollabStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _compute_beacon_from_memory(
+        *,
+        now: float,
+        cutoff: float,
+        ring_handoffs: list[tuple[int, str, str, str, float, float]],
+        ring_acts: list[tuple[float, str, str, str]],
+        inflight_rows: list[tuple[str, str, str, str, str, str, int, str, float]],
+        pending_rows: list[tuple[str, str, str, str, str, str, int, str, float]],
+    ) -> dict[str, Any] | None:
+        h_entry: tuple[int, str, str, str, float, float] | None = None
+        for item in reversed(ring_handoffs):
+            if item[5] > now and item[4] >= cutoff:
+                h_entry = item
+                break
+
+        if inflight_rows or pending_rows:
+            cutoff_72h = now - _BEACON_RING_WINDOW_HOURS * 3600.0
+            kept_ring = [a for a in ring_acts if a[0] >= cutoff_72h]
+            overlay = [
+                (float(r[8]), str(r[2]), str(r[0]), str(r[1]))
+                for r in (*inflight_rows, *pending_rows)
+            ]
+            combined = kept_ring + overlay
+            if len(combined) > _BEACON_RING_MAX_ACTIVITIES:
+                combined = combined[-_BEACON_RING_MAX_ACTIVITIES:]
+        else:
+            combined = ring_acts
+
+        act_cnt = 0
+        last_act: tuple[float, str, str, str] | None = None
+        for a in combined:
+            if a[0] >= cutoff:
+                act_cnt += 1
+                last_act = a
+
+        if h_entry is None and act_cnt == 0:
+            return None
+        return {
+            "has_handoff": h_entry is not None,
+            "handoff_seq": int(h_entry[0]) if h_entry is not None else None,
+            "handoff_author": str(h_entry[1]) if h_entry is not None else "",
+            "handoff_scope": str(h_entry[2]) if h_entry is not None else "",
+            "handoff_thread": str(h_entry[3]) if h_entry is not None else "",
+            "handoff_age_min": max(0, int((now - float(h_entry[4])) // 60)) if h_entry is not None else None,
+            "recent_activity_count": act_cnt,
+            "last_actor": str(last_act[1]) if last_act is not None else "",
+            "last_scope": str(last_act[2]) if last_act is not None else "",
+            "last_action": str(last_act[3]) if last_act is not None else "",
+            "last_age_min": max(0, int((now - float(last_act[0])) // 60)) if last_act is not None else None,
+        }
+
     def get_hot_handoff_beacon(self, *, max_age_hours: float = 24.0) -> dict[str, Any] | None:
         """
         Fast (<0.5ms) factual metadata-only check for active handoffs or recent edits.
         NEVER includes untrusted post body text so it is safe to inject into `initialize.instructions`.
         """
-        self.flush_pending_activity()
         now = time.time()
         age_key = max(1.0, float(max_age_hours))
-        with self._beacon_lock:
-            gen_before = self._beacon_gen
-            cached = self._beacon_cache.get(age_key)
-            if cached is not None and cached[0] == gen_before and 0.0 <= (now - cached[1]) < 30.0:
-                return dict(cached[2]) if cached[2] is not None else None
         cutoff = now - age_key * 3600.0
+
+        # Zero-SQLite fast path when within the 72h ring window and both rings are complete.
+        # Combines committed rings + live inflight/pending async overlay atomically under locks
+        # for immediate read-your-writes visibility with 0ms wait and zero SQLite I/O.
+        if age_key <= _BEACON_RING_WINDOW_HOURS:
+            ring_acts: list[tuple[float, str, str, str]] = []
+            ring_handoffs: list[tuple[int, str, str, str, float, float]] = []
+            inflight_rows: list[tuple[str, str, str, str, str, str, int, str, float]] = []
+            pending_rows: list[tuple[str, str, str, str, str, str, int, str, float]] = []
+            with self._act_lock:
+                closed = self._act_closed
+                if not closed:
+                    inflight_rows = [r for batch in self._act_inflight.values() for r in batch]
+                    pending_rows = list(self._act_pending)
+                with self._beacon_lock:
+                    rings_ready = (
+                        not closed
+                        and self._ring_activities_complete
+                        and self._ring_handoffs_complete
+                    )
+                    if rings_ready:
+                        ring_acts = list(self._ring_activities)
+                        ring_handoffs = list(self._ring_handoffs)
+            if rings_ready:
+                return self._compute_beacon_from_memory(
+                    now=now,
+                    cutoff=cutoff,
+                    ring_handoffs=ring_handoffs,
+                    ring_acts=ring_acts,
+                    inflight_rows=inflight_rows,
+                    pending_rows=pending_rows,
+                )
+
+        # Fallback to SQLite when age_key > 72h, store is closed, or rings are incomplete.
+        self.flush_pending_activity()
+        now = time.time()
+        cutoff = now - age_key * 3600.0
+        with self._act_lock:
+            closed_fb = self._act_closed
+            with self._beacon_lock:
+                gen_before = self._beacon_gen
+                need_reseed = (
+                    not closed_fb
+                    and (not self._ring_activities_complete or not self._ring_handoffs_complete)
+                )
+                cached = self._beacon_cache.get(age_key)
+                if (
+                    cached is not None
+                    and cached[0] == gen_before
+                    and 0.0 <= (now - cached[1]) < 30.0
+                ):
+                    return dict(cached[2]) if cached[2] is not None else None
         conn = self._connect()
         try:
             h_row = conn.execute(
@@ -1762,6 +2081,24 @@ class CollabStore:
                 "SELECT seq, author, scope, action, ok, created_at FROM activity_trail WHERE created_at >= ? ORDER BY seq DESC LIMIT 1",
                 (cutoff,),
             ).fetchone()
+            if need_reseed:
+                act_entries, act_complete, h_entries, h_complete = self._query_beacon_ring_seeds(conn, now)
+                with self._act_lock:
+                    with self._beacon_lock:
+                        if (
+                            not self._act_closed
+                            and self._beacon_gen == gen_before
+                            and not self._act_pending
+                            and not self._act_inflight
+                        ):
+                            self._ring_activities = collections.deque(
+                                act_entries, maxlen=_BEACON_RING_MAX_ACTIVITIES
+                            )
+                            self._ring_activities_complete = act_complete
+                            self._ring_handoffs = collections.deque(
+                                h_entries, maxlen=_BEACON_RING_MAX_HANDOFFS
+                            )
+                            self._ring_handoffs_complete = h_complete
             if h_row is None and act_cnt == 0:
                 with self._beacon_lock:
                     if self._beacon_gen == gen_before:
