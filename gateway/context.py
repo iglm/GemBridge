@@ -480,6 +480,9 @@ class GatewayContext:
     )
     global_recovery_checks: collections.deque[float] = field(default_factory=collections.deque)
     auth_lock: threading.Lock = field(default_factory=threading.Lock)
+    _oauth_inflight: dict[tuple[int, int, str], tuple[int | None, asyncio.Future[Any]]] = field(
+        default_factory=dict, repr=False
+    )
     overview_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     _native_overview_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict, repr=False)
     _rg_engine_cache: tuple[str, str, float, str] | None = field(default=None, repr=False)
@@ -732,6 +735,17 @@ class GatewayContext:
             self._sync_semaphore_loop = loop
         return self._sync_semaphore
 
+    def flush_audit_log(self, timeout: float = 2.0) -> None:
+        """Deterministically drain queued audit events to disk without closing log handles."""
+        for handler in list(self.audit_logger.handlers):
+            try:
+                if isinstance(handler, _AsyncBufferedRotatingFileHandler):
+                    handler.flush(timeout=timeout)
+                else:
+                    handler.flush()
+            except Exception:
+                pass
+
     def flush_and_close_log_handles(self) -> None:
         """Close underlying log file streams (releasing OS locks on Windows; handlers re-open on next write)."""
         self.flush_mcp_metrics(stop=False)
@@ -758,7 +772,11 @@ class GatewayContext:
             for handler in list(logger.handlers):
                 try:
                     handler.flush()
-                    handler.close()
+                    close_perm = getattr(handler, "close_permanent", None)
+                    if callable(close_perm):
+                        close_perm()
+                    else:
+                        handler.close()
                 except Exception:
                     pass
                 try:
@@ -827,6 +845,7 @@ def _resolve_context_security_profile(
 
 
 DEFAULT_LOG_MAX_BYTES = 25 * 1024 * 1024
+DEFAULT_AUDIT_QUEUE_MAXSIZE = 2048
 _LOG_ROLLOVER_COOLDOWN_SEC = 30.0
 
 
@@ -857,6 +876,260 @@ class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
                     self.stream = self._open()
                 except OSError:
                     pass
+
+
+class _AsyncBufferedRotatingFileHandler(_WindowsSafeRotatingFileHandler):
+    """
+    Bounded single-writer background daemon rotating file handler for hot-path audit events.
+
+    - `handle()`/`emit()` format the record and enqueue O(1) under `_q_lock` without touching
+      `_io_lock` or `self.lock`, so disk I/O or Windows rollover never stalls the asyncio loop.
+    - A lazily spawned daemon writer thread drains queued lines in batches with a single flush.
+    - `flush()` deterministically blocks until all prior enqueued lines are written and flushed.
+    - `close()` drains, joins the writer thread, and releases the OS file stream (re-openable on
+      subsequent writes, safe for Windows `TemporaryDirectory` cleanup).
+    - `close_permanent()` permanently stops background spawning; post-close emits fall back to
+      inline write-and-close so no OS handle leaks.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        max_queue_size: int = DEFAULT_AUDIT_QUEUE_MAXSIZE,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._q_lock = threading.Lock()
+        self._cond = threading.Condition(self._q_lock)
+        self._io_lock = threading.RLock()
+        self._pending: collections.deque[tuple[int, str]] = collections.deque(
+            maxlen=max(16, int(max_queue_size))
+        )
+        self._enqueued_seq: int = 0
+        self._flushed_seq: int = 0
+        self._dropped_count: int = 0
+        self._stopping: bool = False
+        self._closed: bool = False
+        self._thread: threading.Thread | None = None
+
+    @property
+    def dropped_count(self) -> int:
+        with self._cond:
+            return self._dropped_count
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        rv = self.filter(record)
+        if rv:
+            self.emit(record)
+        return bool(rv)
+
+    def _close_stream_io_locked(self) -> None:
+        if self.stream is not None:
+            try:
+                self.stream.flush()
+            except Exception:
+                pass
+            stream = self.stream
+            self.stream = None
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _write_lines_io(self, lines: list[str], *, close_after: bool = False) -> None:
+        if not lines:
+            return
+        with self._io_lock:
+            try:
+                if self.stream is None:
+                    if not Path(self.baseFilename).parent.exists():
+                        return
+                    self.stream = self._open()
+                enc = self.encoding or "utf-8"
+                if self.maxBytes > 0:
+                    total_bytes = sum(len(ln.encode(enc, errors="replace")) for ln in lines)
+                    self.stream.seek(0, os.SEEK_END)
+                    if (self.stream.tell() + total_bytes) < self.maxBytes:
+                        self.stream.write("".join(lines))
+                    else:
+                        for ln in lines:
+                            if self.stream is None:
+                                self.stream = self._open()
+                            self.stream.seek(0, os.SEEK_END)
+                            ln_bytes = len(ln.encode(enc, errors="replace"))
+                            if (
+                                not (
+                                    self._rollover_blocked_until > 0.0
+                                    and time.monotonic() < self._rollover_blocked_until
+                                )
+                                and (self.stream.tell() + ln_bytes) >= self.maxBytes
+                            ):
+                                self.doRollover()
+                                if self.stream is None:
+                                    self.stream = self._open()
+                            self.stream.write(ln)
+                else:
+                    self.stream.write("".join(lines))
+                if self.stream is not None:
+                    self.stream.flush()
+            except OSError:
+                pass
+            finally:
+                if close_after:
+                    self._close_stream_io_locked()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending and not self._stopping and not self._closed:
+                    self._cond.wait(timeout=0.5)
+                if not self._pending:
+                    self._cond.notify_all()
+                    return
+                batch = list(self._pending)
+                self._pending.clear()
+                batch_max_seq = batch[-1][0]
+            lines = [ln for _, ln in batch]
+            try:
+                self._write_lines_io(lines)
+            except Exception:
+                pass
+            with self._cond:
+                if batch_max_seq > self._flushed_seq:
+                    self._flushed_seq = batch_max_seq
+                self._cond.notify_all()
+                if (self._stopping or self._closed) and not self._pending:
+                    return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record) + self.terminator
+        except Exception:
+            self.handleError(record)
+            return
+        inline = False
+        close_after = False
+        with self._cond:
+            if self._closed or self._stopping:
+                inline = True
+                close_after = self._closed
+            else:
+                if self._pending.maxlen is not None and len(self._pending) >= self._pending.maxlen:
+                    self._dropped_count += 1
+                self._enqueued_seq += 1
+                self._pending.append((self._enqueued_seq, line))
+                if self._thread is None or not self._thread.is_alive():
+                    t = threading.Thread(
+                        target=self._writer_loop,
+                        name="gembridge-audit-writer",
+                        daemon=True,
+                    )
+                    self._thread = t
+                    t.start()
+                self._cond.notify_all()
+        if inline:
+            self._write_lines_io([line], close_after=close_after)
+
+    def flush(self, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        inline_lines: list[str] = []
+        inline_max_seq = 0
+        with self._cond:
+            target_seq = self._enqueued_seq
+            t = self._thread
+            worker_alive = t is not None and t.is_alive() and t is not threading.current_thread()
+            if not worker_alive:
+                if self._pending:
+                    batch = list(self._pending)
+                    self._pending.clear()
+                    inline_lines = [ln for _, ln in batch]
+                    inline_max_seq = batch[-1][0]
+                elif target_seq > self._flushed_seq:
+                    self._flushed_seq = target_seq
+            else:
+                self._cond.notify_all()
+                while self._flushed_seq < target_seq:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    if self._thread is None or not self._thread.is_alive():
+                        if self._pending:
+                            batch = list(self._pending)
+                            self._pending.clear()
+                            inline_lines = [ln for _, ln in batch]
+                            inline_max_seq = batch[-1][0]
+                        break
+                    self._cond.wait(timeout=rem)
+        if inline_lines:
+            self._write_lines_io(inline_lines)
+            with self._cond:
+                if inline_max_seq > self._flushed_seq:
+                    self._flushed_seq = inline_max_seq
+                self._cond.notify_all()
+        with self._io_lock:
+            if self.stream is not None:
+                try:
+                    self.stream.flush()
+                except Exception:
+                    pass
+
+    def _drain_and_stop(self, *, permanent: bool = False, timeout: float = 2.0) -> None:
+        thread_to_join: threading.Thread | None = None
+        inline_lines: list[str] = []
+        inline_max_seq = 0
+        with self._cond:
+            self._stopping = True
+            if permanent:
+                self._closed = True
+            t = self._thread
+            worker_alive = t is not None and t.is_alive() and t is not threading.current_thread()
+            if worker_alive:
+                thread_to_join = t
+                self._cond.notify_all()
+            elif self._pending:
+                batch = list(self._pending)
+                self._pending.clear()
+                inline_lines = [ln for _, ln in batch]
+                inline_max_seq = batch[-1][0]
+        if inline_lines:
+            self._write_lines_io(inline_lines)
+            with self._cond:
+                if inline_max_seq > self._flushed_seq:
+                    self._flushed_seq = inline_max_seq
+                self._cond.notify_all()
+        if thread_to_join is not None:
+            thread_to_join.join(timeout=max(0.1, float(timeout)))
+            stragglers: list[str] = []
+            straggler_seq = 0
+            with self._cond:
+                if self._pending:
+                    batch = list(self._pending)
+                    self._pending.clear()
+                    stragglers = [ln for _, ln in batch]
+                    straggler_seq = batch[-1][0]
+                if not thread_to_join.is_alive():
+                    self._thread = None
+            if stragglers:
+                self._write_lines_io(stragglers)
+                with self._cond:
+                    if straggler_seq > self._flushed_seq:
+                        self._flushed_seq = straggler_seq
+                    self._cond.notify_all()
+        with self._io_lock:
+            if permanent:
+                super().close()
+            else:
+                self._close_stream_io_locked()
+        if not permanent:
+            with self._cond:
+                self._stopping = False
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        self._drain_and_stop(permanent=False)
+
+    def close_permanent(self) -> None:
+        self._drain_and_stop(permanent=True)
 
 
 def _resolve_log_max_bytes(
@@ -902,7 +1175,7 @@ def _create_isolated_loggers(
     audit_log_inst = logging.getLogger(audit_name)
     audit_log_inst.setLevel(logging.INFO)
     audit_log_inst.propagate = False
-    afh = _WindowsSafeRotatingFileHandler(
+    afh = _AsyncBufferedRotatingFileHandler(
         audit_log, maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     afh.setFormatter(logging.Formatter("%(message)s"))

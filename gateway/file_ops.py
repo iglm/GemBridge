@@ -1353,33 +1353,85 @@ def _detect_shell_dialect_for_bin(bin_path: str) -> str:
     return f"Linux POSIX {base_name}"
 
 
-_SHELL_DIALECT_TTL_SEC = 60.0
+_SHELL_DIALECT_TTL_SEC = 3600.0
+_SHELL_DIALECT_CACHE_MAX = 32
 _SHELL_DIALECT_CACHE_LOCK = threading.Lock()
 _SHELL_DIALECT_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 
 
-def _get_shell_dialect(ctx: GatewayContext) -> str:
-    ws = ctx.get_workspace_root()
-    cache_key = (str(ws), os.environ.get("PATH", ""))
-    now = time.monotonic()
-    with _SHELL_DIALECT_CACHE_LOCK:
-        hit = _SHELL_DIALECT_CACHE.get(cache_key)
-        if hit is not None and (now - hit[0]) < _SHELL_DIALECT_TTL_SEC:
-            return hit[1]
+class _ShellDialectFlight:
+    __slots__ = ("event", "value", "has_value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: str = ""
+        self.has_value: bool = False
+        self.error: BaseException | None = None
+
+
+_SHELL_DIALECT_INFLIGHT: dict[tuple[str, str], _ShellDialectFlight] = {}
+
+
+def _probe_shell_dialect(ws: Path) -> str:
     if os.name == "nt":
         ps_bin = (
             cfg.find_executable_safe(("pwsh.exe",), exclude_dirs=(ws,))
             or cfg.find_executable_safe(("powershell.exe",), exclude_dirs=(ws,))
             or ""
         )
-        dialect = _detect_shell_dialect_for_bin(ps_bin)
-    else:
-        sh_bin = cfg.find_executable_safe(("bash", "sh"), exclude_dirs=(ws,)) or "sh"
-        dialect = _detect_shell_dialect_for_bin(sh_bin)
+        return _detect_shell_dialect_for_bin(ps_bin)
+    sh_bin = cfg.find_executable_safe(("bash", "sh"), exclude_dirs=(ws,)) or "sh"
+    return _detect_shell_dialect_for_bin(sh_bin)
+
+
+def _get_shell_dialect(ctx: GatewayContext) -> str:
+    ws = ctx.get_workspace_root()
+    cache_key = (str(ws), os.environ.get("PATH", ""))
+    now = time.monotonic()
+    leader_flight: _ShellDialectFlight | None = None
+    wait_flight: _ShellDialectFlight | None = None
     with _SHELL_DIALECT_CACHE_LOCK:
-        if len(_SHELL_DIALECT_CACHE) >= 32:
-            _SHELL_DIALECT_CACHE.clear()
+        hit = _SHELL_DIALECT_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) < _SHELL_DIALECT_TTL_SEC:
+            return hit[1]
+        existing = _SHELL_DIALECT_INFLIGHT.get(cache_key)
+        if existing is not None:
+            if hit is not None:
+                return hit[1]
+            wait_flight = existing
+        else:
+            leader_flight = _ShellDialectFlight()
+            _SHELL_DIALECT_INFLIGHT[cache_key] = leader_flight
+
+    if wait_flight is not None:
+        wait_flight.event.wait()
+        if wait_flight.has_value:
+            return wait_flight.value
+        if wait_flight.error is not None:
+            raise wait_flight.error
+        return _probe_shell_dialect(ws)
+
+    assert leader_flight is not None
+    try:
+        dialect = _probe_shell_dialect(ws)
+    except BaseException as exc:
+        with _SHELL_DIALECT_CACHE_LOCK:
+            leader_flight.error = exc
+            if _SHELL_DIALECT_INFLIGHT.get(cache_key) is leader_flight:
+                _SHELL_DIALECT_INFLIGHT.pop(cache_key, None)
+        leader_flight.event.set()
+        raise
+
+    with _SHELL_DIALECT_CACHE_LOCK:
+        if len(_SHELL_DIALECT_CACHE) >= _SHELL_DIALECT_CACHE_MAX and cache_key not in _SHELL_DIALECT_CACHE:
+            oldest_key = min(_SHELL_DIALECT_CACHE.items(), key=lambda item: item[1][0])[0]
+            _SHELL_DIALECT_CACHE.pop(oldest_key, None)
         _SHELL_DIALECT_CACHE[cache_key] = (time.monotonic(), dialect)
+        leader_flight.value = dialect
+        leader_flight.has_value = True
+        if _SHELL_DIALECT_INFLIGHT.get(cache_key) is leader_flight:
+            _SHELL_DIALECT_INFLIGHT.pop(cache_key, None)
+    leader_flight.event.set()
     return dialect
 
 
@@ -1916,16 +1968,22 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
 
 
 def _spec_collect_hub(ctx: GatewayContext) -> dict[str, Any]:
-    raw = ctx.mcp_hub.get_ui_summary()
+    init_fn = getattr(ctx.mcp_hub, "get_init_summary", None)
+    raw = init_fn() if callable(init_fn) else ctx.mcp_hub.get_ui_summary()
     servers: list[dict[str, Any]] = []
     for srv in raw.get("servers", []):
         if not srv.get("enabled"):
             continue
+        raw_cnt = srv.get("tools_count")
+        if raw_cnt is None:
+            raw_cnt = srv.get("tool_count")
+        if raw_cnt is None:
+            raw_cnt = len(srv.get("tools") or [])
         servers.append(
             {
                 "name": srv.get("name"),
                 "mode": srv.get("mode"),
-                "tool_count": int(srv.get("tool_count") or len(srv.get("tools") or [])),
+                "tool_count": int(raw_cnt),
                 "running": bool(srv.get("running", False)),
                 "read_only": bool(srv.get("read_only", False)),
             }

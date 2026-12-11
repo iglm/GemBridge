@@ -30,8 +30,10 @@ from .oauth_server import (
     PROFILE_RANK,
     RESERVED_ALIASES,
     VALID_GRANT_PROFILES,
+    _sha256_hex,
     compute_effective_profile,
     normalize_grant_profile,
+    run_in_control_executor,
 )
 from .context import (
     AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
@@ -380,6 +382,12 @@ def _read_tail_utf8_lines(path: Path, limit: int, *, chunk_bytes: int = 65536, m
 
 
 def _read_recent_audit_events(ctx: GatewayContext, limit: int = 40) -> list[dict[str, Any]]:
+    flush_fn = getattr(ctx, "flush_audit_log", None)
+    if callable(flush_fn):
+        try:
+            flush_fn(timeout=0.5)
+        except Exception:
+            pass
     if not ctx.audit_log.is_file():
         return []
     try:
@@ -524,7 +532,12 @@ async def _is_valid_bearer_async(ctx: GatewayContext, tok: str) -> bool:
     cur_tok = ctx.runtime.get_api_token()
     if cur_tok and hmac.compare_digest(tok, cur_tok):
         return True
-    return await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok)
+    fast_fn = getattr(ctx.oauth_store, "resolve_access_token_fast", None)
+    if callable(fast_fn):
+        handled, fast_info = fast_fn(tok)
+        if handled:
+            return bool(fast_info)
+    return bool(await run_in_control_executor(ctx.oauth_store.verify_access_token, tok))
 
 
 def _prune_oauth_auth_locked(ctx: GatewayContext, now: float, ip: str) -> collections.deque[float] | None:
@@ -672,24 +685,87 @@ def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: st
     return None
 
 
+_STALE_OAUTH_FLIGHT = object()
+_MAX_OAUTH_SINGLEFLIGHT_RETRIES = 4
+_FALLBACK_OAUTH_INFLIGHT: dict[tuple[int, int, str], tuple[int | None, asyncio.Future[Any]]] = {}
+
+
+def _get_oauth_inflight_map(ctx: Any) -> dict[tuple[int, int, str], tuple[int | None, asyncio.Future[Any]]]:
+    inflight = getattr(ctx, "_oauth_inflight", None)
+    if isinstance(inflight, dict):
+        return inflight
+    return _FALLBACK_OAUTH_INFLIGHT
+
+
+def _get_oauth_mutation_seq(oauth_store: Any) -> int | None:
+    getter = getattr(oauth_store, "get_mutation_seq", None)
+    if callable(getter):
+        try:
+            return int(getter())
+        except Exception:
+            return None
+    return None
+
+
 async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
     if not tok:
         return None
     cur_tok = ctx.runtime.get_api_token()
     if cur_tok and hmac.compare_digest(tok, cur_tok):
         return _build_static_bearer_identity(request, ip)
-    fast_fn = getattr(ctx.oauth_store, "resolve_access_token_fast", None)
+    oauth_store = ctx.oauth_store
+    fast_fn = getattr(oauth_store, "resolve_access_token_fast", None)
     if callable(fast_fn):
         handled, fast_info = fast_fn(tok)
         if handled:
             return _identity_from_oauth_info(fast_info) if fast_info else None
-    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
+    resolve_fn = getattr(oauth_store, "resolve_access_token", None)
     if callable(resolve_fn):
-        info = await asyncio.to_thread(resolve_fn, tok)
-        if not info:
-            return None
-        return _identity_from_oauth_info(info)
-    if await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok):
+        loop = asyncio.get_running_loop()
+        inflight = _get_oauth_inflight_map(ctx)
+        key = (id(loop), id(oauth_store), _sha256_hex(tok))
+        for attempt in range(_MAX_OAUTH_SINGLEFLIGHT_RETRIES):
+            if attempt > 0 and callable(fast_fn):
+                handled, fast_info = fast_fn(tok)
+                if handled:
+                    return _identity_from_oauth_info(fast_info) if fast_info else None
+            cur_seq = _get_oauth_mutation_seq(oauth_store)
+            existing = inflight.get(key)
+            if existing is not None:
+                flight_seq, flight_fut = existing
+                if not flight_fut.done() and cur_seq == flight_seq:
+                    res = await asyncio.shield(flight_fut)
+                    if res is _STALE_OAUTH_FLIGHT:
+                        continue
+                    return _identity_from_oauth_info(res) if res else None
+            fut: asyncio.Future[Any] = loop.create_future()
+            entry = (cur_seq, fut)
+            inflight[key] = entry
+            try:
+                info = await run_in_control_executor(resolve_fn, tok)
+            except BaseException as exc:
+                if inflight.get(key) is entry:
+                    inflight.pop(key, None)
+                if not fut.done():
+                    if isinstance(exc, Exception):
+                        fut.set_exception(exc)
+                        fut.exception()
+                    else:
+                        fut.set_result(_STALE_OAUTH_FLIGHT)
+                raise
+            if inflight.get(key) is entry:
+                inflight.pop(key, None)
+            seq_after = _get_oauth_mutation_seq(oauth_store)
+            if cur_seq is not None and seq_after != cur_seq:
+                if not fut.done():
+                    fut.set_result(_STALE_OAUTH_FLIGHT)
+                continue
+            if not fut.done():
+                fut.set_result(info)
+            return _identity_from_oauth_info(info) if info else None
+        info = await run_in_control_executor(resolve_fn, tok)
+        return _identity_from_oauth_info(info) if info else None
+    if await run_in_control_executor(oauth_store.verify_access_token, tok):
         return CallerIdentity(
             auth_kind="oauth",
             principal_id="oauth:unknown",

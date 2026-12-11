@@ -199,6 +199,9 @@ class McpHub:
         self.cache_ttl_sec = max(0.0, eff_ttl) if eff_ttl == eff_ttl else DEFAULT_HUB_CACHE_TTL_SEC
 
         self._config_lock = threading.RLock()
+        self._persist_lock = threading.Lock()
+        self._persist_seq: int = 0
+        self._last_flushed_persist_seq: int = 0
         self._servers: dict[str, dict[str, Any]] = {}
         self._exposed_index: dict[str, tuple[str, str]] = {}
         self._reverse_exposed_index: dict[tuple[str, str], str] = {}
@@ -389,7 +392,7 @@ class McpHub:
                 continue
         return max(mtimes) if mtimes else None
 
-    def _is_cache_refresh_needed_locked(self, entry: dict[str, Any], wall_now: float) -> bool:
+    def _is_cache_refresh_needed(self, entry: dict[str, Any], wall_now: float) -> bool:
         if not entry.get("cached_tools"):
             return True
         if entry.get("refresh_cached_tools_on_start", False):
@@ -409,22 +412,37 @@ class McpHub:
             return True
         return False
 
-    def _eligible_prewarm_servers_locked(self, now: float, cooldown_sec: float) -> list[str]:
-        wall_now = time.time()
-        out: list[str] = []
+    def _is_cache_refresh_needed_locked(self, entry: dict[str, Any], wall_now: float) -> bool:
+        return self._is_cache_refresh_needed(entry, wall_now)
+
+    def _candidate_prewarm_entries_locked(
+        self,
+        now: float,
+        cooldown_sec: float,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        out: list[tuple[str, dict[str, Any]]] = []
         for name, entry in self._servers.items():
             if not entry.get("enabled", False):
                 continue
             rt = self._runtimes.get(name)
             if rt is not None and rt.auth_required:
                 continue
-            if not self._is_cache_refresh_needed_locked(entry, wall_now):
-                continue
             last_try = self._prewarm_attempted_at.get(name)
             if last_try is not None and (now - last_try) < cooldown_sec:
                 continue
-            out.append(name)
+            ecopy = dict(entry)
+            if isinstance(ecopy.get("args"), list):
+                ecopy["args"] = list(ecopy["args"])
+            out.append((name, ecopy))
         return out
+
+    def _eligible_prewarm_servers_locked(self, now: float, cooldown_sec: float) -> list[str]:
+        wall_now = time.time()
+        return [
+            name
+            for name, entry in self._candidate_prewarm_entries_locked(now, cooldown_sec)
+            if self._is_cache_refresh_needed(entry, wall_now)
+        ]
 
     def start_background_prewarm(
         self,
@@ -440,18 +458,27 @@ class McpHub:
                 return None
             if self._prewarm_task is not None and not self._prewarm_task.done():
                 return self._prewarm_task
-            if not self._eligible_prewarm_servers_locked(now, eff_cd):
-                return None
+            candidates = self._candidate_prewarm_entries_locked(now, eff_cd)
+        if not candidates:
+            return None
+        wall_now = time.time()
+        if not any(self._is_cache_refresh_needed(entry, wall_now) for _, entry in candidates):
+            return None
         try:
             loop = asyncio.get_running_loop()
             self._loop = loop
         except RuntimeError:
             return None
-        task: asyncio.Task[dict[str, Any]] = loop.create_task(
-            self.prewarm_unprobed_servers(timeout_sec=timeout_sec, cooldown_sec=eff_cd),
-            name="mcp-hub-prewarm",
-        )
-        self._prewarm_task = task
+        with self._config_lock:
+            if self._closed or self._prewarm_inflight:
+                return None
+            if self._prewarm_task is not None and not self._prewarm_task.done():
+                return self._prewarm_task
+            task: asyncio.Task[dict[str, Any]] = loop.create_task(
+                self.prewarm_unprobed_servers(timeout_sec=timeout_sec, cooldown_sec=eff_cd),
+                name="mcp-hub-prewarm",
+            )
+            self._prewarm_task = task
 
         def _cleanup(fut: asyncio.Task[dict[str, Any]]) -> None:
             if self._prewarm_task is fut:
@@ -520,14 +547,49 @@ class McpHub:
                     log.warning("Failed to load %s: %s", self.config_path, exc)
             self._rebuild_exposed_index_locked()
 
+    def _snapshot_config_for_persist_locked(self) -> tuple[int, dict[str, Any]]:
+        """Capture an immutable serializable config snapshot with monotonic seq under `_config_lock`."""
+        self._persist_seq += 1
+        servers_snap: dict[str, dict[str, Any]] = {}
+        for srv_name, entry in self._servers.items():
+            ecopy = dict(entry)
+            if isinstance(ecopy.get("args"), list):
+                ecopy["args"] = list(ecopy["args"])
+            if isinstance(ecopy.get("env"), dict):
+                ecopy["env"] = dict(ecopy["env"])
+            if isinstance(ecopy.get("headers"), dict):
+                ecopy["headers"] = dict(ecopy["headers"])
+            if isinstance(ecopy.get("cached_tools"), list):
+                ecopy["cached_tools"] = list(ecopy["cached_tools"])
+            servers_snap[srv_name] = ecopy
+        return self._persist_seq, {"servers": servers_snap}
+
+    def _persist_config_snapshot_sync(self, seq: int, payload: dict[str, Any]) -> bool:
+        """Persist a snapshotted config payload OUTSIDE `_config_lock`, serialized by `_persist_lock`.
+
+        Skips stale writes when a newer `_persist_seq` has already flushed to disk.
+        """
+        with self._persist_lock:
+            if seq <= self._last_flushed_persist_seq:
+                return False
+            _resolve_atomic_write_json()(self.config_path, payload)
+            self._last_flushed_persist_seq = seq
+            return True
+
+    async def _persist_config_snapshot_async(self, seq: int, payload: dict[str, Any]) -> bool:
+        """Persist a snapshotted config payload off the event loop and outside `_config_lock`."""
+        return await asyncio.to_thread(self._persist_config_snapshot_sync, seq, payload)
+
     def _save_config_locked(self) -> None:
-        payload = {"servers": self._servers}
-        _resolve_atomic_write_json()(self.config_path, payload)
+        """Legacy locked persistence helper; internal callers persist outside `_config_lock`."""
+        seq, payload = self._snapshot_config_for_persist_locked()
+        self._persist_config_snapshot_sync(seq, payload)
         self._rebuild_exposed_index_locked()
 
     def _persist_config_metadata_locked(self) -> None:
         """Persist non-schema metadata (e.g. TTL/mtime freshness) without bumping tools_generation."""
-        _resolve_atomic_write_json()(self.config_path, {"servers": self._servers})
+        seq, payload = self._snapshot_config_for_persist_locked()
+        self._persist_config_snapshot_sync(seq, payload)
 
     def _rebuild_exposed_index_locked(self) -> None:
         index: dict[str, tuple[str, str]] = {}
@@ -803,7 +865,14 @@ class McpHub:
         default_enabled: bool = True,
         default_read_only: bool = False,
         keep_alive: bool = False,
-    ) -> tuple[dict[str, Any], list[str], list[str]]:
+    ) -> tuple[
+        dict[str, Any],
+        list[str],
+        list[str],
+        list[str],
+        tuple[int, dict[str, Any]] | None,
+        dict[str, tuple[dict[str, Any], dict[str, Any] | None]],
+    ]:
         raw_mode = str(default_mode or "auto").strip().lower()
         auto_catalog = raw_mode == "auto"
         mode = "direct" if auto_catalog else raw_mode
@@ -845,6 +914,9 @@ class McpHub:
                 {"ok": True, "source": matched_label, "imported": [], "skipped": []},
                 [],
                 [],
+                [],
+                None,
+                {},
             )
 
         requested = list(raw_servers.keys()) if names is None else [str(n).strip() for n in names if str(n).strip()]
@@ -852,6 +924,8 @@ class McpHub:
         skipped: list[dict[str, str]] = []
         changed_running: list[str] = []
         clear_oauth_names: list[str] = []
+        prev_entries: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+        persist_item: tuple[int, dict[str, Any]] | None = None
 
         with self._config_lock:
             for src_name in requested:
@@ -910,6 +984,10 @@ class McpHub:
                 if prev is not None and prev.get("transport") == "http":
                     if entry.get("transport") != "http" or url_origin(prev.get("url", "")) != url_origin(entry.get("url", "")):
                         clear_oauth_names.append(hub_name)
+                if hub_name not in prev_entries:
+                    prev_entries[hub_name] = (entry, prev)
+                else:
+                    prev_entries[hub_name] = (entry, prev_entries[hub_name][1])
                 self._servers[hub_name] = entry
                 rt = self._runtimes.get(hub_name)
                 if rt is not None:
@@ -920,20 +998,33 @@ class McpHub:
                 imported_names.append(hub_name)
 
             if imported_names:
-                self._save_config_locked()
-            for cn in clear_oauth_names:
-                self._oauth_store.clear_server(cn)
-            masked_imported = [self._mask_server_entry(n, self._servers[n]) for n in imported_names]
+                self._rebuild_exposed_index_locked()
+                persist_item = self._snapshot_config_for_persist_locked()
 
         res = {
             "ok": True,
             "source": matched_label,
             "auto_catalog": auto_catalog,
             "imported_names": imported_names,
-            "imported": masked_imported,
+            "imported": [],
             "skipped": skipped,
         }
-        return res, imported_names, changed_running
+        return res, imported_names, changed_running, clear_oauth_names, persist_item, prev_entries
+
+    def _rollback_import_locked(
+        self,
+        prev_entries: dict[str, tuple[dict[str, Any], dict[str, Any] | None]],
+    ) -> None:
+        restored = False
+        for nm, (new_entry, prev_entry) in prev_entries.items():
+            if self._servers.get(nm) is new_entry:
+                if prev_entry is None:
+                    self._servers.pop(nm, None)
+                else:
+                    self._servers[nm] = prev_entry
+                restored = True
+        if restored:
+            self._rebuild_exposed_index_locked()
 
     def import_from_source(
         self,
@@ -950,14 +1041,32 @@ class McpHub:
         reads real command/args/env/cwd directly from disk, persists into `mcp_hub.json`,
         and returns masked metadata ONLY (never raw env values).
         """
-        res, imported_names, changed_running = self._import_from_source_core(
-            source_path,
-            names,
-            default_mode=default_mode,
-            default_enabled=default_enabled,
-            default_read_only=default_read_only,
-            keep_alive=keep_alive,
+        res, imported_names, changed_running, clear_oauth_names, persist_item, prev_entries = (
+            self._import_from_source_core(
+                source_path,
+                names,
+                default_mode=default_mode,
+                default_enabled=default_enabled,
+                default_read_only=default_read_only,
+                keep_alive=keep_alive,
+            )
         )
+        if persist_item is not None:
+            try:
+                self._persist_config_snapshot_sync(*persist_item)
+            except Exception:
+                with self._config_lock:
+                    self._rollback_import_locked(prev_entries)
+                raise
+        for cn in clear_oauth_names:
+            self._oauth_store.clear_server(cn)
+        if imported_names:
+            with self._config_lock:
+                res["imported"] = [
+                    self._mask_server_entry(n, self._servers[n])
+                    for n in imported_names
+                    if n in self._servers
+                ]
         for nm in changed_running:
             self._schedule_stop_runtime(nm)
         if imported_names:
@@ -976,23 +1085,34 @@ class McpHub:
     ) -> dict[str, Any]:
         """Async variant of `import_from_source` awaiting clean shutdown of modified running servers."""
         self._capture_loop()
-        res, imported_names, changed_running = self._import_from_source_core(
-            source_path,
-            names,
-            default_mode=default_mode,
-            default_enabled=default_enabled,
-            default_read_only=default_read_only,
-            keep_alive=keep_alive,
+        res, imported_names, changed_running, clear_oauth_names, persist_item, prev_entries = (
+            self._import_from_source_core(
+                source_path,
+                names,
+                default_mode=default_mode,
+                default_enabled=default_enabled,
+                default_read_only=default_read_only,
+                keep_alive=keep_alive,
+            )
         )
+        if persist_item is not None:
+            try:
+                await self._persist_config_snapshot_async(*persist_item)
+            except Exception:
+                with self._config_lock:
+                    self._rollback_import_locked(prev_entries)
+                raise
+        for cn in clear_oauth_names:
+            await asyncio.to_thread(self._oauth_store.clear_server, cn)
         if changed_running:
             await asyncio.gather(*(self.stop_server(nm) for nm in changed_running), return_exceptions=True)
+        if imported_names:
             with self._config_lock:
                 res["imported"] = [
                     self._mask_server_entry(n, self._servers[n])
                     for n in imported_names
                     if n in self._servers
                 ]
-        if imported_names:
             self._emit_tools_changed()
         return res
 
@@ -1018,7 +1138,7 @@ class McpHub:
         remove_env_keys: Iterable[str] = (),
         preserve_existing_headers: bool = True,
         remove_header_keys: Iterable[str] = (),
-    ) -> tuple[str, dict[str, Any], bool]:
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None, bool, bool, tuple[int, dict[str, Any]]]:
         hub_name = validate_server_name(name)
         need_stop = False
         with self._config_lock:
@@ -1132,11 +1252,23 @@ class McpHub:
                 rt.circuit_open_until = 0.0
                 rt.last_error = ""
                 rt.auth_required = False
-            self._save_config_locked()
-            if should_clear_oauth:
-                self._oauth_store.clear_server(hub_name)
-            masked = self._mask_server_entry(hub_name, entry)
-        return hub_name, masked, need_stop
+            self._rebuild_exposed_index_locked()
+            persist_item = self._snapshot_config_for_persist_locked()
+        return hub_name, entry, prev, need_stop, should_clear_oauth, persist_item
+
+    def _rollback_upsert_locked(
+        self,
+        hub_name: str,
+        entry: dict[str, Any],
+        prev: dict[str, Any] | None,
+    ) -> None:
+        if self._servers.get(hub_name) is not entry:
+            return
+        if prev is None:
+            self._servers.pop(hub_name, None)
+        else:
+            self._servers[hub_name] = prev
+        self._rebuild_exposed_index_locked()
 
     def upsert_server(
         self,
@@ -1162,7 +1294,7 @@ class McpHub:
         remove_header_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Create or update a configured stdio or Streamable HTTP MCP server atomically. Returns masked server info."""
-        hub_name, masked, need_stop = self._upsert_server_core(
+        hub_name, entry, prev, need_stop, should_clear_oauth, persist_item = self._upsert_server_core(
             name,
             transport=transport,
             url=url,
@@ -1183,8 +1315,19 @@ class McpHub:
             preserve_existing_headers=preserve_existing_headers,
             remove_header_keys=remove_header_keys,
         )
+        try:
+            self._persist_config_snapshot_sync(*persist_item)
+        except Exception:
+            with self._config_lock:
+                self._rollback_upsert_locked(hub_name, entry, prev)
+            raise
+        if should_clear_oauth:
+            self._oauth_store.clear_server(hub_name)
         if need_stop:
             self._schedule_stop_runtime(hub_name)
+        with self._config_lock:
+            cur_entry = self._servers.get(hub_name, entry)
+            masked = self._mask_server_entry(hub_name, cur_entry)
         self._emit_tools_changed()
         return {"ok": True, "server": masked}
 
@@ -1213,7 +1356,7 @@ class McpHub:
     ) -> dict[str, Any]:
         """Async create/update awaiting clean stop when a running server's config or enabled state changes."""
         self._capture_loop()
-        hub_name, masked, need_stop = self._upsert_server_core(
+        hub_name, entry, prev, need_stop, should_clear_oauth, persist_item = self._upsert_server_core(
             name,
             transport=transport,
             url=url,
@@ -1234,11 +1377,19 @@ class McpHub:
             preserve_existing_headers=preserve_existing_headers,
             remove_header_keys=remove_header_keys,
         )
+        try:
+            await self._persist_config_snapshot_async(*persist_item)
+        except Exception:
+            with self._config_lock:
+                self._rollback_upsert_locked(hub_name, entry, prev)
+            raise
+        if should_clear_oauth:
+            await asyncio.to_thread(self._oauth_store.clear_server, hub_name)
         if need_stop:
             await self.stop_server(hub_name)
-            with self._config_lock:
-                if hub_name in self._servers:
-                    masked = self._mask_server_entry(hub_name, self._servers[hub_name])
+        with self._config_lock:
+            cur_entry = self._servers.get(hub_name, entry)
+            masked = self._mask_server_entry(hub_name, cur_entry)
         self._emit_tools_changed()
         return {"ok": True, "server": masked}
 
@@ -1481,13 +1632,26 @@ class McpHub:
         read_only: bool | None = None,
         keep_alive: bool | None = None,
         refresh_cached_tools_on_start: bool | None = None,
-    ) -> tuple[str, dict[str, Any], bool]:
+    ) -> tuple[str, dict[str, Any], dict[str, Any], bool, tuple[int, dict[str, Any]]]:
         hub_name = validate_server_name(name)
+        eff_mode: str | None = None
+        if mode is not None:
+            m = str(mode).strip().lower()
+            if m not in VALID_MODES:
+                raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
+            eff_mode = m
         need_stop = False
         with self._config_lock:
             entry = self._servers.get(hub_name)
             if entry is None:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
+            prev_flags = {
+                "enabled": entry.get("enabled"),
+                "mode": entry.get("mode"),
+                "read_only": entry.get("read_only"),
+                "keep_alive": entry.get("keep_alive"),
+                "refresh_cached_tools_on_start": entry.get("refresh_cached_tools_on_start", False),
+            }
             if enabled is not None:
                 entry["enabled"] = bool(enabled)
                 if not entry["enabled"]:
@@ -1497,20 +1661,28 @@ class McpHub:
                     if rt is not None:
                         rt.restart_timestamps.clear()
                         rt.circuit_open_until = 0.0
-            if mode is not None:
-                m = str(mode).strip().lower()
-                if m not in VALID_MODES:
-                    raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
-                entry["mode"] = m
+            if eff_mode is not None:
+                entry["mode"] = eff_mode
             if read_only is not None:
                 entry["read_only"] = bool(read_only)
             if keep_alive is not None:
                 entry["keep_alive"] = bool(keep_alive)
             if refresh_cached_tools_on_start is not None:
                 entry["refresh_cached_tools_on_start"] = bool(refresh_cached_tools_on_start)
-            self._save_config_locked()
-            masked = self._mask_server_entry(hub_name, entry)
-        return hub_name, masked, need_stop
+            self._rebuild_exposed_index_locked()
+            persist_item = self._snapshot_config_for_persist_locked()
+        return hub_name, entry, prev_flags, need_stop, persist_item
+
+    def _rollback_toggle_locked(
+        self,
+        hub_name: str,
+        entry: dict[str, Any],
+        prev_flags: dict[str, Any],
+    ) -> None:
+        if self._servers.get(hub_name) is not entry:
+            return
+        entry.update(prev_flags)
+        self._rebuild_exposed_index_locked()
 
     def toggle_server(
         self,
@@ -1523,7 +1695,7 @@ class McpHub:
         refresh_cached_tools_on_start: bool | None = None,
     ) -> dict[str, Any]:
         """Toggle server flags without touching env."""
-        hub_name, masked, need_stop = self._toggle_server_core(
+        hub_name, entry, prev_flags, need_stop, persist_item = self._toggle_server_core(
             name,
             enabled=enabled,
             mode=mode,
@@ -1531,8 +1703,17 @@ class McpHub:
             keep_alive=keep_alive,
             refresh_cached_tools_on_start=refresh_cached_tools_on_start,
         )
+        try:
+            self._persist_config_snapshot_sync(*persist_item)
+        except Exception:
+            with self._config_lock:
+                self._rollback_toggle_locked(hub_name, entry, prev_flags)
+            raise
         if need_stop:
             self._schedule_stop_runtime(hub_name)
+        with self._config_lock:
+            cur_entry = self._servers.get(hub_name, entry)
+            masked = self._mask_server_entry(hub_name, cur_entry)
         self._emit_tools_changed()
         return {"ok": True, "server": masked}
 
@@ -1548,7 +1729,7 @@ class McpHub:
     ) -> dict[str, Any]:
         """Async toggle awaiting clean stop when a running server is disabled."""
         self._capture_loop()
-        hub_name, masked, need_stop = self._toggle_server_core(
+        hub_name, entry, prev_flags, need_stop, persist_item = self._toggle_server_core(
             name,
             enabled=enabled,
             mode=mode,
@@ -1556,11 +1737,17 @@ class McpHub:
             keep_alive=keep_alive,
             refresh_cached_tools_on_start=refresh_cached_tools_on_start,
         )
+        try:
+            await self._persist_config_snapshot_async(*persist_item)
+        except Exception:
+            with self._config_lock:
+                self._rollback_toggle_locked(hub_name, entry, prev_flags)
+            raise
         if need_stop:
             await self.stop_server(hub_name)
-            with self._config_lock:
-                if hub_name in self._servers:
-                    masked = self._mask_server_entry(hub_name, self._servers[hub_name])
+        with self._config_lock:
+            cur_entry = self._servers.get(hub_name, entry)
+            masked = self._mask_server_entry(hub_name, cur_entry)
         self._emit_tools_changed()
         return {"ok": True, "server": masked}
 
@@ -1576,9 +1763,20 @@ class McpHub:
         with self._config_lock:
             if hub_name not in self._servers:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
-            del self._servers[hub_name]
-            self._runtimes.pop(hub_name, None)
-            self._save_config_locked()
+            prev_entry = self._servers.pop(hub_name)
+            prev_rt = self._runtimes.pop(hub_name, None)
+            self._rebuild_exposed_index_locked()
+            seq, payload = self._snapshot_config_for_persist_locked()
+        try:
+            await self._persist_config_snapshot_async(seq, payload)
+        except Exception:
+            with self._config_lock:
+                if hub_name not in self._servers:
+                    self._servers[hub_name] = prev_entry
+                    if prev_rt is not None and hub_name not in self._runtimes:
+                        self._runtimes[hub_name] = prev_rt
+                    self._rebuild_exposed_index_locked()
+            raise
         self._emit_tools_changed()
         return {"ok": True, "deleted": hub_name}
 
@@ -1680,20 +1878,28 @@ class McpHub:
         self._emit_tools_changed()
         return {"ok": True, "cleared": cleared, "server": masked}
 
-    def optimize_modes(
+    def _optimize_modes_core(
         self,
         *,
         strategy: str = "smart",
         threshold: int = 5,
         max_direct_total: int = 10,
-    ) -> dict[str, Any]:
-        """Batch-optimize server modes (`smart`, `all_catalog`, or `all_direct`) to prevent cloud tool bloat."""
+    ) -> tuple[
+        str,
+        int,
+        int,
+        list[dict[str, Any]],
+        list[tuple[str, dict[str, Any], str]],
+        tuple[int, dict[str, Any]] | None,
+    ]:
         strat = str(strategy or "smart").strip().lower()
         if strat not in ("smart", "all_catalog", "all_direct"):
             raise ValueError(f"Invalid optimize strategy {strategy!r}")
         lim = max(1, min(100, int(threshold)))
         budget = max(lim, min(100, int(max_direct_total)))
         changed: list[dict[str, Any]] = []
+        prev_modes: list[tuple[str, dict[str, Any], str]] = []
+        persist_item: tuple[int, dict[str, Any]] | None = None
         with self._config_lock:
             enabled_items = [
                 (name, entry, len(entry.get("cached_tools", [])))
@@ -1715,10 +1921,46 @@ class McpHub:
                         nxt = "direct"
                         direct_used += t_cnt
                 if nxt != cur_mode:
+                    prev_modes.append((name, entry, cur_mode))
                     entry["mode"] = nxt
                     changed.append({"name": name, "from": cur_mode, "to": nxt, "tool_count": t_cnt})
             if changed:
-                self._save_config_locked()
+                self._rebuild_exposed_index_locked()
+                persist_item = self._snapshot_config_for_persist_locked()
+        return strat, lim, budget, changed, prev_modes, persist_item
+
+    def _rollback_optimize_modes_locked(
+        self,
+        prev_modes: list[tuple[str, dict[str, Any], str]],
+    ) -> None:
+        restored = False
+        for name, entry, old_mode in prev_modes:
+            if self._servers.get(name) is entry:
+                entry["mode"] = old_mode
+                restored = True
+        if restored:
+            self._rebuild_exposed_index_locked()
+
+    def optimize_modes(
+        self,
+        *,
+        strategy: str = "smart",
+        threshold: int = 5,
+        max_direct_total: int = 10,
+    ) -> dict[str, Any]:
+        """Batch-optimize server modes (`smart`, `all_catalog`, or `all_direct`) to prevent cloud tool bloat."""
+        strat, lim, budget, changed, prev_modes, persist_item = self._optimize_modes_core(
+            strategy=strategy,
+            threshold=threshold,
+            max_direct_total=max_direct_total,
+        )
+        if persist_item is not None:
+            try:
+                self._persist_config_snapshot_sync(*persist_item)
+            except Exception:
+                with self._config_lock:
+                    self._rollback_optimize_modes_locked(prev_modes)
+                raise
         if changed:
             self._emit_tools_changed()
         return {
@@ -1729,6 +1971,70 @@ class McpHub:
             "changed_count": len(changed),
             "changed": changed,
             "summary": self.get_ui_summary(),
+        }
+
+    async def optimize_modes_async(
+        self,
+        *,
+        strategy: str = "smart",
+        threshold: int = 5,
+        max_direct_total: int = 10,
+    ) -> dict[str, Any]:
+        """Async variant of `optimize_modes` persisting config off the event loop."""
+        self._capture_loop()
+        strat, lim, budget, changed, prev_modes, persist_item = self._optimize_modes_core(
+            strategy=strategy,
+            threshold=threshold,
+            max_direct_total=max_direct_total,
+        )
+        if persist_item is not None:
+            try:
+                await self._persist_config_snapshot_async(*persist_item)
+            except Exception:
+                with self._config_lock:
+                    self._rollback_optimize_modes_locked(prev_modes)
+                raise
+        if changed:
+            self._emit_tools_changed()
+        return {
+            "ok": True,
+            "strategy": strat,
+            "threshold": lim,
+            "max_direct_total": budget,
+            "changed_count": len(changed),
+            "changed": changed,
+            "summary": self.get_ui_summary(),
+        }
+
+    def get_init_summary(self) -> dict[str, Any]:
+        """Lightweight handshake/spec summary acquiring ONLY `_config_lock` (skips masking & OAuth)."""
+        with self._config_lock:
+            servers: list[dict[str, Any]] = []
+            enabled_count = 0
+            for name, entry in self._servers.items():
+                is_enabled = bool(entry.get("enabled", False))
+                if is_enabled:
+                    enabled_count += 1
+                rt = self._runtimes.get(name)
+                running = bool(rt and rt.is_running())
+                t_cnt = len(entry.get("cached_tools") or ())
+                servers.append(
+                    {
+                        "name": name,
+                        "mode": entry.get("mode", "direct"),
+                        "enabled": is_enabled,
+                        "tools_count": t_cnt,
+                        "tool_count": t_cnt,
+                        "running": running,
+                        "read_only": bool(entry.get("read_only", False)),
+                        "transport": entry.get("transport", "stdio"),
+                    }
+                )
+        return {
+            "enabled": enabled_count > 0,
+            "count": len(servers),
+            "enabled_count": enabled_count,
+            "servers": servers,
         }
 
     def get_ui_summary(self) -> dict[str, Any]:
@@ -2467,26 +2773,49 @@ class McpHub:
         redacted_tools = self._redact_value(collected, extra_secrets)
         return _normalize_cached_tools(redacted_tools)
 
-    def _replace_cached_tools_locked(
+    def _prepare_replace_cached_tools_locked(
         self,
         name: str,
         normalized: list[dict[str, Any]],
         *,
         probed_at: float,
-    ) -> bool:
-        """Atomically replace one server's cached tools after a successful probe.
+        current_mtime: float | None,
+        auto_switch_catalog: bool = False,
+    ) -> tuple[bool, tuple[int, dict[str, Any]] | None, dict[str, Any] | None]:
+        """Atomically stage one server's cached tools/mode update in memory under `_config_lock`.
 
-        Caller must hold ``_config_lock``. Previous tools stay visible until the
-        complete live list is available. Identical lists produce zero tools-changed
-        churn (and zero disk writes unless TTL/mtime freshness needs advancing).
+        Zero disk or stat I/O occurs while holding `_config_lock`. Caller must persist the
+        returned `persist_item` outside `_config_lock` and call `_rollback_cached_tools_locked`
+        if persistence fails. Identical lists produce zero tools-changed churn (and zero disk
+        writes unless TTL/mtime freshness needs advancing or `auto_switch_catalog` changed mode).
         """
         entry = self._servers.get(name)
         if entry is None:
             raise KeyError(f"Unknown MCP server: {name}")
+        previous_mode = entry.get("mode")
         previous_tools = entry.get("cached_tools", [])
         previous_updated_at = entry.get("cached_tools_updated_at")
         previous_mtime = entry.get("cached_tools_source_mtime")
-        current_mtime = self._entry_source_mtime(entry)
+
+        if auto_switch_catalog:
+            cache_changed = previous_tools != normalized
+            entry["mode"] = "catalog"
+            if cache_changed:
+                entry["cached_tools"] = normalized
+                entry["cached_tools_updated_at"] = probed_at
+                if current_mtime is not None:
+                    entry["cached_tools_source_mtime"] = current_mtime
+            self._rebuild_exposed_index_locked()
+            persist_item = self._snapshot_config_for_persist_locked()
+            rollback_info = {
+                "entry": entry,
+                "mode": previous_mode,
+                "tools": previous_tools,
+                "updated_at": previous_updated_at,
+                "mtime": previous_mtime,
+                "rebuilt_index": True,
+            }
+            return cache_changed, persist_item, rollback_info
 
         if previous_tools == normalized:
             mtime_drifted = (
@@ -2505,27 +2834,50 @@ class McpHub:
                 entry["cached_tools_updated_at"] = probed_at
                 if current_mtime is not None:
                     entry["cached_tools_source_mtime"] = current_mtime
-                try:
-                    self._persist_config_metadata_locked()
-                except Exception:
-                    entry["cached_tools_updated_at"] = previous_updated_at
-                    entry["cached_tools_source_mtime"] = previous_mtime
-                    raise
-            return False
+                persist_item = self._snapshot_config_for_persist_locked()
+                rollback_info = {
+                    "entry": entry,
+                    "mode": previous_mode,
+                    "tools": previous_tools,
+                    "updated_at": previous_updated_at,
+                    "mtime": previous_mtime,
+                    "rebuilt_index": False,
+                }
+                return False, persist_item, rollback_info
+            return False, None, None
 
         entry["cached_tools"] = normalized
         entry["cached_tools_updated_at"] = probed_at
         if current_mtime is not None:
             entry["cached_tools_source_mtime"] = current_mtime
-        try:
-            self._save_config_locked()
-        except Exception:
-            entry["cached_tools"] = previous_tools
-            entry["cached_tools_updated_at"] = previous_updated_at
-            entry["cached_tools_source_mtime"] = previous_mtime
+        self._rebuild_exposed_index_locked()
+        persist_item = self._snapshot_config_for_persist_locked()
+        rollback_info = {
+            "entry": entry,
+            "mode": previous_mode,
+            "tools": previous_tools,
+            "updated_at": previous_updated_at,
+            "mtime": previous_mtime,
+            "rebuilt_index": True,
+        }
+        return True, persist_item, rollback_info
+
+    def _rollback_cached_tools_locked(
+        self,
+        name: str,
+        rollback_info: dict[str, Any] | None,
+    ) -> None:
+        if rollback_info is None:
+            return
+        entry = self._servers.get(name)
+        if entry is not rollback_info["entry"]:
+            return
+        entry["mode"] = rollback_info["mode"]
+        entry["cached_tools"] = rollback_info["tools"]
+        entry["cached_tools_updated_at"] = rollback_info["updated_at"]
+        entry["cached_tools_source_mtime"] = rollback_info["mtime"]
+        if rollback_info.get("rebuilt_index"):
             self._rebuild_exposed_index_locked()
-            raise
-        return True
 
     def _schedule_tools_refresh(self, rt: _ServerRuntime, gen: int) -> None:
         if self._closed or rt.stopping or rt.generation != gen:
@@ -2562,13 +2914,31 @@ class McpHub:
                 probed_at = time.time()
                 rt.last_live_tool_count = len(normalized)
                 rt.last_live_tools_at = probed_at
+                srv_cfg_snap = self._get_server_cfg_snapshot(rt.name)
+                if srv_cfg_snap is None:
+                    return
+                current_mtime = await asyncio.to_thread(self._entry_source_mtime, srv_cfg_snap)
+                if self._closed or rt.stopping or rt.generation != gen:
+                    return
                 updated = False
+                persist_item: tuple[int, dict[str, Any]] | None = None
+                rollback_info: dict[str, Any] | None = None
                 with self._config_lock:
                     if rt.name in self._servers:
-                        updated = self._replace_cached_tools_locked(
-                            rt.name, normalized, probed_at=probed_at
+                        updated, persist_item, rollback_info = self._prepare_replace_cached_tools_locked(
+                            rt.name,
+                            normalized,
+                            probed_at=probed_at,
+                            current_mtime=current_mtime,
                         )
-                        rt.last_probe_at = probed_at
+                if persist_item is not None:
+                    try:
+                        await self._persist_config_snapshot_async(*persist_item)
+                    except Exception:
+                        with self._config_lock:
+                            self._rollback_cached_tools_locked(rt.name, rollback_info)
+                        raise
+                rt.last_probe_at = probed_at
                 if updated:
                     self._emit_tools_changed()
         except asyncio.CancelledError:
@@ -2736,6 +3106,13 @@ class McpHub:
             rt.last_live_tool_count = len(normalized)
             rt.last_live_tools_at = probed_at
 
+            srv_cfg_snap = self._get_server_cfg_snapshot(hub_name)
+            if srv_cfg_snap is None:
+                raise KeyError(f"Server '{hub_name}' was deleted during probe")
+            current_mtime = await asyncio.to_thread(self._entry_source_mtime, srv_cfg_snap)
+
+            persist_item: tuple[int, dict[str, Any]] | None = None
+            rollback_info: dict[str, Any] | None = None
             with self._config_lock:
                 if hub_name not in self._servers:
                     raise KeyError(f"Server '{hub_name}' was deleted during probe")
@@ -2744,33 +3121,27 @@ class McpHub:
                 if auto_catalog and len(normalized) > max(1, int(auto_catalog_threshold)):
                     if previous_mode != "catalog":
                         auto_switched = True
-                if auto_switched:
-                    previous_tools = entry.get("cached_tools", [])
-                    previous_updated_at = entry.get("cached_tools_updated_at")
-                    previous_mtime = entry.get("cached_tools_source_mtime")
-                    current_mtime = self._entry_source_mtime(entry)
-                    cache_changed = previous_tools != normalized
-                    entry["mode"] = "catalog"
-                    if cache_changed:
-                        entry["cached_tools"] = normalized
-                        entry["cached_tools_updated_at"] = probed_at
-                        if current_mtime is not None:
-                            entry["cached_tools_source_mtime"] = current_mtime
-                    try:
-                        self._save_config_locked()
-                    except Exception:
-                        entry["mode"] = previous_mode
-                        entry["cached_tools"] = previous_tools
-                        entry["cached_tools_updated_at"] = previous_updated_at
-                        entry["cached_tools_source_mtime"] = previous_mtime
-                        self._rebuild_exposed_index_locked()
-                        raise
-                else:
-                    cache_changed = self._replace_cached_tools_locked(
-                        hub_name, normalized, probed_at=probed_at
-                    )
-                rt.last_probe_at = probed_at
-                rt.last_error = ""
+                cache_changed, persist_item, rollback_info = self._prepare_replace_cached_tools_locked(
+                    hub_name,
+                    normalized,
+                    probed_at=probed_at,
+                    current_mtime=current_mtime,
+                    auto_switch_catalog=auto_switched,
+                )
+
+            if persist_item is not None:
+                try:
+                    await self._persist_config_snapshot_async(*persist_item)
+                except Exception:
+                    with self._config_lock:
+                        self._rollback_cached_tools_locked(hub_name, rollback_info)
+                    raise
+
+            rt.last_probe_at = probed_at
+            rt.last_error = ""
+            with self._config_lock:
+                if hub_name not in self._servers:
+                    raise KeyError(f"Server '{hub_name}' was deleted during probe")
                 masked = self._mask_server_entry(hub_name, self._servers[hub_name])
 
             if spawned_now and should_stop:
@@ -2825,11 +3196,43 @@ class McpHub:
         with self._config_lock:
             if self._closed or self._prewarm_inflight:
                 return {"ok": True, "prewarmed": 0, "inflight": self._prewarm_inflight}
-            cold_names = self._eligible_prewarm_servers_locked(now, eff_cd)
+            candidates = self._candidate_prewarm_entries_locked(now, eff_cd)
+        if not candidates:
+            return {"ok": True, "prewarmed": 0, "skipped_cached": True}
+
+        wall_now = time.time()
+        needs_stat = any(
+            bool(e.get("cached_tools"))
+            and not e.get("refresh_cached_tools_on_start", False)
+            and isinstance(e.get("cached_tools_source_mtime"), (int, float))
+            and not isinstance(e.get("cached_tools_source_mtime"), bool)
+            for _, e in candidates
+        )
+        if needs_stat:
+            eligible_names = await asyncio.to_thread(
+                lambda: [n for n, e in candidates if self._is_cache_refresh_needed(e, wall_now)]
+            )
+        else:
+            eligible_names = [n for n, e in candidates if self._is_cache_refresh_needed(e, wall_now)]
+
+        with self._config_lock:
+            if self._closed or self._prewarm_inflight:
+                return {"ok": True, "prewarmed": 0, "inflight": self._prewarm_inflight}
+            now2 = time.monotonic()
+            cold_names = [
+                srv_name
+                for srv_name in eligible_names
+                if srv_name in self._servers
+                and self._servers[srv_name].get("enabled", False)
+                and (
+                    self._prewarm_attempted_at.get(srv_name) is None
+                    or (now2 - self._prewarm_attempted_at[srv_name]) >= eff_cd
+                )
+            ]
             if not cold_names:
                 return {"ok": True, "prewarmed": 0, "skipped_cached": True}
             for srv_name in cold_names:
-                self._prewarm_attempted_at[srv_name] = now
+                self._prewarm_attempted_at[srv_name] = now2
             self._prewarm_inflight = True
         try:
             return await self.probe_servers(cold_names, concurrency=2, timeout_sec=timeout_sec)
