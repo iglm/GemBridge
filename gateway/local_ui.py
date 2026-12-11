@@ -50,11 +50,11 @@ except Exception:
         from . import config as _cfg  # type: ignore[no-redef]
         from .oauth_i18n import render_hub_oauth_callback_html  # type: ignore[no-redef]
     except Exception:
-        _PKG_VERSION = "0.11.1"
+        _PKG_VERSION = "0.11.2"
         _cfg = None  # type: ignore[assignment]
         render_hub_oauth_callback_html = None  # type: ignore[assignment]
 
-UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.1")
+UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.2")
 
 _PROXY_HEADERS = (
     "x-forwarded-for",

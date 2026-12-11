@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-12
+
+### Added
+- **English-First 6-Locale `/ui` & Modular JSON i18n Engine (`gateway/ui_assets/i18n.js`, `gateway/ui_assets/locales/{en,zh,zh-TW,ja,es,ko}.json`, `gateway/local_ui.py`)**:
+  - Refactored `i18n.js` into a pure-data `{var}` template runtime (converting all 44 legacy JS formatters and 53 inline CJK lines in `app.js` into 6 modular JSON bundles with 651 leaf keys each, 100% deep key and `{placeholder}` parity, and zero em-dashes).
+  - Flipped `console.html` static defaults to English with automatic `navigator.languages` detection (`zh-TW`/`zh-HK`/`zh-MO` -> `zh-TW`, `zh*` -> `zh`, `ja*`, `es*`, `ko*`, fallback `en`), hid `#app-shell` server-side on unauthenticated `--ui-lan` loads to eliminate dashboard flash, fixed script-specific `:lang(...)` font stacks, and replaced the 2-button toggle with synced 6-language `<select>` controls on both login gate and rail.
+  - Bundled all locale JSONs once inside `local_ui._get_assembled_template()` with script-safe escaping (zero new unauthenticated HTTP routes, 100% offline language switching), added machine `error_code` on LAN login/guard errors while preserving English `error` text, and updated `pyproject.toml` `package-data` to bundle `ui_assets/locales/*.json` cleanly in PyPI wheels.
+- **6-Locale Zero-JS OAuth Consent & Callback Pages (`gateway/oauth_i18n.py`, `gateway/oauth_server.py`, `gateway/hub/oauth_client.py`)**:
+  - Added hardened RFC 9110 `parse_accept_language()` and pure-HTML `?lang=` switcher + POST hidden-field persistence across `/oauth/authorize`, `/_local/oauth/callback`, and ephemeral MCP Hub OAuth callbacks with `Vary: Accept-Language` and strict zero-JS CSP preserved.
+- **Globalized Documentation, Client Config Snippets & Wheel-Packaging Tests (`README*.md`, `docs/tailscale-only.md`, `SECURITY.md`, `CONTRIBUTING.md`, `assets/architecture*.svg`, `tests/test_i18n_and_packaging.py`)**:
+  - Converted all relative links in `README.md` to absolute GitHub URLs (zero PyPI 404s), synced PR #36 policy warning to `README_zh.md`, added copy-paste client config snippets (Claude Code, Cursor, VS Code, Gemini CLI), translated `docs/tailscale-only.md` to English, refreshed stale `SECURITY.md`, `CONTRIBUTING.md`, `examples/gemini-macos/README.md`, and versionless architecture SVGs, and added 4 concise 32-line landing cards (`README_zh-TW.md`, `README_ja.md`, `README_es.md`, `README_ko.md`).
+
+### Fixed
+- **Unicode Input Validation Across OAuth, Collab & Memory (`gateway/oauth_server.py`, `gateway/collab_store.py`, `gateway/memory_store.py`)**:
+  - Expanded OAuth client alias, collab thread, and memory project validators to accept Japanese Kana, Korean Hangul, Spanish accented Latin letters, and CJK Ext-A while continuing to strictly reject control characters, path traversal (`..`, `/`, `\`), whitespace, and HTML metacharacters.
+
 ## [0.11.1] - 2026-12-11
 
 ### Performance & Resilience
