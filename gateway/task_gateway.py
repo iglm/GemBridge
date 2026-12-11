@@ -209,6 +209,7 @@ def create_app(
         get_runtime_state=_get_mcp_runtime_state_with_profile,
         get_capability_state=_get_mcp_capability_state_with_profile,
         mcp_hub=ctx.mcp_hub,
+        instance_id=ctx.instance_id,
         shutdown_event=ctx.shutdown_event,
         notification_hub=ctx.notify_hub,
         on_tool_result=lambda _name, out_c, out_saved_c, schema_saved_c=0: ctx.record_mcp_tool_call(

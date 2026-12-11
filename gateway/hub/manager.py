@@ -12,6 +12,8 @@ pluggable `BaseTransport` implementations (`StdioTransport`, `HttpTransport`).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -23,7 +25,7 @@ import secrets
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from .. import config as cfg
 from ..mcp_discovery import (
@@ -38,7 +40,8 @@ from ..mcp_discovery import (
     _config_fingerprint,
     _estimate_base64_decoded_bytes,
     _expand_config_vars,
-    _extract_stdio_servers_from_doc,
+    _extract_servers_from_doc,
+    _infer_server_transport,
     _is_bridged_tool_readonly,
     _is_symlink_or_junction,
     _load_discovery_doc,
@@ -53,6 +56,7 @@ from ..mcp_discovery import (
     sanitize_server_name,
     validate_server_name,
 )
+from .http_transport import HttpTransport
 from .jobs import (
     MAX_CONCURRENT_HUB_JOBS,
     _HubJob,
@@ -63,6 +67,13 @@ from .jobs import (
     serialize_hub_job,
     wait_for_hub_job,
 )
+from .net_guard import (
+    redact_url_secrets,
+    restore_redacted_url_secrets,
+    strip_url_query_fragment,
+    url_origin,
+)
+from .oauth_client import RemoteOAuthStore
 from .stdio_transport import StdioTransport, _default_kill_tree, _default_safe_env
 from .transport import (
     CRASH_WINDOW_SEC,
@@ -86,6 +97,11 @@ from .transport import (
 )
 
 log = logging.getLogger("gembridge.mcp_hub")
+
+_FEDERATION_CTX: contextvars.ContextVar[tuple[tuple[str, ...], int]] = contextvars.ContextVar(
+    "gembridge_federation_ctx",
+    default=((), 0),
+)
 
 
 def _default_redact(text: str) -> str:
@@ -134,6 +150,10 @@ class McpHub:
         reap_interval_sec: float = DEFAULT_REAP_INTERVAL_SEC,
         grace_shutdown_sec: float = DEFAULT_GRACE_SHUTDOWN_SEC,
         cache_ttl_sec: float | None = None,
+        self_bind_port: int | None = None,
+        self_public_url: str | Callable[[], str] = "",
+        instance_id: str | None = None,
+        oauth_callback_base_url: str = "",
     ) -> None:
         if home_dir is None:
             if callable(getattr(cfg, "resolve_home", None)):
@@ -192,6 +212,15 @@ class McpHub:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._self_bind_port = self_bind_port
+        self._self_public_url_src = self_public_url
+        self.instance_id = str(instance_id or f"gb_{secrets.token_hex(8)}").strip()
+        self._oauth_callback_base_url = str(oauth_callback_base_url or "").strip()
+        self._oauth_store = RemoteOAuthStore(
+            self.home_dir,
+            self_bind_port=self._self_bind_port,
+            self_public_url=self._self_public_url_src,
+        )
 
         self._stdio_transport = StdioTransport(
             home_dir=self.home_dir,
@@ -206,8 +235,19 @@ class McpHub:
             schedule_tools_refresh=self._schedule_tools_refresh,
             ensure_reaper_running=self._ensure_reaper_running,
         )
+        self._http_transport = HttpTransport(
+            oauth_store=self._oauth_store,
+            init_timeout_sec=self.init_timeout_sec,
+            get_server_cfg=self._get_server_cfg_snapshot,
+            record_crash=self._record_crash,
+            ensure_reaper_running=self._ensure_reaper_running,
+            get_federation_headers=self._build_outbound_federation_headers,
+            self_bind_port=self._self_bind_port,
+            self_public_url=self._self_public_url_src,
+        )
         self._transports: dict[str, BaseTransport] = {
             "stdio": self._stdio_transport,
+            "http": self._http_transport,
         }
 
         self._load_config()
@@ -215,6 +255,35 @@ class McpHub:
     # -----------------------------------------------------------------------
     # Internal Configuration & Callback Utilities
     # -----------------------------------------------------------------------
+
+    def _get_self_public_url(self) -> str:
+        src = self._self_public_url_src
+        if callable(src):
+            try:
+                return str(src() or "")
+            except Exception:
+                return ""
+        return str(src or "")
+
+    @contextlib.contextmanager
+    def federation_scope(self, via_ids: Sequence[str], hop: int) -> Iterator[None]:
+        """Propagate incoming federation hop/via headers into nested outbound Hub HTTP calls."""
+        clean_via = tuple(str(v).strip() for v in via_ids if str(v).strip())
+        token = _FEDERATION_CTX.set((clean_via, max(0, int(hop))))
+        try:
+            yield
+        finally:
+            _FEDERATION_CTX.reset(token)
+
+    def _build_outbound_federation_headers(self) -> dict[str, str]:
+        via_ids, hop = _FEDERATION_CTX.get()
+        chain = list(via_ids)
+        if self.instance_id and self.instance_id not in chain:
+            chain.append(self.instance_id)
+        return {
+            "X-GemBridge-Via": ",".join(chain[-8:]),
+            "X-GemBridge-Hop": str(hop + 1),
+        }
 
     def _get_transport(self, kind: str | None) -> BaseTransport:
         key = str(kind or "stdio").strip().lower() or "stdio"
@@ -438,7 +507,12 @@ class McpHub:
                                 continue
                             try:
                                 name = validate_server_name(str(raw_name))
-                                entry = _normalize_server_entry(raw_entry, reject_forbidden_env=False)
+                                entry = _normalize_server_entry(
+                                    raw_entry,
+                                    reject_forbidden_env=False,
+                                    self_bind_port=self._self_bind_port,
+                                    self_public_url=self._get_self_public_url(),
+                                )
                                 self._servers[name] = entry
                             except ValueError as exc:
                                 log.warning("Skipping invalid mcp_hub server %r: %s", raw_name, exc)
@@ -554,6 +628,26 @@ class McpHub:
                     ) or val.startswith(("/usr/", "/opt/", "/bin/", "/etc/", "/var/")):
                         continue
                 secrets_set.add(val)
+            for hk, hval in entry.get("headers", {}).items():
+                if not isinstance(hval, str) or len(hval) < MIN_SECRET_REDACT_LEN:
+                    continue
+                if hk.strip().lower() in ("content-type", "accept", "user-agent"):
+                    continue
+                secrets_set.add(hval)
+                for prefix in ("bearer ", "basic ", "token ", "apikey "):
+                    if hval.lower().startswith(prefix):
+                        bare = hval[len(prefix) :].strip()
+                        if len(bare) >= MIN_SECRET_REDACT_LEN:
+                            secrets_set.add(bare)
+                        break
+            if entry.get("transport") == "http" and entry.get("url"):
+                _, q_secrets = redact_url_secrets(str(entry["url"]))
+                for qs_val in q_secrets:
+                    if len(qs_val) >= MIN_SECRET_REDACT_LEN:
+                        secrets_set.add(qs_val)
+        for sec in self._oauth_store.collect_secrets(target_server):
+            if len(sec) >= MIN_SECRET_REDACT_LEN:
+                secrets_set.add(sec)
         return tuple(sorted(secrets_set, key=len, reverse=True))
 
     def _redact_text(self, text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -622,8 +716,22 @@ class McpHub:
             else None
         )
         live_tool_count = rt.last_live_tool_count if rt else None
+        is_http = entry.get("transport", "stdio") == "http"
+        masked_url, url_q_secrets = redact_url_secrets(entry.get("url", "")) if is_http else ("", [])
         return {
             "name": name,
+            "transport": entry.get("transport", "stdio"),
+            "url": masked_url,
+            "url_has_redacted_query": bool(url_q_secrets),
+            "header_keys": sorted(entry.get("headers", {}).keys()),
+            "allow_private_http": bool(entry.get("allow_private_http", False)),
+            "allow_private_network": bool(entry.get("allow_private_network", False)),
+            "oauth_connected": (
+                self._oauth_store.has_token(name, expected_url=entry.get("url", ""))
+                if is_http
+                else False
+            ),
+            "auth_required": bool(rt and rt.auth_required),
             "command": entry["command"],
             "args": list(entry["args"]),
             "cwd": entry["cwd"],
@@ -726,7 +834,7 @@ class McpHub:
         doc = _load_discovery_doc(matched_path)
         if not doc:
             raise ValueError(f"Failed to parse config file: {matched_path.name}")
-        raw_servers = _extract_stdio_servers_from_doc(
+        raw_servers = _extract_servers_from_doc(
             doc,
             workspace_root=ws_root,
             source_path=matched_path,
@@ -743,6 +851,7 @@ class McpHub:
         imported_names: list[str] = []
         skipped: list[dict[str, str]] = []
         changed_running: list[str] = []
+        clear_oauth_names: list[str] = []
 
         with self._config_lock:
             for src_name in requested:
@@ -756,12 +865,24 @@ class McpHub:
                     hub_name = sanitize_server_name(src_name)
                 try:
                     prev = self._servers.get(hub_name)
+                    target_changed = False
+                    if prev is not None:
+                        if prev.get("transport", "stdio") != spec.get("transport", "stdio"):
+                            target_changed = True
+                        elif spec.get("transport") == "http":
+                            if strip_url_query_fragment(prev.get("url", "")) != strip_url_query_fragment(spec.get("url", "")):
+                                target_changed = True
                     entry = _normalize_server_entry(
                         {
-                            "command": spec["command"],
-                            "args": spec["args"],
-                            "env": spec["env"],
-                            "cwd": spec["cwd"],
+                            "transport": spec.get("transport", "stdio"),
+                            "url": spec.get("url", ""),
+                            "headers": spec.get("headers", {}),
+                            "allow_private_http": bool(spec.get("allow_private_http", False)),
+                            "allow_private_network": bool(spec.get("allow_private_network", False)),
+                            "command": spec.get("command", ""),
+                            "args": spec.get("args", []),
+                            "env": spec.get("env", {}),
+                            "cwd": spec.get("cwd", ""),
                             "enabled": default_enabled,
                             "mode": mode,
                             "read_only": default_read_only,
@@ -769,31 +890,39 @@ class McpHub:
                             "refresh_cached_tools_on_start": (
                                 prev.get("refresh_cached_tools_on_start", False) if prev else False
                             ),
-                            "cached_tools": prev.get("cached_tools", []) if prev else [],
+                            "cached_tools": ([] if target_changed else (prev.get("cached_tools", []) if prev else [])),
                             "cached_tools_updated_at": (
-                                prev.get("cached_tools_updated_at") if prev else None
+                                None if target_changed else (prev.get("cached_tools_updated_at") if prev else None)
                             ),
                             "cached_tools_source_mtime": (
-                                prev.get("cached_tools_source_mtime") if prev else None
+                                None if target_changed else (prev.get("cached_tools_source_mtime") if prev else None)
                             ),
                         },
                         reject_forbidden_env=False,
+                        self_bind_port=self._self_bind_port,
+                        self_public_url=self._get_self_public_url(),
                     )
                 except ValueError as exc:
                     skipped.append({"name": src_name, "reason": str(exc)})
                     continue
                 if prev is not None and _config_fingerprint(prev) != _config_fingerprint(entry):
                     changed_running.append(hub_name)
+                if prev is not None and prev.get("transport") == "http":
+                    if entry.get("transport") != "http" or url_origin(prev.get("url", "")) != url_origin(entry.get("url", "")):
+                        clear_oauth_names.append(hub_name)
                 self._servers[hub_name] = entry
                 rt = self._runtimes.get(hub_name)
                 if rt is not None:
                     rt.restart_timestamps.clear()
                     rt.circuit_open_until = 0.0
                     rt.last_error = ""
+                    rt.auth_required = False
                 imported_names.append(hub_name)
 
             if imported_names:
                 self._save_config_locked()
+            for cn in clear_oauth_names:
+                self._oauth_store.clear_server(cn)
             masked_imported = [self._mask_server_entry(n, self._servers[n]) for n in imported_names]
 
         res = {
@@ -871,7 +1000,12 @@ class McpHub:
         self,
         name: str,
         *,
-        command: str,
+        transport: str | None = None,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+        allow_private_http: bool | None = None,
+        allow_private_network: bool | None = None,
+        command: str = "",
         args: Sequence[str] = (),
         env: dict[str, str] | None = None,
         cwd: str = "",
@@ -882,11 +1016,30 @@ class McpHub:
         refresh_cached_tools_on_start: bool | None = None,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
+        preserve_existing_headers: bool = True,
+        remove_header_keys: Iterable[str] = (),
     ) -> tuple[str, dict[str, Any], bool]:
         hub_name = validate_server_name(name)
         need_stop = False
         with self._config_lock:
             prev = self._servers.get(hub_name)
+            eff_transport = (
+                transport
+                if transport is not None
+                else (
+                    "http"
+                    if (url and not command)
+                    else (
+                        prev.get("transport", "stdio")
+                        if (prev and not command and not url)
+                        else _infer_server_transport({"command": command, "url": url})
+                    )
+                )
+            )
+            eff_url = str(url or "")
+            if eff_transport == "http" and prev and prev.get("transport") == "http":
+                eff_url = restore_redacted_url_secrets(eff_url, str(prev.get("url") or ""))
+
             if env is None:
                 merged_env = dict(prev["env"]) if (prev and preserve_existing_env) else {}
             else:
@@ -898,8 +1051,43 @@ class McpHub:
             for rk in remove_env_keys:
                 merged_env.pop(str(rk), None)
 
+            if headers is None:
+                merged_headers = dict(prev.get("headers", {})) if (prev and preserve_existing_headers) else {}
+            else:
+                if not isinstance(headers, dict):
+                    raise ValueError("'headers' must be a dict of string key/values")
+                merged_headers = dict(prev.get("headers", {})) if (prev and preserve_existing_headers) else {}
+                for hk, hv in headers.items():
+                    merged_headers[str(hk)] = "" if hv is None else str(hv)
+            rm_hdr_lower = {str(rk).strip().lower() for rk in remove_header_keys}
+            if rm_hdr_lower:
+                merged_headers = {hk: hv for hk, hv in merged_headers.items() if hk.strip().lower() not in rm_hdr_lower}
+
+            eff_allow_priv_http = (
+                bool(allow_private_http)
+                if allow_private_http is not None
+                else (bool(prev.get("allow_private_http", False)) if (prev and eff_transport == "http") else False)
+            )
+            eff_allow_priv_net = (
+                bool(allow_private_network)
+                if allow_private_network is not None
+                else (bool(prev.get("allow_private_network", False)) if (prev and eff_transport == "http") else False)
+            )
+
+            target_changed = False
+            if prev is not None:
+                if prev.get("transport", "stdio") != eff_transport:
+                    target_changed = True
+                elif eff_transport == "http" and strip_url_query_fragment(prev.get("url", "")) != strip_url_query_fragment(eff_url):
+                    target_changed = True
+
             entry = _normalize_server_entry(
                 {
+                    "transport": eff_transport,
+                    "url": eff_url,
+                    "headers": merged_headers,
+                    "allow_private_http": eff_allow_priv_http,
+                    "allow_private_network": eff_allow_priv_net,
                     "command": command,
                     "args": list(args),
                     "env": merged_env,
@@ -913,23 +1101,40 @@ class McpHub:
                         if refresh_cached_tools_on_start is not None
                         else (bool(prev.get("refresh_cached_tools_on_start", False)) if prev else False)
                     ),
-                    "cached_tools": prev.get("cached_tools", []) if prev else [],
-                    "cached_tools_updated_at": prev.get("cached_tools_updated_at") if prev else None,
-                    "cached_tools_source_mtime": prev.get("cached_tools_source_mtime") if prev else None,
+                    "cached_tools": ([] if target_changed else (prev.get("cached_tools", []) if prev else [])),
+                    "cached_tools_updated_at": (
+                        None if target_changed else (prev.get("cached_tools_updated_at") if prev else None)
+                    ),
+                    "cached_tools_source_mtime": (
+                        None if target_changed else (prev.get("cached_tools_source_mtime") if prev else None)
+                    ),
                 },
                 reject_forbidden_env=True,
+                self_bind_port=self._self_bind_port,
+                self_public_url=self._get_self_public_url(),
             )
             if prev is not None and (
                 _config_fingerprint(prev) != _config_fingerprint(entry) or not entry["enabled"]
             ):
                 need_stop = True
+            should_clear_oauth = (
+                prev is not None
+                and prev.get("transport") == "http"
+                and (
+                    entry.get("transport") != "http"
+                    or url_origin(prev.get("url", "")) != url_origin(entry.get("url", ""))
+                )
+            )
             self._servers[hub_name] = entry
             rt = self._runtimes.get(hub_name)
             if rt is not None:
                 rt.restart_timestamps.clear()
                 rt.circuit_open_until = 0.0
                 rt.last_error = ""
+                rt.auth_required = False
             self._save_config_locked()
+            if should_clear_oauth:
+                self._oauth_store.clear_server(hub_name)
             masked = self._mask_server_entry(hub_name, entry)
         return hub_name, masked, need_stop
 
@@ -937,7 +1142,12 @@ class McpHub:
         self,
         name: str,
         *,
-        command: str,
+        transport: str | None = None,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+        allow_private_http: bool | None = None,
+        allow_private_network: bool | None = None,
+        command: str = "",
         args: Sequence[str] = (),
         env: dict[str, str] | None = None,
         cwd: str = "",
@@ -948,10 +1158,17 @@ class McpHub:
         refresh_cached_tools_on_start: bool | None = None,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
+        preserve_existing_headers: bool = True,
+        remove_header_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
-        """Create or update a configured stdio MCP server atomically. Returns masked server info."""
+        """Create or update a configured stdio or Streamable HTTP MCP server atomically. Returns masked server info."""
         hub_name, masked, need_stop = self._upsert_server_core(
             name,
+            transport=transport,
+            url=url,
+            headers=headers,
+            allow_private_http=allow_private_http,
+            allow_private_network=allow_private_network,
             command=command,
             args=args,
             env=env,
@@ -963,6 +1180,8 @@ class McpHub:
             refresh_cached_tools_on_start=refresh_cached_tools_on_start,
             preserve_existing_env=preserve_existing_env,
             remove_env_keys=remove_env_keys,
+            preserve_existing_headers=preserve_existing_headers,
+            remove_header_keys=remove_header_keys,
         )
         if need_stop:
             self._schedule_stop_runtime(hub_name)
@@ -973,7 +1192,12 @@ class McpHub:
         self,
         name: str,
         *,
-        command: str,
+        transport: str | None = None,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+        allow_private_http: bool | None = None,
+        allow_private_network: bool | None = None,
+        command: str = "",
         args: Sequence[str] = (),
         env: dict[str, str] | None = None,
         cwd: str = "",
@@ -984,11 +1208,18 @@ class McpHub:
         refresh_cached_tools_on_start: bool | None = None,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
+        preserve_existing_headers: bool = True,
+        remove_header_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Async create/update awaiting clean stop when a running server's config or enabled state changes."""
         self._capture_loop()
         hub_name, masked, need_stop = self._upsert_server_core(
             name,
+            transport=transport,
+            url=url,
+            headers=headers,
+            allow_private_http=allow_private_http,
+            allow_private_network=allow_private_network,
             command=command,
             args=args,
             env=env,
@@ -1000,6 +1231,8 @@ class McpHub:
             refresh_cached_tools_on_start=refresh_cached_tools_on_start,
             preserve_existing_env=preserve_existing_env,
             remove_env_keys=remove_env_keys,
+            preserve_existing_headers=preserve_existing_headers,
+            remove_header_keys=remove_header_keys,
         )
         if need_stop:
             await self.stop_server(hub_name)
@@ -1027,12 +1260,31 @@ class McpHub:
     def _expand_single_server_payload(
         self,
         obj: dict[str, Any],
-    ) -> tuple[str, str, Any, Any, str]:
+    ) -> dict[str, Any]:
         ws_root = self._resolve_workspace_root()
         user_home = self._user_home
         raw_name = str(obj.get("name") or "").strip()
         if not raw_name:
             raise ValueError("Server 'name' is required")
+        transport = _infer_server_transport(obj)
+        raw_url = str(obj.get("url") or obj.get("serverUrl") or obj.get("httpUrl") or "").strip()
+        url_val = _expand_config_vars(raw_url, workspace_root=ws_root, user_home=user_home) if raw_url else ""
+        raw_hdrs = (
+            obj.get("headers")
+            if "headers" in obj
+            else (
+                obj.get("httpHeaders")
+                if "httpHeaders" in obj
+                else (obj.get("http_headers") if "http_headers" in obj else None)
+            )
+        )
+        if isinstance(raw_hdrs, dict):
+            hdrs_val: Any = {
+                k: (_expand_config_vars(v, workspace_root=ws_root, user_home=user_home) if isinstance(v, str) else v)
+                for k, v in raw_hdrs.items()
+            }
+        else:
+            hdrs_val = raw_hdrs
         cmd_val = _expand_config_vars(
             str(obj.get("command") or ""),
             workspace_root=ws_root,
@@ -1066,7 +1318,18 @@ class McpHub:
             workspace_root=ws_root,
             user_home=user_home,
         )
-        return raw_name, cmd_val, args_val, env_val, cwd_val
+        return {
+            "name": raw_name,
+            "transport": transport,
+            "url": url_val,
+            "headers": hdrs_val,
+            "allow_private_http": bool(obj["allow_private_http"]) if "allow_private_http" in obj else None,
+            "allow_private_network": bool(obj["allow_private_network"]) if "allow_private_network" in obj else None,
+            "command": cmd_val,
+            "args": args_val,
+            "env": env_val,
+            "cwd": cwd_val,
+        }
 
     def upsert_from_json(
         self,
@@ -1076,42 +1339,53 @@ class McpHub:
         default_enabled: bool = True,
         default_read_only: bool = False,
     ) -> dict[str, Any]:
-        """Upsert one or more servers from pasted `mcpServers`/`servers` JSON or a single server object."""
+        """Upsert one or more stdio/HTTP servers from `mcpServers`/`servers`/`mcp_servers` JSON or a single object."""
         obj = self._parse_upsert_json_payload(payload)
         ws_root = self._resolve_workspace_root()
 
-        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict):
-            extracted = _extract_stdio_servers_from_doc(
+        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict) or isinstance(obj.get("mcp_servers"), dict):
+            extracted = _extract_servers_from_doc(
                 obj,
                 workspace_root=ws_root,
                 user_home=self._user_home,
             )
             if not extracted:
-                raise ValueError("No valid stdio MCP servers found in JSON (remote URL entries are not supported)")
+                raise ValueError("No valid stdio or HTTP MCP servers found in JSON")
             saved: list[dict[str, Any]] = []
             for raw_name, spec in extracted.items():
                 hub_name = validate_server_name(raw_name)
                 res = self.upsert_server(
                     hub_name,
-                    command=spec["command"],
-                    args=spec["args"],
-                    env=spec["env"],
-                    cwd=spec["cwd"],
+                    transport=spec.get("transport", "stdio"),
+                    url=spec.get("url", ""),
+                    headers=spec.get("headers", {}),
+                    allow_private_http=bool(spec.get("allow_private_http", False)),
+                    allow_private_network=bool(spec.get("allow_private_network", False)),
+                    command=spec.get("command", ""),
+                    args=spec.get("args", []),
+                    env=spec.get("env", {}),
+                    cwd=spec.get("cwd", ""),
                     enabled=default_enabled,
                     mode=default_mode,
                     read_only=default_read_only,
                     preserve_existing_env=False,
+                    preserve_existing_headers=False,
                 )
                 saved.append(res["server"])
             return {"ok": True, "servers": saved}
 
-        raw_name, cmd_val, args_val, env_val, cwd_val = self._expand_single_server_payload(obj)
+        single = self._expand_single_server_payload(obj)
         return self.upsert_server(
-            raw_name,
-            command=cmd_val,
-            args=args_val,
-            env=env_val,
-            cwd=cwd_val,
+            single["name"],
+            transport=single["transport"],
+            url=single["url"],
+            headers=single["headers"],
+            allow_private_http=single["allow_private_http"],
+            allow_private_network=single["allow_private_network"],
+            command=single["command"],
+            args=single["args"],
+            env=single["env"],
+            cwd=single["cwd"],
             enabled=bool(obj.get("enabled", default_enabled)),
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
@@ -1123,6 +1397,8 @@ class McpHub:
             ),
             preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
             remove_env_keys=obj.get("remove_env_keys", ()),
+            preserve_existing_headers=bool(obj.get("preserve_existing_headers", True)),
+            remove_header_keys=obj.get("remove_header_keys", ()),
         )
 
     async def upsert_from_json_async(
@@ -1138,38 +1414,49 @@ class McpHub:
         obj = self._parse_upsert_json_payload(payload)
         ws_root = self._resolve_workspace_root()
 
-        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict):
-            extracted = _extract_stdio_servers_from_doc(
+        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict) or isinstance(obj.get("mcp_servers"), dict):
+            extracted = _extract_servers_from_doc(
                 obj,
                 workspace_root=ws_root,
                 user_home=self._user_home,
             )
             if not extracted:
-                raise ValueError("No valid stdio MCP servers found in JSON (remote URL entries are not supported)")
+                raise ValueError("No valid stdio or HTTP MCP servers found in JSON")
             saved: list[dict[str, Any]] = []
             for raw_name, spec in extracted.items():
                 hub_name = validate_server_name(raw_name)
                 res = await self.upsert_server_async(
                     hub_name,
-                    command=spec["command"],
-                    args=spec["args"],
-                    env=spec["env"],
-                    cwd=spec["cwd"],
+                    transport=spec.get("transport", "stdio"),
+                    url=spec.get("url", ""),
+                    headers=spec.get("headers", {}),
+                    allow_private_http=bool(spec.get("allow_private_http", False)),
+                    allow_private_network=bool(spec.get("allow_private_network", False)),
+                    command=spec.get("command", ""),
+                    args=spec.get("args", []),
+                    env=spec.get("env", {}),
+                    cwd=spec.get("cwd", ""),
                     enabled=default_enabled,
                     mode=default_mode,
                     read_only=default_read_only,
                     preserve_existing_env=False,
+                    preserve_existing_headers=False,
                 )
                 saved.append(res["server"])
             return {"ok": True, "servers": saved}
 
-        raw_name, cmd_val, args_val, env_val, cwd_val = self._expand_single_server_payload(obj)
+        single = self._expand_single_server_payload(obj)
         return await self.upsert_server_async(
-            raw_name,
-            command=cmd_val,
-            args=args_val,
-            env=env_val,
-            cwd=cwd_val,
+            single["name"],
+            transport=single["transport"],
+            url=single["url"],
+            headers=single["headers"],
+            allow_private_http=single["allow_private_http"],
+            allow_private_network=single["allow_private_network"],
+            command=single["command"],
+            args=single["args"],
+            env=single["env"],
+            cwd=single["cwd"],
             enabled=bool(obj.get("enabled", default_enabled)),
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
@@ -1181,6 +1468,8 @@ class McpHub:
             ),
             preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
             remove_env_keys=obj.get("remove_env_keys", ()),
+            preserve_existing_headers=bool(obj.get("preserve_existing_headers", True)),
+            remove_header_keys=obj.get("remove_header_keys", ()),
         )
 
     def _toggle_server_core(
@@ -1276,10 +1565,14 @@ class McpHub:
         return {"ok": True, "server": masked}
 
     async def delete_server(self, name: str) -> dict[str, Any]:
-        """Stop any running child process, delete server from `mcp_hub.json`, and notify listeners."""
+        """Stop any running child process/HTTP session, delete server from `mcp_hub.json`, and notify listeners."""
         self._capture_loop()
         hub_name = validate_server_name(name)
+        with self._config_lock:
+            if hub_name not in self._servers:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
         await self.stop_server(hub_name)
+        await asyncio.to_thread(self._oauth_store.clear_server, hub_name)
         with self._config_lock:
             if hub_name not in self._servers:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
@@ -1288,6 +1581,104 @@ class McpHub:
             self._save_config_locked()
         self._emit_tools_changed()
         return {"ok": True, "deleted": hub_name}
+
+    async def start_http_oauth(
+        self,
+        name: str,
+        *,
+        callback_base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Start browser OAuth 2.1 PKCE authorization for a configured remote HTTP MCP server."""
+        loop = self._capture_loop()
+        hub_name = validate_server_name(name)
+        with self._config_lock:
+            entry = self._servers.get(hub_name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
+            if entry.get("transport") != "http":
+                raise ValueError(f"MCP server '{hub_name}' uses stdio transport and does not support OAuth")
+            url = str(entry.get("url") or "").strip()
+            allow_priv_http = bool(entry.get("allow_private_http", False))
+            allow_priv_net = bool(entry.get("allow_private_network", False))
+        if not url:
+            raise ValueError(f"MCP server '{hub_name}' has no URL configured")
+
+        def _on_complete() -> None:
+            rt = self._runtimes.get(hub_name)
+            if rt is not None:
+                rt.last_error = ""
+                rt.auth_required = False
+                rt.http_session_id = ""
+                rt.restart_timestamps.clear()
+                rt.circuit_open_until = 0.0
+                rt.initialized = False
+            self._emit_tools_changed()
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(asyncio.ensure_future, self.probe_server(hub_name))
+                except RuntimeError:
+                    pass
+
+        def _on_error(msg: str) -> None:
+            rt = self._runtimes.get(hub_name)
+            if rt is not None:
+                rt.last_error = self._redact_text(msg, self._collect_secret_values(hub_name))
+                rt.auth_required = True
+
+        eff_cb_base = self._oauth_callback_base_url if callback_base_url is None else str(callback_base_url or "")
+        return await asyncio.to_thread(
+            self._oauth_store.start_pkce_flow,
+            hub_name,
+            url,
+            callback_base_url=eff_cb_base,
+            allow_private_http=allow_priv_http,
+            allow_private_network=allow_priv_net,
+            on_complete=_on_complete,
+            on_error=_on_error,
+        )
+
+    async def complete_http_oauth_callback(
+        self,
+        state: str,
+        *,
+        code: str = "",
+        error: str = "",
+        error_description: str = "",
+        iss: str = "",
+    ) -> tuple[int, str]:
+        """Handle `/_local/oauth/callback` for a pending remote HTTP MCP OAuth 2.1 PKCE flow."""
+        self._capture_loop()
+        return await asyncio.to_thread(
+            self._oauth_store.complete_pkce_callback,
+            state,
+            code=code,
+            error=error,
+            error_description=error_description,
+            iss=iss,
+        )
+
+    async def clear_http_oauth(self, name: str) -> dict[str, Any]:
+        """Revoke stored local OAuth tokens for a remote HTTP MCP server and close active HTTP session."""
+        self._capture_loop()
+        hub_name = validate_server_name(name)
+        with self._config_lock:
+            entry = self._servers.get(hub_name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
+            if entry.get("transport") != "http":
+                raise ValueError(f"MCP server '{hub_name}' uses stdio transport and does not support OAuth")
+        await self.stop_server(hub_name)
+        cleared = await asyncio.to_thread(self._oauth_store.clear_server, hub_name)
+        with self._config_lock:
+            entry = self._servers.get(hub_name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
+            rt = self._runtimes.get(hub_name)
+            if rt is not None:
+                rt.last_error = ""
+            masked = self._mask_server_entry(hub_name, entry)
+        self._emit_tools_changed()
+        return {"ok": True, "cleared": cleared, "server": masked}
 
     def optimize_modes(
         self,
@@ -2046,6 +2437,7 @@ class McpHub:
                 await transport.close_all()
             except Exception:
                 pass
+        await asyncio.to_thread(self._oauth_store.close_all)
 
     async def _fetch_tools_list(
         self,

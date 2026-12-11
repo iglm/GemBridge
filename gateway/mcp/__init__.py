@@ -61,6 +61,7 @@ class MCPServerRuntime:
         get_runtime_state: Callable[[], dict[str, Any]] | None = None,
         get_capability_state: Callable[[], dict[str, Any]] | None = None,
         mcp_hub: Any | None = None,
+        instance_id: str = "",
         shutdown_event: asyncio.Event | None = None,
         notification_hub: MCPNotificationHub | None = None,
         on_tool_result: Callable[..., None] | None = None,
@@ -86,6 +87,7 @@ class MCPServerRuntime:
         self.get_runtime_state = get_runtime_state
         self.get_capability_state = get_capability_state
         self.mcp_hub = mcp_hub
+        self.instance_id = str(instance_id or "").strip()
         self.shutdown_event = shutdown_event
         self.on_tool_result = on_tool_result
 
@@ -383,6 +385,7 @@ def build_mcp_and_oauth_routes(
     get_runtime_state: Callable[[], dict[str, Any]] | None = None,
     get_capability_state: Callable[[], dict[str, Any]] | None = None,
     mcp_hub: Any | None = None,
+    instance_id: str = "",
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
     on_tool_result: Callable[..., None] | None = None,
@@ -409,6 +412,7 @@ def build_mcp_and_oauth_routes(
         get_runtime_state=get_runtime_state,
         get_capability_state=get_capability_state,
         mcp_hub=mcp_hub,
+        instance_id=instance_id,
         shutdown_event=shutdown_event,
         notification_hub=notification_hub,
         on_tool_result=on_tool_result,

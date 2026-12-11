@@ -416,6 +416,7 @@ class GatewayContext:
     memory: Any
     collab: Any
 
+    instance_id: str = field(default_factory=lambda: f"gb_{secrets.token_hex(8)}")
     max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES
     max_read_lines: int = MAX_READ_LINES
     max_read_file_bytes: int = MAX_READ_FILE_BYTES
@@ -1373,6 +1374,10 @@ def init_context(
         redact_fn=ctx.redact,
         kill_tree_fn=exec_policy._kill_proc_tree,
         on_tools_changed=ctx.notify_hub.notify_tools_changed,
+        self_bind_port=ctx.bind_port,
+        self_public_url=ctx.runtime.get_public_url,
+        instance_id=ctx.instance_id,
+        oauth_callback_base_url=f"http://127.0.0.1:{ctx.bind_port}",
     )
 
     def _extra_secrets_fn() -> list[str]:
