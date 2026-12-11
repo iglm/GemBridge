@@ -1485,6 +1485,8 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     "posts": posts_res["items"],
                     "count": posts_res["count"],
                     "max_seq": posts_res["max_seq"],
+                    "next_since_seq": posts_res["next_since_seq"],
+                    "has_more": posts_res["has_more"],
                     "threads": threads_res["threads"],
                     "leases": leases_res["items"],
                     "recent_activity": recent_act,

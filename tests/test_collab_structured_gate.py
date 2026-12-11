@@ -61,6 +61,42 @@ class TestCollabStructuredGate(unittest.TestCase):
         items = self.store.read_posts(kind="done")["items"]
         self.assertEqual(items[-1]["structured"], DONE)
 
+    def test_read_posts_incremental_cursor_reports_next_since_seq_and_has_more(self) -> None:
+        seqs = [self._post(body=f"post {i}")["seq"] for i in range(1, 6)]
+
+        # Truncated incremental page: max_seq is the global maximum, so a
+        # poller advancing to it would silently skip the undelivered posts.
+        first = self.store.read_posts(since_seq=seqs[0], limit=2)
+        self.assertEqual([i["seq"] for i in first["items"]], seqs[1:3])
+        self.assertEqual(first["max_seq"], seqs[-1])
+        self.assertEqual(first["next_since_seq"], seqs[2])
+        self.assertTrue(first["has_more"])
+
+        second = self.store.read_posts(since_seq=first["next_since_seq"], limit=2)
+        self.assertEqual([i["seq"] for i in second["items"]], seqs[3:5])
+        self.assertEqual(second["next_since_seq"], seqs[-1])
+        self.assertFalse(second["has_more"])
+
+        # Empty page keeps the incoming cursor instead of jumping to max_seq.
+        empty = self.store.read_posts(since_seq=second["next_since_seq"], limit=2)
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["next_since_seq"], seqs[-1])
+        self.assertFalse(empty["has_more"])
+
+        # Latest-window reads report the last returned seq as the next cursor.
+        latest = self.store.read_posts(limit=2)
+        self.assertEqual([i["seq"] for i in latest["items"]], seqs[-2:])
+        self.assertEqual(latest["next_since_seq"], seqs[-1])
+        self.assertFalse(latest["has_more"])
+
+        # has_more respects the active filters even though max_seq is global.
+        other_seq = self._post(body="other scope", scope="project:demo")["seq"]
+        filtered = self.store.read_posts(scope="global", since_seq=seqs[-1], limit=10)
+        self.assertEqual(filtered["items"], [])
+        self.assertEqual(filtered["next_since_seq"], seqs[-1])
+        self.assertFalse(filtered["has_more"])
+        self.assertEqual(filtered["max_seq"], other_seq)
+
     def test_done_report_optional_workspace_relative_path(self) -> None:
         res = self._post(
             body="shipped",
