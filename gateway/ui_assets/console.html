@@ -479,25 +479,54 @@ __CONSOLE_CSS__
       <!-- View 3: Local MCP Hub -->
       <section class="view-section stack" id="view-hub" hidden aria-labelledby="hub-title">
         <div class="view-head">
-          <div class="hub-title-row">
-            <h1 class="view-title" id="hub-title">MCP 聚合</h1>
-            <details class="hub-help-pop" id="hub-mode-guide">
-              <summary class="hub-help-btn" id="hub-help-btn" title="直出与目录模式说明" aria-label="直出与目录模式说明">?</summary>
-              <div class="hub-help-card" role="note">
-                <div class="hub-mode-guide-item">
-                  <span class="hub-mode-badge" id="hub-guide-direct-lbl">直出</span>
-                  <span id="hub-guide-direct-desc">全量加载，1 轮直达但每轮占额度（建议 1~5 个高频小工具）。</span>
+          <div>
+            <div class="hub-title-row">
+              <h1 class="view-title" id="hub-title">MCP 聚合</h1>
+              <details class="hub-help-pop" id="hub-mode-guide">
+                <summary class="hub-help-btn" id="hub-help-btn" title="直出与目录模式说明" aria-label="直出与目录模式说明">?</summary>
+                <div class="hub-help-card" role="note">
+                  <div class="hub-mode-guide-item">
+                    <span class="hub-mode-badge" id="hub-guide-direct-lbl">直出</span>
+                    <span id="hub-guide-direct-desc">全部工具直接显示给 AI，调用最快但更占对话额度（适合 1~5 个小工具）。</span>
+                  </div>
+                  <div class="hub-mode-guide-item">
+                    <span class="hub-mode-badge catalog" id="hub-guide-catalog-lbl">目录</span>
+                    <span id="hub-guide-catalog-desc">先收起来、用到时自动搜，所有工具照常可用，统一只占极少额度（工具多时推荐）。</span>
+                  </div>
                 </div>
-                <div class="hub-mode-guide-item">
-                  <span class="hub-mode-badge catalog" id="hub-guide-catalog-lbl">目录</span>
-                  <span id="hub-guide-catalog-desc">折叠按需搜索，所有工具全保留，统一仅占 ~200 tok/轮（≥6 工具推荐）。</span>
-                </div>
-              </div>
-            </details>
+              </details>
+            </div>
+            <p class="view-sub" id="hub-sub">把本机工具、在线 MCP 服务和另一台电脑统一接进 GemBridge，让云端 AI 在一个对话里跨端联动，并自动省额度。</p>
           </div>
           <div class="view-actions">
-            <button type="button" class="btn btn-sm" id="hub-add-btn" data-action="open-hub-add">+ 手动添加</button>
-            <button type="button" class="btn btn-primary btn-sm" id="hub-discover-btn" data-action="open-hub-discover">扫描本机 MCP</button>
+            <button type="button" class="btn btn-sm" id="hub-add-btn" data-action="open-hub-add" title="手动接入本机程序、在线 MCP 网址或另一台电脑的 GemBridge">+ 手动添加</button>
+            <button type="button" class="btn btn-primary btn-sm" id="hub-discover-btn" data-action="open-hub-discover" title="自动扫描本机 Cursor / Claude 等已安装的 MCP 服务一键导入">扫描本机 MCP</button>
+          </div>
+        </div>
+
+        <div class="panel hub-cap-panel" id="hub-cap-panel">
+          <div class="hub-cap-grid">
+            <div class="hub-cap-item">
+              <div class="hub-cap-head">
+                <span class="hub-cap-title" id="hub-cap1-title">接本机工具</span>
+                <span class="hub-cap-tag" id="hub-cap1-tag">扫描导入 / 本机程序</span>
+              </div>
+              <p class="hub-cap-desc" id="hub-cap1-desc">把本机装好的浏览器、数据库、Blender、桌面工具接给网页端 AI 直接指挥，连一次总网关全用上，不用在每个客户端重复配。</p>
+            </div>
+            <div class="hub-cap-item">
+              <div class="hub-cap-head">
+                <span class="hub-cap-title" id="hub-cap2-title">连在线 MCP 服务</span>
+                <span class="hub-cap-tag" id="hub-cap2-tag">手动添加 · 远程网址</span>
+              </div>
+              <p class="hub-cap-desc" id="hub-cap2-desc">直连 Notion、Linear、GitHub、Figma 等在线 MCP（支持网页登录或密钥）。AI 可按对方开放的能力读写，并与你本机代码在同一对话里联动。</p>
+            </div>
+            <div class="hub-cap-item">
+              <div class="hub-cap-head">
+                <span class="hub-cap-title" id="hub-cap3-title">串联另一台电脑</span>
+                <span class="hub-cap-tag" id="hub-cap3-tag">手动添加 · 远程网址</span>
+              </div>
+              <p class="hub-cap-desc" id="hub-cap3-desc">填入另一台 Linux / GPU 主机或 Mac 的 GemBridge 地址，只连主力机一个入口就能跨机查日志、改代码、跑任务（加 /mcp/ro 可只看不改）。</p>
+            </div>
           </div>
         </div>
 
@@ -851,6 +880,7 @@ __CONSOLE_CSS__
     </div>
 
     <div id="ha-panel-stdio">
+      <p class="hub-mode-tip" id="ha-stdio-tip">适用场景：把本机已装软件（如浏览器、数据库、Blender、本地笔记）接给云端 AI。接进来后，在 Gemini / Claude 网页端也能直接指挥这些本机工具，连一次总网关全用上。</p>
       <div class="field-row">
         <div class="field">
           <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
@@ -880,6 +910,7 @@ __CONSOLE_CSS__
     </div>
 
     <div id="ha-panel-http" hidden>
+      <p class="hub-mode-tip" id="ha-http-tip">能干到什么程度：1）连 Notion、Linear、GitHub、Figma 等在线 MCP，支持网页登录或静态密钥，AI 可按对方开放的能力直接读写，并与你本机代码在同一对话里联动；2）连另一台电脑的 GemBridge（填 http://100.x.y.z:8787/mcp，只看不改用 /mcp/ro），实现单入口跨机查日志、改代码、跑任务。统一享按需加载省额度与暂停写入保护。</p>
       <div class="field">
         <label for="ha-url" id="ha-url-lbl">远程网址</label>
         <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://... 或另一台电脑地址 http://100.x.y.z:8787/mcp">
@@ -898,7 +929,7 @@ __CONSOLE_CSS__
         <input type="checkbox" id="ha-clear-headers">
         <span id="ha-clear-headers-lbl">清除已保存的访问密钥</span>
       </label>
-      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">支持网页登录的在线服务直接留空上面这栏，点「保存并连接」后再点「去登录」即可；想连另一台电脑，填它的 GemBridge 网址（只看不改用 /mcp/ro）并填入对方的网关密码。</p>
+      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">填写方法：支持网页登录的服务直接留空上面这栏，点「保存并连接」后再点「去登录」；连另一台电脑的 GemBridge 时，填对方地址并填入它的网关密码。</p>
       <div class="hub-oauth-bar" id="ha-edit-oauth-row" hidden>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">账号登录状态</span>

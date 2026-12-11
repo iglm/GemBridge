@@ -1709,6 +1709,68 @@ a.btn { text-decoration: none; }
   opacity: 0.6;
 }
 
+/* MCP Hub 3-way capability guide & Add modal contextual tips */
+.hub-cap-panel {
+  background: var(--card-bg);
+}
+.hub-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-right: -1px;
+  margin-bottom: -1px;
+}
+.hub-cap-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 14px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+.hub-cap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hub-cap-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.hub-cap-tag {
+  font-size: 0.69rem;
+  color: var(--muted);
+  background: var(--subtle-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.hub-cap-desc {
+  margin: 0;
+  font-size: 0.77rem;
+  line-height: 1.52;
+  color: var(--text-2);
+}
+.hub-mode-tip {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--subtle-bg);
+  font-size: 0.77rem;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+@media (max-width: 780px) {
+  .hub-cap-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* MCP Hub Quick Desktop & Browser Presets */
 .hub-presets-panel {
   background: var(--card-bg);
