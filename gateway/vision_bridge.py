@@ -394,23 +394,31 @@ def run_local_os_ocr(
                 if k.upper() in ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "COMSPEC")
             }
             env["GEMBRIDGE_OCR_IMG"] = resolved
-            proc = runner(
-                [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                creationflags=creationflags,
-            )
-            if proc.returncode == 0:
-                return _cap_vision_text(proc.stdout or ""), "windows_media_ocr"
-            err_msg = (proc.stderr or proc.stdout or "").strip()
-            # Fall through to tesseract if installed on Windows and WinRT failed (e.g. WebP codec missing)
-            tess = shutil.which("tesseract")
-            if not tess:
-                raise RuntimeError(f"Windows.Media.Ocr failed: {err_msg[:220] or f'exit {proc.returncode}'}")
+            try:
+                proc = runner(
+                    [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    creationflags=creationflags,
+                )
+            except subprocess.TimeoutExpired as exc:
+                tess = shutil.which("tesseract")
+                if not tess:
+                    raise RuntimeError(
+                        f"Windows.Media.Ocr timed out after {timeout_sec:.1f}s (WinRT unavailable in headless session)"
+                    ) from exc
+            else:
+                if proc.returncode == 0:
+                    return _cap_vision_text(proc.stdout or ""), "windows_media_ocr"
+                err_msg = (proc.stderr or proc.stdout or "").strip()
+                # Fall through to tesseract if installed on Windows and WinRT failed (e.g. WebP codec missing)
+                tess = shutil.which("tesseract")
+                if not tess:
+                    raise RuntimeError(f"Windows.Media.Ocr failed: {err_msg[:220] or f'exit {proc.returncode}'}")
         else:
             tess = shutil.which("tesseract")
             if not tess:
