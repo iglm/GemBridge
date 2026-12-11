@@ -486,6 +486,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "all_mine": {"type": "boolean", "default": False},
                 "include_expired": {"type": "boolean", "default": False},
                 "include_resolved": {"type": "boolean", "default": False},
+                "stale_after_sec": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 7776000,
+                    "description": "resume only: handoff age threshold (seconds) for the bundle `stale` flag; default 86400.",
+                },
             },
             "required": ["action"],
             "additionalProperties": False,

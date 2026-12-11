@@ -104,7 +104,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
         "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=)",
-        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules (?scope=&thread_id=)",
+        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields generated_at/latest_handoff_age_sec/stale (?scope=&thread_id=&stale_after_sec=)",
         "GET /v1/collab/leases": "List active advisory file leases",
     }
     if eff_builtin_memory:
@@ -658,9 +658,13 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
     qp = request.query_params
     scope = (qp.get("scope") or "").strip()
     thread_id = (qp.get("thread_id") or "").strip()
+    stale_raw = (qp.get("stale_after_sec") or "").strip()
     try:
+        stale_after_sec = float(stale_raw) if stale_raw else None
         def _collect_resume() -> dict[str, Any]:
-            bundle = ctx.collab.get_resume_bundle(scope=scope, thread_id=thread_id)
+            bundle = ctx.collab.get_resume_bundle(
+                scope=scope, thread_id=thread_id, stale_after_sec=stale_after_sec
+            )
             ws = ctx.runtime.get_workspace_root()
             is_broad_ws = cfg.is_broad_root_dir(ws)
             proj = ""

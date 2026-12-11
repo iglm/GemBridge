@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Resume-bundle freshness fields (`gateway/collab_store.py`, `gateway/routes/state.py`, `gateway/mcp/{schemas,dispatch}.py`)**: `collab_board(action="resume")` / `GET /v1/collab/resume` now also return additive `generated_at`, `latest_handoff_age_sec` (`null` when no handoff), `stale` (no handoff, or age over the threshold), the effective `stale_after_sec` (new opt-in parameter, default 86400), and `leases_expiring_soon_count`, so polling clients can tell a fresh handoff from a stale one without their own clock math. Existing fields and semantics are unchanged.
+
 ## [0.11.0] - 2026-12-11
 
 ### Added

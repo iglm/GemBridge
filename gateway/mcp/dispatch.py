@@ -741,6 +741,8 @@ async def call_mcp_tool(
                 qp_r["scope"] = str(arguments["scope"]).strip()
             if arguments.get("thread_id"):
                 qp_r["thread_id"] = str(arguments["thread_id"]).strip()
+            if arguments.get("stale_after_sec") is not None:
+                qp_r["stale_after_sec"] = arguments["stale_after_sec"]
             st, data = await dispatch_internal(rt, orig_request, "collab_resume", "GET", "/v1/collab/resume", query_params=qp_r)
         elif act == "leases":
             if "collab_leases_list" not in handlers:

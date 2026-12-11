@@ -66,6 +66,13 @@ MIN_LEASE_TTL_SEC = 60
 MAX_LEASE_TTL_SEC = 3600
 LEASE_RENEW_FLOOR_SEC = 300.0
 
+# Resume-bundle freshness: a handoff older than this is reported `stale` unless
+# the caller overrides `stale_after_sec`. Leases expiring within the renew
+# floor are counted separately so pollers can tell "quiet" from "about to lapse".
+DEFAULT_RESUME_STALE_AFTER_SEC = 24.0 * 3600.0
+MAX_RESUME_STALE_AFTER_SEC = 90.0 * 24.0 * 3600.0
+LEASE_EXPIRING_SOON_SEC = LEASE_RENEW_FLOOR_SEC
+
 DEFAULT_MAX_POSTS = 4000
 MAX_BODY_CHARS = 4000
 MAX_THREAD_ID_CHARS = 64
@@ -1273,8 +1280,28 @@ class CollabStore:
             finally:
                 conn.close()
 
-    def get_resume_bundle(self, *, scope: str = "", thread_id: str = "") -> dict[str, Any]:
-        """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases."""
+    def get_resume_bundle(
+        self, *, scope: str = "", thread_id: str = "", stale_after_sec: float | None = None
+    ) -> dict[str, Any]:
+        """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases.
+
+        Additive freshness fields let a polling client tell a fresh handoff
+        from a stale one without doing its own clock math: `generated_at`
+        (bundle assembly time), `latest_handoff_age_sec` (``None`` when no
+        handoff exists), `stale` (no handoff, or age over the threshold),
+        the effective `stale_after_sec`, and `leases_expiring_soon_count`.
+        Existing fields and semantics are unchanged.
+        """
+        if stale_after_sec is None:
+            stale_threshold = DEFAULT_RESUME_STALE_AFTER_SEC
+        elif isinstance(stale_after_sec, bool) or not isinstance(stale_after_sec, (int, float)):
+            raise ValueError("stale_after_sec must be a number of seconds")
+        else:
+            stale_threshold = float(stale_after_sec)
+            if not math.isfinite(stale_threshold) or not 0 <= stale_threshold <= MAX_RESUME_STALE_AFTER_SEC:
+                raise ValueError(
+                    f"stale_after_sec must be between 0 and {int(MAX_RESUME_STALE_AFTER_SEC)}"
+                )
         self.flush_pending_activity()
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
@@ -1339,7 +1366,20 @@ class CollabStore:
 
             recent_activity = self._fetch_recent_activity_conn(conn, scope=norm_scope, limit=10, max_age_hours=24.0, now=now)
 
+            handoff_age_raw = (
+                max(0.0, now - float(handoff_row["created_at"])) if handoff_row is not None else None
+            )
+            handoff_age_sec = int(handoff_age_raw) if handoff_age_raw is not None else None
+            leases_expiring_soon = sum(
+                1 for r in lease_rows if float(r["lease_until"]) - now <= LEASE_EXPIRING_SOON_SEC
+            )
+
             return {
+                "generated_at": now,
+                "latest_handoff_age_sec": handoff_age_sec,
+                "stale": handoff_age_raw is None or handoff_age_raw > stale_threshold,
+                "stale_after_sec": stale_threshold,
+                "leases_expiring_soon_count": leases_expiring_soon,
                 "scope": norm_scope or "all",
                 "thread_id": clean_thread,
                 "latest_handoff": self._post_row_to_dict(handoff_row) if handoff_row else None,
