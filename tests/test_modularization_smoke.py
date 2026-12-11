@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from gateway import mcp_server, rest_routes, task_gateway
+from gateway import mcp_hub, mcp_server, rest_routes, task_gateway
 from gateway.routes import build_rest_routes
 
 
@@ -132,6 +132,46 @@ class TestModularizationSmoke(unittest.TestCase):
         self.assertTrue(hasattr(rest_routes.urllib.request, "build_opener"))
         self.assertIs(rest_routes.build_rest_routes, build_rest_routes)
 
+        expected_hub_symbols = (
+            "McpHub",
+            "BaseTransport",
+            "StdioTransport",
+            "HubAuthRequiredError",
+            "_ServerRuntime",
+            "_HubJob",
+            "_atomic_write_json",
+            "_resolve_windows_cmd_shim",
+            "_strip_jsonc",
+            "make_exposed_tool_name",
+            "list_presets",
+            "build_preset_config",
+            "discover_local_configs",
+            "MAX_BRIDGED_TEXT_CHARS",
+            "MAX_BRIDGED_TOTAL_TEXT_CHARS",
+            "MAX_MEDIA_PAYLOAD_BYTES",
+        )
+        for name in expected_hub_symbols:
+            self.assertTrue(hasattr(mcp_hub, name), f"gateway.mcp_hub missing {name}")
+        facade_lines = (REPO_ROOT / "gateway" / "mcp_hub.py").read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(facade_lines), 160, "gateway/mcp_hub.py must stay a thin facade")
+
+        # Verify monkeypatch target gateway.mcp_hub._atomic_write_json stays live inside gateway.hub.manager
+        with tempfile.TemporaryDirectory(prefix="gb_hub_facade_mp_") as td:
+            hub = mcp_hub.McpHub(home_dir=Path(td))
+            orig_write = mcp_hub._atomic_write_json
+            called: list[Path] = []
+            try:
+                def _fake_write(path: Path, payload: dict[str, Any]) -> None:
+                    called.append(path)
+                    raise OSError("simulated disk full")
+
+                mcp_hub._atomic_write_json = _fake_write  # type: ignore[assignment]
+                with self.assertRaises(OSError):
+                    hub.upsert_server("mp_demo", command=sys.executable, args=["-V"])
+                self.assertEqual(called, [hub.config_path])
+            finally:
+                mcp_hub._atomic_write_json = orig_write  # type: ignore[assignment]
+
     def test_03_pyproject_packages_include_subpackages(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         setuptools_cfg = pyproject["tool"]["setuptools"]
@@ -142,6 +182,7 @@ class TestModularizationSmoke(unittest.TestCase):
         self.assertIn("gateway", disk_packages)
         self.assertIn("gateway.routes", disk_packages)
         self.assertIn("gateway.mcp", disk_packages)
+        self.assertIn("gateway.hub", disk_packages)
 
         find_cfg = setuptools_cfg.get("packages", {}).get("find")
         if isinstance(find_cfg, dict):
@@ -358,6 +399,44 @@ class TestModularizationSmoke(unittest.TestCase):
                 if other != py_path
             )
             _assert_no_forbidden(py_path, siblings)
+
+        # 4. gateway/hub/* never imports gateway.context, gateway.routes, gateway.rest_routes, gateway.mcp, local_ui, ui_bridge
+        hub_dir = REPO_ROOT / "gateway" / "hub"
+        hub_global_forbidden = (
+            "gateway.context",
+            "gateway.routes",
+            "gateway.rest_routes",
+            "gateway.mcp",
+            "gateway.mcp_server",
+            "gateway.local_ui",
+            "gateway.ui_bridge",
+        )
+        for py_path in sorted(hub_dir.glob("*.py")):
+            _assert_no_forbidden(py_path, hub_global_forbidden)
+
+        # 5. gateway/hub internal layering: leaf modules & non-lateral transports
+        _assert_no_forbidden(
+            hub_dir / "transport.py",
+            ("gateway.hub.manager", "gateway.hub.stdio_transport", "gateway.hub.http_transport", "gateway.hub.oauth_client"),
+        )
+        _assert_no_forbidden(
+            hub_dir / "jobs.py",
+            ("gateway.hub.manager", "gateway.hub.stdio_transport", "gateway.hub.http_transport", "gateway.hub.oauth_client"),
+        )
+        _assert_no_forbidden(
+            hub_dir / "stdio_transport.py",
+            ("gateway.hub.http_transport", "gateway.hub.oauth_client", "gateway.hub.manager"),
+        )
+        if (hub_dir / "net_guard.py").is_file():
+            _assert_no_forbidden(
+                hub_dir / "net_guard.py",
+                ("gateway.hub.manager", "gateway.hub.stdio_transport", "gateway.hub.http_transport", "gateway.hub.oauth_client"),
+            )
+        if (hub_dir / "http_transport.py").is_file():
+            _assert_no_forbidden(
+                hub_dir / "http_transport.py",
+                ("gateway.hub.stdio_transport", "gateway.hub.manager"),
+            )
 
 
 if __name__ == "__main__":
