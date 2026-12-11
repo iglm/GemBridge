@@ -10,7 +10,7 @@ From the root of a GemBridge checkout, use Python 3.12 to install the example un
 adapter="$HOME/.local/share/gembridge-gemini"
 mkdir -p "$adapter"
 python3.12 -m venv --copies "$adapter/venv"
-"$adapter/venv/bin/python" -m pip install 'gembridge==0.9.6' 'mcp-proxy==0.13.0'
+"$adapter/venv/bin/python" -m pip install 'gembridge>=0.11.1' 'mcp-proxy==0.13.0'
 install -m 755 examples/gemini-macos/connect-gemini "$adapter/"
 install -m 644 examples/gemini-macos/connect_gemini.py "$adapter/"
 printf '%s\n' "$adapter/connect-gemini"

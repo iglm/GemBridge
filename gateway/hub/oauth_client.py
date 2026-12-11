@@ -34,6 +34,7 @@ from typing import Any, Callable
 import urllib.parse
 
 from ..mcp_discovery import _atomic_write_json
+from ..oauth_i18n import render_hub_oauth_callback_html
 from .net_guard import (
     open_pinned_connection,
     read_bounded_response,
@@ -905,16 +906,23 @@ class RemoteOAuthStore:
                             done_event.set()
 
                     def _reply(self, code: int, msg: str) -> None:
-                        body = (
-                            "<!doctype html><html><meta charset='utf-8'><title>GemBridge MCP OAuth</title>"
-                            "<body style='font-family:system-ui,sans-serif;padding:2rem;max-width:520px;margin:auto'>"
-                            f"<h2>{html.escape(msg)}</h2></body></html>"
+                        accept_lang = self.headers.get("Accept-Language") if getattr(self, "headers", None) is not None else None
+                        body = render_hub_oauth_callback_html(
+                            code,
+                            msg,
+                            accept_language=accept_lang,
                         ).encode("utf-8")
                         self.send_response(code)
                         self.send_header("Content-Type", "text/html; charset=utf-8")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
+                        self.send_header("Vary", "Accept-Language")
                         self.send_header("X-Frame-Options", "DENY")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header(
+                            "Content-Security-Policy",
+                            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                        )
                         self.end_headers()
                         self.wfile.write(body)
 

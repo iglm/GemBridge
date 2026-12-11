@@ -1,5 +1,5 @@
 let latestData = null;
-let currentLang = "zh";
+let currentLang = detectBrowserLang();
 let currentView = "overview";
 let auditFilter = "all";
 let toastTimer = null;
@@ -72,15 +72,27 @@ let lastSig = {
 };
 
 try {
-  const savedLang = localStorage.getItem("gembridge-lang");
-  if (savedLang === "en" || savedLang === "zh") currentLang = savedLang;
+  const savedLang = resolveSavedLang(localStorage.getItem("gembridge-lang"));
+  if (savedLang) currentLang = savedLang;
   const savedView = localStorage.getItem("gembridge-view");
   if (["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
   const savedMemTab = localStorage.getItem("gembridge-mem-tab");
   if (savedMemTab === "memory" || savedMemTab === "board") memorySubTab = savedMemTab;
 } catch (e) {}
 
-function tr() { return I18N[currentLang] || I18N.zh; }
+function tr() { return getLocaleBundle(currentLang); }
+
+function resolveApiError(data, status) {
+  const code = (data && typeof data.error_code === "string") ? data.error_code.trim() : "";
+  if (code) {
+    const L = tr();
+    if (L.errors && typeof L.errors[code] === "string" && L.errors[code]) {
+      return L.errors[code];
+    }
+  }
+  if (data && data.error) return String(data.error);
+  return "HTTP " + status;
+}
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -207,7 +219,7 @@ function applyTheme(t, persist) {
 }
 
 function setLang(lang) {
-  currentLang = (lang === "en") ? "en" : "zh";
+  currentLang = resolveSavedLang(lang) || detectBrowserLang();
   try { localStorage.setItem("gembridge-lang", currentLang); } catch (e) {}
   resetSigs();
   applyStaticLabels();
@@ -259,6 +271,11 @@ function setText(id, txt) {
   if (el) el.textContent = txt;
 }
 
+function setAriaLabel(id, txt) {
+  const el = document.getElementById(id);
+  if (el && txt) el.setAttribute("aria-label", txt);
+}
+
 function setConnectionState(offline) {
   isGatewayOffline = !!offline;
   const badge = document.getElementById("rail-offline-badge");
@@ -274,15 +291,35 @@ function setConnectionState(offline) {
 
 function applyStaticLabels() {
   const L = tr();
+  const A = L.aria || {};
   document.title = L.title;
-  document.documentElement.lang = currentLang === "zh" ? "zh-CN" : "en";
+  document.documentElement.lang = getLangMeta(currentLang).htmlLang;
   Object.entries(L.nav).forEach(([k, v]) => setText("nav-lbl-" + k, v));
   document.querySelector('[data-theme-btn="light"]').textContent = L.themes.light;
   document.querySelector('[data-theme-btn="sage"]').textContent = L.themes.sage;
   document.querySelector('[data-theme-btn="dark"]').textContent = L.themes.dark;
-  document.querySelectorAll("[data-lang-btn]").forEach(b => {
-    b.setAttribute("aria-pressed", String(b.dataset.langBtn === currentLang));
+  document.querySelectorAll("[data-lang-select]").forEach(sel => {
+    sel.value = currentLang;
+    if (A.language) sel.setAttribute("aria-label", A.language);
   });
+  setAriaLabel("rail-aside", A.mainNav);
+  setAriaLabel("nav-list", A.consoleViews);
+  setAriaLabel("theme-group", A.appearance);
+  setAriaLabel("ob-mode-group", A.selectDefaultMode);
+  setAriaLabel("pairing-alias-input", A.clientAlias);
+  setAriaLabel("conn-tab-seg", A.clientSnippet);
+  setAriaLabel("mem-subview-seg", A.memViews);
+  setAriaLabel("mem-filter-scope", A.scopeFilter);
+  setAriaLabel("mem-filter-kind", A.kindFilter);
+  setAriaLabel("collab-thread-pills", A.threadFilter);
+  setAriaLabel("collab-filter-kind", A.messageKindFilter);
+  setAriaLabel("audit-filter-group", A.auditFilter);
+  setAriaLabel("fp-path-input", A.currentPath);
+  setAriaLabel("fp-list", A.subfolders);
+  setAriaLabel("hd-mode-seg", A.importMode);
+  setAriaLabel("ha-tab-seg", A.addMethod);
+  setAriaLabel("toast-region", A.notifications);
+  setAriaLabel("toast-close-btn", A.closeNotification);
   setText("rail-lock-note", uiAccessMode === "lan" ? L.railLockLan : L.railLock);
   setText("rail-offline-badge", L.offlineBadge);
   setText("btn-ui-logout", L.uiLogout);
@@ -435,6 +472,8 @@ function applyStaticLabels() {
   setText("mdlg-save", L.save);
 
   // Folder picker
+  setText("fp-title", L.fpTitleDefault);
+  setText("fp-up-btn", L.fpUp);
   setText("fp-sub", L.fpSub);
   setText("fp-go-btn", L.fpGo);
   document.getElementById("fp-filter-input").placeholder = L.fpFilterPh;
@@ -478,7 +517,7 @@ function applyStaticLabels() {
   if (hdDirectBtn) { hdDirectBtn.textContent = L.hdModeDirect; hdDirectBtn.title = L.hubDirectTitle; }
   const hdCatalogBtn = document.querySelector('[data-hd-mode="catalog"]');
   if (hdCatalogBtn) { hdCatalogBtn.textContent = L.hdModeCatalog; hdCatalogBtn.title = L.hubCatalogTitle; }
-  setText("ha-title", haEditingName ? L.haEditTitle(haEditingName) : L.haTitle);
+  setText("ha-title", haEditingName ? t("haEditTitle", { name: haEditingName }) : L.haTitle);
   setText("ha-sub", L.haSub);
   setText("ha-tab-form", L.haTabForm);
   setText("ha-tab-json", L.haTabJson);
@@ -489,8 +528,12 @@ function applyStaticLabels() {
   setText("ha-trans-stdio", L.haTransStdio);
   setText("ha-trans-http", L.haTransHttp);
   setText("ha-cmd-lbl", L.haCmdLbl);
+  const haCmdEl = document.getElementById("ha-cmd");
+  if (haCmdEl && L.haCmdPh) haCmdEl.placeholder = L.haCmdPh;
   setText("ha-args-lbl", L.haArgsLbl);
   setText("ha-cwd-lbl", L.haCwdLbl);
+  const haCwdEl = document.getElementById("ha-cwd");
+  if (haCwdEl && L.haCwdPh) haCwdEl.placeholder = L.haCwdPh;
   setText("ha-cwd-browse", L.browseShort);
   setText("ha-env-lbl", L.haEnvLbl);
   setText("ha-clear-env-lbl", L.haClearEnvLbl);
@@ -507,6 +550,9 @@ function applyStaticLabels() {
   setText("ha-http-tip", L.haHttpTip);
   setText("ha-http-oauth-hint", L.haHttpOAuthHint);
   setText("ha-edit-oauth-lbl", L.haEditOAuthLbl);
+  setText("ha-edit-oauth-status", L.hubOAuthNotConnected);
+  setText("ha-edit-oauth-btn", L.hubOAuthSignIn);
+  setText("ha-edit-oauth-clear-btn", L.hubOAuthClear);
   setText("ha-json-lbl", L.haJsonLbl);
   setText("ha-mode-lbl", L.haModeLbl);
   setText("ha-opt-direct", L.haOptDirect);
@@ -562,6 +608,7 @@ function applyStaticLabels() {
 
   // Grant Alias Dialog
   setText("ga-title", L.grantAliasTitle);
+  setText("ga-sub", L.grantAliasSub);
   setText("ga-alias-lbl", L.grantAliasLbl);
   const gaIn = document.getElementById("ga-alias-input");
   if (gaIn) gaIn.placeholder = L.grantAliasPh;
@@ -569,6 +616,8 @@ function applyStaticLabels() {
   setText("ga-save", L.save);
 
   // Memory Dialog
+  setText("mem-dlg-title", L.memDlgAddTitle);
+  setText("mem-dlg-sub", L.memDlgSub);
   setText("mem-dlg-scope-lbl", L.memDlgScopeLbl);
   const mdScope = document.getElementById("mem-dlg-scope");
   if (mdScope) mdScope.placeholder = L.memDlgScopePh;
@@ -613,7 +662,29 @@ function applyStaticLabels() {
   setText("diff-title", L.diffTitle);
   setText("diff-close", L.close);
   setText("diff-restore-btn", L.cpRestoreBtn);
+  setText("confirm-title", L.confirmTitleDefault);
   setText("confirm-cancel", L.cancel);
+  setText("confirm-ok", L.confirm);
+  const vKeyEl = document.getElementById("vdlg-key");
+  if (vKeyEl && !latestData) vKeyEl.placeholder = L.vdlgKeyPhNew;
+
+  // Keep pre-render / offline pills and headings localized before first overview snapshot arrives
+  if (!latestData) {
+    setText("hero-heading", L.heroReady);
+    setText("hero-pill-text", L.stateOnline);
+    setText("hero-tools-pill", "0 " + L.toolsUnit);
+    setText("pause-sub", L.pauseSub);
+    setText("oauth-count-pill", "0 " + L.activeTokUnit);
+    setText("ws-desktop-badge", L.wsDesktopBadgeOff);
+    setText("ws-ro-hints-badge", L.wsRoHintsOff);
+    setText("ws-ui-access-badge", uiAccessMode === "lan" ? L.wsUiAccessLan : L.wsUiAccessLocal);
+    setText("ws-vision-badge", L.wsVisionBadgeOff);
+    setText("ws-toolsets-summary-pill", L.wsToolsetsAllOn);
+    setText("ws-autocompact-badge", L.wsAutoCompactOff);
+    setText("procs-count-pill", "0 " + L.procsUnit);
+    setText("jobs-count-pill", "0 " + L.jobsUnit);
+    setText("cp-count-pill", "0 " + L.cpUnit);
+  }
 
   renderOnboardingModes();
 }
@@ -721,7 +792,7 @@ async function submitUiLogin(ev) {
     let data = {};
     try { data = await r.json(); } catch (e) {}
     if (!r.ok || data.ok === false) {
-      throw new Error(data.error || ("HTTP " + r.status));
+      throw new Error(resolveApiError(data, r.status));
     }
     if (tokIn) tokIn.value = "";
     activeUiCsrf = String(data.csrf || "");
@@ -734,7 +805,7 @@ async function submitUiLogin(ev) {
     if (currentView === "hub") loadHubPresets(false);
     if (currentView === "memory") ensureMemoryViewLoaded();
   } catch (e) {
-    setDlgErr("login-err", (e && e.message) ? e.message : "Login failed");
+    setDlgErr("login-err", (e && e.message) ? e.message : t("errors.login_failed"));
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -768,16 +839,16 @@ async function apiPost(path, body, _retried) {
   try { data = await r.json(); } catch (e) {}
   if (r.status === 401) {
     enterUiLoginGate(true);
-    throw new Error(data.error || tr().loginExpired);
+    throw new Error(resolveApiError(data, r.status) || tr().loginExpired);
   }
-  if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
+  if (r.status === 403 && !_retried && (data.error_code === "csrf_invalid" || /csrf/i.test(String(data.error || "")))) {
     const refreshed = await refreshUiCsrfToken();
     if (refreshed) {
       return apiPost(path, body, true);
     }
   }
   if (!r.ok || data.ok === false) {
-    throw new Error(data.error || ("HTTP " + r.status));
+    throw new Error(resolveApiError(data, r.status));
   }
   return data;
 }
@@ -792,16 +863,16 @@ async function apiDelete(path, _retried) {
   try { data = await r.json(); } catch (e) {}
   if (r.status === 401) {
     enterUiLoginGate(true);
-    throw new Error(data.error || tr().loginExpired);
+    throw new Error(resolveApiError(data, r.status) || tr().loginExpired);
   }
-  if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
+  if (r.status === 403 && !_retried && (data.error_code === "csrf_invalid" || /csrf/i.test(String(data.error || "")))) {
     const refreshed = await refreshUiCsrfToken();
     if (refreshed) {
       return apiDelete(path, true);
     }
   }
   if (!r.ok || data.ok === false) {
-    throw new Error(data.error || ("HTTP " + r.status));
+    throw new Error(resolveApiError(data, r.status));
   }
   return data;
 }
@@ -846,9 +917,9 @@ function wireAllDialogs() {
     if (choice !== "confirm") return;
     try {
       const d = await apiPost("/_local/api/oauth/revoke", {});
-      showToast(tr().toastRevoked(d.revoked_tokens ?? 0));
+      showToast(t("toastRevoked", { n: d.revoked_tokens ?? 0 }));
       refresh(false);
-    } catch (e) { showToast(tr().toastErr(e.message)); }
+    } catch (e) { showToast(t("toastErr", { msg: e.message })); }
   });
 
   const cfm = document.getElementById("confirm-dialog");
@@ -858,7 +929,7 @@ function wireAllDialogs() {
     const fn = pendingConfirmFn;
     pendingConfirmFn = null;
     if (choice === "confirm" && typeof fn === "function") {
-      try { await fn(); } catch (e) { showToast(tr().toastErr(e.message)); }
+      try { await fn(); } catch (e) { showToast(t("toastErr", { msg: e.message })); }
     }
   });
 }
@@ -868,7 +939,7 @@ function fmtTime(ts) {
   try {
     const d = (typeof ts === "number") ? new Date(ts * 1000) : new Date(ts);
     if (!isNaN(d.getTime())) {
-      return d.toLocaleTimeString(currentLang === "zh" ? "zh-CN" : "en-US", { hour12: false });
+      return d.toLocaleTimeString(getLangMeta(currentLang).intlLocale, { hour12: false });
     }
   } catch (e) {}
   return String(ts).slice(11, 19) || "-";
@@ -879,7 +950,7 @@ function fmtDateTime(ts) {
   try {
     const d = (typeof ts === "number") ? new Date(ts * 1000) : new Date(ts);
     if (!isNaN(d.getTime())) {
-      return d.toLocaleString(currentLang === "zh" ? "zh-CN" : "en-US", {
+      return d.toLocaleString(getLangMeta(currentLang).intlLocale, {
         month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
       });
     }
@@ -1036,40 +1107,37 @@ function renderOnboardingModes() {
 }
 
 function humanizeCheckpointAction(act) {
-  const mapZh = {
-    write: "写入文件", files_write: "写入文件",
-    patch: "修改文件补丁", files_patch: "修改文件补丁",
-    patch_multi: "多文件原子补丁", files_patch_multi: "多文件原子补丁",
-    move: "移动或重命名文件", files_move: "移动或重命名文件",
-    delete: "删除文件或目录", files_delete: "删除文件或目录"
-  };
-  const mapEn = {
-    write: "Write file", files_write: "Write file",
-    patch: "Patch file", files_patch: "Patch file",
-    patch_multi: "Multi-file patch", files_patch_multi: "Multi-file patch",
-    move: "Move / rename", files_move: "Move / rename",
-    delete: "Delete path", files_delete: "Delete path"
+  const L = tr();
+  const cpMap = L.cpActions || {};
+  const aliasMap = {
+    write: "write", files_write: "write",
+    patch: "patch", files_patch: "patch",
+    patch_multi: "patch_multi", files_patch_multi: "patch_multi",
+    move: "move", files_move: "move",
+    delete: "delete", files_delete: "delete"
   };
   const k = String(act || "").toLowerCase();
-  return (currentLang === "zh" ? mapZh[k] : mapEn[k]) || act || (currentLang === "zh" ? "文件变更" : "File change");
+  const norm = aliasMap[k];
+  return (norm && cpMap[norm]) || act || cpMap.fallback || "File change";
 }
 
 function humanizeAuditEvent(a) {
+  const L = tr();
+  const A = L.audit || {};
   const p = String(a.path || "");
   const m = String(a.method || "").toUpperCase();
   const det = (a.detail && typeof a.detail === "object") ? a.detail : {};
-  const zh = currentLang === "zh";
   const target = det.path || det.target || det.src || det.tool || det.name || det.preset_id || det.proc_id || det.job_id || det.cp_id || "";
   const suffix = target ? (" " + String(target)) : "";
   const batchCount = det.count ?? det.succeeded ?? det.requested;
   const shellCmd = det.cmd || det.command || "";
 
-  if (p === "/v1/files/read") return (zh ? "读取文件" : "Read file") + suffix;
+  if (p === "/v1/files/read") return (A.filesRead || "Read file") + suffix;
   if (p === "/v1/files/read_batch") {
-    return (zh ? "批量读取文件" : "Batch read files") + (batchCount !== undefined && batchCount !== null ? (" (" + batchCount + ")") : "");
+    return (A.filesReadBatch || "Batch read files") + (batchCount !== undefined && batchCount !== null ? (" (" + batchCount + ")") : "");
   }
-  if (p === "/v1/files/read_image") return (zh ? "读取图片" : "Read image") + suffix;
-  if (p === "/v1/files/patch") return (zh ? "修改文件补丁" : "Patch file") + suffix;
+  if (p === "/v1/files/read_image") return (A.filesReadImage || "Read image") + suffix;
+  if (p === "/v1/files/patch") return (A.filesPatch || "Patch file") + suffix;
   if (p === "/v1/files/patch_multi") {
     let filesTag = "";
     if (Array.isArray(det.files) && det.files.length) {
@@ -1084,52 +1152,52 @@ function humanizeAuditEvent(a) {
     } else {
       filesTag = suffix;
     }
-    return (zh ? "多文件原子补丁" : "Multi-file patch") + filesTag;
+    return (A.filesPatchMulti || "Multi-file patch") + filesTag;
   }
-  if (p === "/v1/files/write") return (zh ? "写入文件" : "Write file") + suffix;
-  if (p === "/v1/files/move") return (zh ? "移动或重命名文件" : "Move file") + (det.src ? (" " + det.src + (det.dst ? " -> " + det.dst : "")) : suffix);
-  if (p === "/v1/files/delete") return (zh ? "删除文件" : "Delete path") + suffix;
-  if (p === "/v1/files/search") return (zh ? "搜索代码内容" : "Search code") + (det.pattern ? (" [" + String(det.pattern).slice(0, 32) + "]") : "");
+  if (p === "/v1/files/write") return (A.filesWrite || "Write file") + suffix;
+  if (p === "/v1/files/move") return (A.filesMove || "Move file") + (det.src ? (" " + det.src + (det.dst ? " -> " + det.dst : "")) : suffix);
+  if (p === "/v1/files/delete") return (A.filesDelete || "Delete path") + suffix;
+  if (p === "/v1/files/search") return (A.filesSearch || "Search code") + (det.pattern ? (" [" + String(det.pattern).slice(0, 32) + "]") : "");
   if (p === "/v1/files/search_batch") {
     const cnt = det.count ?? det.queries ?? batchCount;
-    return (zh ? "批量搜索代码" : "Batch search code") + (cnt !== undefined && cnt !== null ? (" (" + cnt + ")") : "");
+    return (A.filesSearchBatch || "Batch search code") + (cnt !== undefined && cnt !== null ? (" (" + cnt + ")") : "");
   }
-  if (p === "/v1/files/glob") return (zh ? "按模式查找文件" : "Glob files") + (det.pattern ? (" " + det.pattern) : "");
-  if (p === "/v1/files/list") return (zh ? "列出目录内容" : "List directory") + suffix;
-  if (p === "/v1/files/outline") return (zh ? "查看代码大纲" : "Inspect code outline") + suffix;
-  if (p === "/v1/shell") return (zh ? "执行终端命令" : "Run shell command") + (shellCmd ? (" " + String(shellCmd).slice(0, 48)) : "");
-  if (p === "/v1/exec") return (zh ? "运行开发工具" : "Run dev tool") + suffix;
-  if (p === "/v1/desktop/handoff") return (zh ? "桌面协作动作" : "Desktop handoff") + (det.action ? (" " + String(det.action)) : suffix);
-  if (p.startsWith("/v1/procs")) return (zh ? "操作后台进程" : "Manage background process") + suffix;
-  if (p === "/v1/net/local_http") return (zh ? "探测本机 HTTP 端口" : "Probe local HTTP") + (det.port ? (" :" + det.port) : "");
+  if (p === "/v1/files/glob") return (A.filesGlob || "Glob files") + (det.pattern ? (" " + det.pattern) : "");
+  if (p === "/v1/files/list") return (A.filesList || "List directory") + suffix;
+  if (p === "/v1/files/outline") return (A.filesOutline || "Inspect code outline") + suffix;
+  if (p === "/v1/shell") return (A.shell || "Run shell command") + (shellCmd ? (" " + String(shellCmd).slice(0, 48)) : "");
+  if (p === "/v1/exec") return (A.exec || "Run dev tool") + suffix;
+  if (p === "/v1/desktop/handoff") return (A.desktopHandoff || "Desktop handoff") + (det.action ? (" " + String(det.action)) : suffix);
+  if (p.startsWith("/v1/procs")) return (A.procs || "Manage background process") + suffix;
+  if (p === "/v1/net/local_http") return (A.localHttp || "Probe local HTTP") + (det.port ? (" :" + det.port) : "");
   if (p.startsWith("/jobs")) {
-    if (m === "POST" && p.endsWith("/cancel")) return (zh ? "终止异步任务" : "Cancel async job") + suffix;
-    if (m === "POST") return (zh ? "提交异步任务" : "Submit async job") + suffix;
-    return (zh ? "查询异步任务状态" : "Inspect async job") + suffix;
+    if (m === "POST" && p.endsWith("/cancel")) return (A.jobCancel || "Cancel async job") + suffix;
+    if (m === "POST") return (A.jobSubmit || "Submit async job") + suffix;
+    return (A.jobInspect || "Inspect async job") + suffix;
   }
   if (p === "/mcp") {
-    if (det.tool) return (zh ? "MCP 调用工具 " : "MCP tool ") + det.tool;
-    if (det.method) return (zh ? "MCP 请求 " : "MCP ") + det.method;
-    return zh ? "MCP 协议交互" : "MCP request";
+    if (det.tool) return t("audit.mcpTool", { tool: det.tool });
+    if (det.method) return t("audit.mcpMethod", { method: det.method });
+    return A.mcpRequest || "MCP request";
   }
-  if (p.startsWith("/oauth/")) return (zh ? "OAuth 授权操作 " : "OAuth ") + p.replace("/oauth/", "");
-  if (p === "/_local/api/auth/login") return zh ? "局域网控制台登录" : "LAN console sign-in";
-  if (p === "/_local/api/auth/logout") return zh ? "退出控制台会话" : "Console sign-out";
-  if (p === "/_local/api/pause") return det.writes_paused ? (zh ? "开启紧急写入暂停" : "Enabled emergency write pause") : (zh ? "恢复工作区写入" : "Resumed workspace writes");
-  if (p === "/_local/api/config") return zh ? "热更新网关配置" : "Updated live gateway config";
-  if (p === "/_local/api/runtime-url") return zh ? "同步运行期隧道地址" : "Synced runtime tunnel URL";
-  if (p === "/_local/api/token") return zh ? "本机复制访问令牌" : "Copied access token locally";
-  if (p === "/_local/api/oauth/pairing-code") return (zh ? "生成 2 分钟配对码" : "Generated 2-min pairing code") + (det.max_profile && det.max_profile !== "inherit" ? (" (" + det.max_profile + ")") : "");
-  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/alias")) return zh ? "更新客户端别名" : "Updated OAuth grant alias";
-  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/profile")) return (zh ? "更新客户端权限上限" : "Updated OAuth grant profile") + (det.max_profile ? (" (" + det.max_profile + ")") : "");
-  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/revoke")) return zh ? "吊销单个客户端授权" : "Revoked OAuth grant";
-  if (p === "/_local/api/oauth/revoke") return (zh ? "吊销全部 OAuth 令牌" : "Revoked all OAuth tokens") + (det.revoked_tokens !== undefined ? (" (" + det.revoked_tokens + ")") : "");
-  if (p.startsWith("/_local/api/memory")) return (zh ? "管理本地记忆" : "Manage local memory") + suffix;
-  if (p.startsWith("/_local/api/collab")) return (zh ? "操作协作板" : "Collab board action") + suffix;
-  if (p === "/_local/api/hub/preset") return (zh ? "添加 MCP 预设" : "Added MCP preset") + (det.preset_id ? (" " + det.preset_id) : "");
-  if (p.startsWith("/_local/api/hub")) return (zh ? "管理本地 MCP 聚合" : "Manage local MCP Hub") + suffix;
-  if (p.startsWith("/_local/api/checkpoints") && p.endsWith("/restore")) return (zh ? "回滚文件快照" : "Restored file snapshot") + suffix;
-  if (p.startsWith("/_local/api/procs")) return (zh ? "控制后台进程" : "Control background process") + suffix;
+  if (p.startsWith("/oauth/")) return t("audit.oauthOp", { op: p.replace("/oauth/", "") });
+  if (p === "/_local/api/auth/login") return A.authLogin || "LAN console sign-in";
+  if (p === "/_local/api/auth/logout") return A.authLogout || "Console sign-out";
+  if (p === "/_local/api/pause") return det.writes_paused ? (A.pauseOn || "Enabled emergency write pause") : (A.pauseOff || "Resumed workspace writes");
+  if (p === "/_local/api/config") return A.configUpdate || "Updated live gateway config";
+  if (p === "/_local/api/runtime-url") return A.runtimeUrl || "Synced runtime tunnel URL";
+  if (p === "/_local/api/token") return A.tokenCopy || "Copied access token locally";
+  if (p === "/_local/api/oauth/pairing-code") return (A.pairingCode || "Generated 2-min pairing code") + (det.max_profile && det.max_profile !== "inherit" ? (" (" + det.max_profile + ")") : "");
+  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/alias")) return A.grantAlias || "Updated OAuth grant alias";
+  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/profile")) return (A.grantProfile || "Updated OAuth grant profile") + (det.max_profile ? (" (" + det.max_profile + ")") : "");
+  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/revoke")) return A.grantRevoke || "Revoked OAuth grant";
+  if (p === "/_local/api/oauth/revoke") return (A.oauthRevokeAll || "Revoked all OAuth tokens") + (det.revoked_tokens !== undefined ? (" (" + det.revoked_tokens + ")") : "");
+  if (p.startsWith("/_local/api/memory")) return (A.memory || "Manage local memory") + suffix;
+  if (p.startsWith("/_local/api/collab")) return (A.collab || "Collab board action") + suffix;
+  if (p === "/_local/api/hub/preset") return (A.hubPreset || "Added MCP preset") + (det.preset_id ? (" " + det.preset_id) : "");
+  if (p.startsWith("/_local/api/hub")) return (A.hub || "Manage local MCP Hub") + suffix;
+  if (p.startsWith("/_local/api/checkpoints") && p.endsWith("/restore")) return (A.checkpointRestore || "Restored file snapshot") + suffix;
+  if (p.startsWith("/_local/api/procs")) return (A.procControl || "Control background process") + suffix;
   return (m ? m + " " : "") + p + suffix;
 }
 
@@ -1197,8 +1265,8 @@ function renderOverview(d) {
 
   const glanceData = [
     { view: "workspace", k: L.glanceWs, v: wsBase },
-    { view: "hub", k: L.glanceHub, v: L.glanceHubVal(enabledHub, hub.servers.length) },
-    { view: "runtime", k: L.glanceRt, v: L.glanceRtVal(runningProcs, activeJobs) }
+    { view: "hub", k: L.glanceHub, v: t("glanceHubVal", { en: enabledHub, tot: hub.servers.length }) },
+    { view: "runtime", k: L.glanceRt, v: t("glanceRtVal", { pr: runningProcs, jb: activeJobs }) }
   ];
   const gSig = currentLang + "|" + JSON.stringify(glanceData);
   if (gSig !== lastSig.glance) {
@@ -1395,11 +1463,21 @@ function renderWorkspace(d) {
     const savePerTurn = Number(tb.schema_saved_per_turn_tokens || 0);
     tokBadge.textContent = "~" + fmtTok(estTok);
     tokBadge.className = estTok <= 4000 ? "pill ok" : (estTok <= 7500 ? "pill" : "pill warn");
-    if (typeof L.wsTokBadgeTitle === "function") tokBadge.title = L.wsTokBadgeTitle(estTok, savePerTurn, foldedTools, foldedTok);
+    tokBadge.title = foldedTools > 0
+      ? t("wsTokBadgeTitleFolded", {
+          cur: fmtNum(estTok, currentLang),
+          saveTurn: fmtNum(savePerTurn, currentLang),
+          foldedTools: fmtNum(foldedTools, currentLang),
+          foldedTok: fmtTok(foldedTok)
+        })
+      : t("wsTokBadgeTitle", {
+          cur: fmtNum(estTok, currentLang),
+          saveTurn: fmtNum(savePerTurn, currentLang)
+        });
   }
   const tokStats = document.getElementById("ws-tok-stats");
   const hubTok = Number(tb.hub_est_tokens || 0);
-  if (tokStats && typeof L.wsTokStats === "function") {
+  if (tokStats) {
     const statsObj = {
       schema_tools_count: Number(tb.schema_tools_count || d.mcp_tools_count || 0),
       native_est_tokens: Number(tb.native_est_tokens || 0),
@@ -1412,14 +1490,34 @@ function renderWorkspace(d) {
       hub_catalog_folded_tools: foldedTools,
       hub_catalog_folded_est_tokens: foldedTok
     };
-    tokStats.textContent = L.wsTokStats(statsObj);
-    if (typeof L.wsTokStatsTitle === "function") tokStats.title = L.wsTokStatsTitle(statsObj);
+    tokStats.textContent = t("wsTokStats", {
+      tools: fmtNum(statsObj.schema_tools_count, currentLang),
+      native: fmtTok(statsObj.native_est_tokens),
+      hub: fmtTok(statsObj.hub_est_tokens),
+      calls: fmtNum(statsObj.session_tool_calls, currentLang),
+      out: fmtTok(statsObj.session_output_est_tokens),
+      saved: fmtTok(statsObj.session_saved_est_tokens)
+    });
+    const statsTitleVars = {
+      calls: fmtNum(statsObj.session_tool_calls, currentLang),
+      out: fmtNum(statsObj.session_output_est_tokens, currentLang),
+      saved: fmtNum(statsObj.session_saved_est_tokens, currentLang),
+      schemaSaved: fmtNum(statsObj.session_schema_saved_est_tokens, currentLang),
+      outSaved: fmtNum(statsObj.session_output_saved_est_tokens, currentLang),
+      foldedTools: fmtNum(statsObj.hub_catalog_folded_tools, currentLang)
+    };
+    tokStats.title = statsObj.hub_catalog_folded_tools > 0
+      ? t("wsTokStatsTitleFolded", statsTitleVars)
+      : t("wsTokStatsTitle", statsTitleVars);
   }
   const hubTip = document.getElementById("ws-tok-hub-tip");
   const hubTipText = document.getElementById("ws-tok-hub-tip-text");
   if (hubTip && hubTipText) {
-    if (hubTok > 1500 && typeof L.wsTokHubTip === "function") {
-      hubTipText.textContent = L.wsTokHubTip(hubTok, Math.max(0, hubTok - 200));
+    if (hubTok > 1500) {
+      hubTipText.textContent = t("wsTokHubTip", {
+        hubTok: fmtTok(hubTok),
+        saveTok: fmtTok(Math.max(0, hubTok - 200))
+      });
       hubTip.hidden = false;
       hubTip.style.display = "flex";
     } else {
@@ -1443,7 +1541,7 @@ function renderWorkspace(d) {
       tsPill.textContent = L.wsToolsetsAllOn;
     } else {
       tsPill.className = "pill ok";
-      tsPill.textContent = typeof L.wsToolsetsHiddenCnt === "function" ? L.wsToolsetsHiddenCnt(disabledSet.size) : String(disabledSet.size);
+      tsPill.textContent = t("wsToolsetsHiddenCnt", { n: disabledSet.size });
     }
   }
   const tsWrap = document.getElementById("ws-toolsets-wrap");
@@ -1518,13 +1616,13 @@ async function loadHubPresets(manual) {
     let data = {};
     try { data = await r.json(); } catch (e) {}
     if (!r.ok || data.ok === false) {
-      throw new Error(data.error || ("HTTP " + r.status));
+      throw new Error(resolveApiError(data, r.status));
     }
     hubPresets = Array.isArray(data.presets) ? data.presets : [];
     if (manual) showToast(tr().toastPresetsRefreshed);
   } catch (e) {
     hubPresetsError = (e && e.message) ? e.message : tr().hubPresetsUnavailable;
-    if (manual) showToast(tr().toastErr(hubPresetsError));
+    if (manual) showToast(t("toastErr", { msg: hubPresetsError }));
   } finally {
     hubPresetsLoading = false;
     lastSig.hubPresets = "";
@@ -1622,10 +1720,16 @@ function renderHub(d) {
   const sumEl = document.getElementById("hub-summary-bar");
   const totalExposed = typeof d.mcp_tools_count === "number" ? d.mcp_tools_count : (directTools + (servers.some(s => s.enabled !== false && s.mode === "catalog") ? 2 : 0));
   const warnHeavy = directTools > 10 || hubTok > 2500;
+  const hubSumText = hubTok > 0
+    ? t("hubSummaryWithTok", { en: enabledCnt, tot: servers.length, exposed: totalExposed, totalIdx: hub.total_bridged_tools, hubTok: fmtTok(hubTok) })
+    : t("hubSummary", { en: enabledCnt, tot: servers.length, exposed: totalExposed, totalIdx: hub.total_bridged_tools });
+  const hubWarnText = hubTok > 0
+    ? t("hubTooManyWarn", { hubTok: fmtTok(hubTok) })
+    : t("hubTooManyWarnNoTok");
   sumEl.innerHTML = servers.length
     ? '<div class="hub-stats">' +
-        '<span class="mono">' + esc(L.hubSummary(enabledCnt, servers.length, totalExposed, hub.total_bridged_tools, hubTok)) + '</span>' +
-        (warnHeavy ? '<span class="pill warn">' + esc(L.hubTooManyWarn(hubTok)) + '</span>' : '') +
+        '<span class="mono">' + esc(hubSumText) + '</span>' +
+        (warnHeavy ? '<span class="pill warn">' + esc(hubWarnText) + '</span>' : '') +
       '</div>' +
       '<div class="hub-batch-acts">' +
         '<button type="button" class="btn ' + (warnHeavy ? 'btn-primary' : '') + ' btn-xs" data-action="hub-batch" data-batch="optimize_smart" title="' + esc(L.hubOptimizeTitle) + '">' + esc(L.hubOptimizeBtn) + '</button>' +
@@ -1710,7 +1814,7 @@ function renderHub(d) {
         '<span class="hub-cmd" title="' + esc(targetDisplay) + '">' + esc(targetDisplay || "-") + '</span>' +
         (envKeys.length ? '<span class="hub-env-inline">ENV: ' + esc(envKeys.join(", ")) + '</span>' : '') +
         (hdrKeys.length ? '<span class="hub-env-inline">HDR: ' + esc(hdrKeys.join(", ")) + '</span>' : '') +
-        (tools.length ? '<details class="raw-details"><summary>' + esc(L.hubToolsDrawer(tools.length)) + '</summary><div class="chip-row" style="margin-top:6px">' + tools.slice(0, 40).map(t => '<span class="chip">' + esc(typeof t === "string" ? t : (t.name || "")) + '</span>').join("") + '</div></details>' : '') +
+        (tools.length ? '<details class="raw-details"><summary>' + esc(t("hubToolsDrawer", { n: tools.length })) + '</summary><div class="chip-row" style="margin-top:6px">' + tools.slice(0, 40).map(t => '<span class="chip">' + esc(typeof t === "string" ? t : (t.name || "")) + '</span>').join("") + '</div></details>' : '') +
         (!isErr && stderrTail ? '<details class="raw-details"><summary>' + esc(L.hubLogDrawer) + '</summary><pre>' + esc(stderrTail) + '</pre></details>' : '') +
       '</div>' +
       (isErr && errDetail ? '<div class="hub-err-line">' + esc(errHeadline.slice(0, 200)) + '</div><div style="padding-left:15px"><details class="raw-details"><summary style="color:var(--danger-text)">' + esc(L.hubErrDrawer) + '</summary><pre>' + esc(errDetail) + '</pre></details></div>' : '') +
@@ -1947,7 +2051,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.11.0";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.11.2";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -1995,7 +2099,7 @@ async function refresh(manual) {
     try {
       data = await r.json();
     } catch (parseErr) {
-      throw new Error("Invalid JSON response");
+      throw new Error(t("errors.invalid_json_response"));
     }
     consecutiveFetchFailures = 0;
     pollSkipTicks = 0;
@@ -2016,7 +2120,7 @@ async function refresh(manual) {
       setConnectionState(true);
     }
     if (manual) {
-      showToast(tr().toastRefreshErr((e && e.message) ? e.message : "Network error"));
+      showToast(t("toastRefreshErr", { msg: (e && e.message) ? e.message : t("errors.network_error") }));
     }
   } finally {
     refreshInFlight = false;
@@ -2183,7 +2287,9 @@ async function doHubImport() {
       totalSkipped += skCount;
     }
     closeModal("hub-discover-dialog");
-    showToast(totalSkipped > 0 ? tr().toastHubImportedPartial(totalImported, totalSkipped) : tr().toastHubImported(totalImported));
+    showToast(totalSkipped > 0
+      ? t("toastHubImportedPartial", { n: totalImported, skipped: totalSkipped })
+      : t("toastHubImported", { n: totalImported }));
     refresh(false);
     loadHubPresets(false);
     setTimeout(() => refresh(false), 3000);
@@ -2323,7 +2429,7 @@ function openHubEdit(name) {
   haEditingEnabled = srv.enabled !== false;
   haEditingForceLanHttp = isHttp && !!srv.allow_private_http;
   setDlgErr("ha-err", "");
-  setText("ha-title", L.haEditTitle(srv.name));
+  setText("ha-title", t("haEditTitle", { name: srv.name }));
   const tabSeg = document.getElementById("ha-tab-seg");
   if (tabSeg) tabSeg.hidden = true;
   setHaTab("form");
@@ -2342,7 +2448,7 @@ function openHubEdit(name) {
   const envHint = document.getElementById("ha-env-hint");
   const clearEnvWrap = document.getElementById("ha-clear-env-wrap");
   if (envKeys.length) {
-    envHint.textContent = L.haPreserveSecretHint(envKeys);
+    envHint.textContent = t("haPreserveSecretHint", { keys: envKeys.join(", ") });
     envHint.hidden = false;
     clearEnvWrap.hidden = false;
   } else {
@@ -2360,7 +2466,7 @@ function openHubEdit(name) {
   const hdrHint = document.getElementById("ha-headers-hint");
   const clearHdrWrap = document.getElementById("ha-clear-headers-wrap");
   if (hdrKeys.length) {
-    hdrHint.textContent = L.haPreserveSecretHint(hdrKeys);
+    hdrHint.textContent = t("haPreserveSecretHint", { keys: hdrKeys.join(", ") });
     hdrHint.hidden = false;
     clearHdrWrap.hidden = false;
   } else {
@@ -2420,7 +2526,7 @@ async function startHubOAuth(name, triggerEl) {
         try { popup.close(); } catch (_e) {}
       }
       closeModal("hub-add-dialog");
-      showToast(uiAccessMode === "lan" ? L.hubOAuthLanNote(port) : L.toastHubOAuthStarted(name));
+      showToast(uiAccessMode === "lan" ? t("hubOAuthLanNote", { port }) : t("toastHubOAuthStarted", { name }));
     } else {
       closeModal("hub-add-dialog");
       const urlIn = document.getElementById("hol-url-input");
@@ -2430,7 +2536,7 @@ async function startHubOAuth(name, triggerEl) {
       if (openLink) openLink.href = authUrl;
       if (lanNote) {
         if (uiAccessMode === "lan") {
-          lanNote.textContent = L.hubOAuthLanNote(port);
+          lanNote.textContent = t("hubOAuthLanNote", { port });
           lanNote.hidden = false;
         } else {
           lanNote.hidden = true;
@@ -2442,7 +2548,7 @@ async function startHubOAuth(name, triggerEl) {
     setTimeout(() => { if (!uiLocked && pendingOAuthServer === name) refresh(false); }, 8000);
   } catch (e) {
     if (popup && !popup.closed) { try { popup.close(); } catch (_e) {} }
-    showToast(L.toastErr(e.message));
+    showToast(t("toastErr", { msg: e.message }));
   } finally {
     if (triggerEl) triggerEl.disabled = false;
   }
@@ -2451,14 +2557,14 @@ async function startHubOAuth(name, triggerEl) {
 function clearHubOAuth(name) {
   const L = tr();
   if (!name) return;
-  openConfirm(L.hubOAuthClearConfirmTitle(name), L.hubOAuthClearConfirmDesc, L.hubOAuthClear, async () => {
+  openConfirm(t("hubOAuthClearConfirmTitle", { name }), L.hubOAuthClearConfirmDesc, L.hubOAuthClear, async () => {
     await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/clear", {});
     closeModal("hub-add-dialog");
     if (pendingOAuthServer === name) {
       pendingOAuthServer = "";
       pendingOAuthStartedAt = 0;
     }
-    showToast(L.toastHubOAuthCleared(name));
+    showToast(t("toastHubOAuthCleared", { name }));
     refresh(false);
   });
 }
@@ -2482,10 +2588,10 @@ async function doHubUpsert() {
         const line = hdrLines[i].trim();
         if (!line) continue;
         const idx = line.indexOf(":");
-        if (idx <= 0) { setDlgErr("ha-err", L.haBadHeaderLine(i + 1)); return; }
+        if (idx <= 0) { setDlgErr("ha-err", t("haBadHeaderLine", { n: i + 1 })); return; }
         const hk = line.slice(0, idx).trim();
         const hv = line.slice(idx + 1).trim();
-        if (!hk) { setDlgErr("ha-err", L.haBadHeaderLine(i + 1)); return; }
+        if (!hk) { setDlgErr("ha-err", t("haBadHeaderLine", { n: i + 1 })); return; }
         headers[hk] = hv;
       }
       const clearHeaders = isEditing && !!document.getElementById("ha-clear-headers").checked;
@@ -2512,10 +2618,10 @@ async function doHubUpsert() {
         const line = envLines[i].trim();
         if (!line) continue;
         const idx = line.indexOf("=");
-        if (idx <= 0) { setDlgErr("ha-err", L.haBadEnvLine(i + 1)); return; }
+        if (idx <= 0) { setDlgErr("ha-err", t("haBadEnvLine", { n: i + 1 })); return; }
         const k = line.slice(0, idx).trim();
         const v = line.slice(idx + 1).trim();
-        if (!k) { setDlgErr("ha-err", L.haBadEnvLine(i + 1)); return; }
+        if (!k) { setDlgErr("ha-err", t("haBadEnvLine", { n: i + 1 })); return; }
         env[k] = v;
       }
       const clearEnv = isEditing && !!document.getElementById("ha-clear-env").checked;
@@ -2599,15 +2705,10 @@ async function triggerCheckpointRestore(cpId) {
 
 let connectTab = "web";
 function buildConnectSnippet(tab) {
+  const L = tr();
   const url = (latestData && (latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp"))) || "http://127.0.0.1:8787/mcp";
   if (tab === "web") {
-    return (currentLang === "zh"
-      ? "# 在 Gemini 网页端 / Claude 网页端添加自定义 MCP：\n"
-      : "# Add Custom MCP in Gemini Web / Claude Web:\n") +
-      "URL: " + url + "\n" +
-      (currentLang === "zh"
-        ? "# 首次弹出 OAuth 授权页时，可生成 2 分钟配对码或点击「复制令牌」粘贴验证。"
-        : "# On the OAuth consent prompt, use a 2-min pairing code or paste your access token.");
+    return L.connectWebLine1 + "\nURL: " + url + "\n" + L.connectWebLine2;
   }
   if (tab === "cli") {
     return 'claude mcp add --transport http gembridge "' + url + '" \\\n  --header "Authorization: Bearer <YOUR_TASK_GATEWAY_TOKEN>"';
@@ -2655,7 +2756,7 @@ async function fetchJobLogOnce(jid, initial) {
     let d = {};
     try { d = await r.json(); } catch (e) {}
     if (!r.ok || d.ok === false || !d.job) {
-      throw new Error(d.error || ("HTTP " + r.status));
+      throw new Error(resolveApiError(d, r.status));
     }
     const j = d.job;
     setDlgErr("job-log-err", "");
@@ -2869,7 +2970,9 @@ function updateMemoryBadgesFromState() {
       boardTabBadge.hidden = true;
     }
   }
-  setText("mem-summary-meta", L.memSummaryText(total, pinned, threads, leases));
+  setText("mem-summary-meta", leases > 0
+    ? t("memSummaryTextWithLeases", { tot: total, pin: pinned, threads, leases })
+    : t("memSummaryText", { tot: total, pin: pinned, threads }));
 }
 
 function renderMemorySummary(d) {
@@ -2881,14 +2984,14 @@ function renderMemorySummary(d) {
   const banner = document.getElementById("mem-disabled-banner");
   if (banner) {
     banner.hidden = enabled;
-    setText("mem-disabled-note", extSrvs.length ? L.memDisabledExtNote(extSrvs.join(", ")) : L.memDisabledNote);
+    setText("mem-disabled-note", extSrvs.length ? t("memDisabledExtNote", { srvs: extSrvs.join(", ") }) : L.memDisabledNote);
   }
   const conflictBanner = document.getElementById("mem-ext-conflict-banner");
   if (conflictBanner) {
     const showConflict = enabled && extSrvs.length > 0;
     conflictBanner.hidden = !showConflict;
     if (showConflict) {
-      setText("mem-ext-conflict-note", L.memExtConflictNote(extSrvs.join(", ")));
+      setText("mem-ext-conflict-note", t("memExtConflictNote", { srvs: extSrvs.join(", ") }));
     }
   }
 
@@ -2949,7 +3052,7 @@ async function loadMemory(showErrToast) {
     try { data = await r.json(); } catch (e) {}
     if (reqId !== memReqSeq) return;
     if (!r.ok || data.ok === false) {
-      throw new Error(data.error || ("HTTP " + r.status));
+      throw new Error(resolveApiError(data, r.status));
     }
     memItems = Array.isArray(data.items) ? data.items : [];
     memScopes = Array.isArray(data.scopes) ? data.scopes : [];
@@ -2960,10 +3063,10 @@ async function loadMemory(showErrToast) {
     updateMemoryBadgesFromState();
   } catch (e) {
     if (reqId !== memReqSeq) return;
-    memError = (e && e.message) ? e.message : "Failed to load memory";
+    memError = (e && e.message) ? e.message : t("errors.load_memory_failed");
     memLoaded = true;
     memStale = false;
-    if (showErrToast) showToast(tr().toastErr(memError));
+    if (showErrToast) showToast(t("toastErr", { msg: memError }));
   } finally {
     if (reqId === memReqSeq) {
       memLoading = false;
@@ -3002,7 +3105,7 @@ function renderMemoryList() {
   if (!memItems.length) {
     const emptyMsg = enabled
       ? L.memEmpty
-      : (extSrvs.length ? L.memEmptyDelegated(extSrvs.join(", ")) : L.memEmptyDisabled);
+      : (extSrvs.length ? t("memEmptyDelegated", { srvs: extSrvs.join(", ") }) : L.memEmptyDisabled);
     wrap.innerHTML = '<div class="empty">' + esc(emptyMsg) + '</div>';
     return;
   }
@@ -3089,7 +3192,7 @@ async function loadCollab(showErrToast) {
     try { data = await r.json(); } catch (e) {}
     if (reqId !== collabReqSeq) return;
     if (!r.ok || data.ok === false) {
-      throw new Error(data.error || ("HTTP " + r.status));
+      throw new Error(resolveApiError(data, r.status));
     }
     collabPosts = Array.isArray(data.posts) ? data.posts : [];
     collabThreads = Array.isArray(data.threads) ? data.threads : [];
@@ -3102,10 +3205,10 @@ async function loadCollab(showErrToast) {
     updateMemoryBadgesFromState();
   } catch (e) {
     if (reqId !== collabReqSeq) return;
-    collabError = (e && e.message) ? e.message : "Failed to load collab board";
+    collabError = (e && e.message) ? e.message : t("errors.load_collab_failed");
     collabLoaded = true;
     collabStale = false;
-    if (showErrToast) showToast(tr().toastErr(collabError));
+    if (showErrToast) showToast(t("toastErr", { msg: collabError }));
   } finally {
     if (reqId === collabReqSeq) {
       collabLoading = false;
@@ -3393,7 +3496,7 @@ async function exportMemoryMarkdown() {
   let data = {};
   try { data = await r.json(); } catch (e) {}
   if (!r.ok || data.ok === false) {
-    throw new Error(data.error || ("HTTP " + r.status));
+    throw new Error(resolveApiError(data, r.status));
   }
   await copyText(String(data.markdown || ""));
   showToast(L.toastMemExported);
@@ -3447,24 +3550,15 @@ function buildHandoffPrompt() {
     const memCall = (scope && scope !== "global")
       ? ('memory_manage(action="search", scope="' + scope + '", pinned=true)')
       : 'memory_manage(action="search", pinned=true)';
-    if (currentLang === "zh") {
-      return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并调用 " + memCall + " 同步项目置顶记忆，然后再继续当前任务。";
-    }
-    return "First call " + resumeCall + " to read the latest directives and handoff context, and call " + memCall + " to sync pinned project memory before continuing.";
+    return t("handoffPromptBuiltin", { resumeCall, memCall });
   }
 
   if (extSrvs.length > 0) {
     const extLabel = extSrvs.slice(0, 2).join(", ");
-    if (currentLang === "zh") {
-      return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并按需通过外置记忆服务（" + extLabel + "）同步项目规则，然后再继续当前任务。";
-    }
-    return "First call " + resumeCall + " to read the latest directives and handoff context, and sync project rules from external memory (" + extLabel + ") as needed before continuing.";
+    return t("handoffPromptExternal", { resumeCall, extLabel });
   }
 
-  if (currentLang === "zh") {
-    return "请先调用 " + resumeCall + " 拉取最新协作板指令、最近轨迹与交接状态，然后再继续当前任务。";
-  }
-  return "First call " + resumeCall + " to read the latest directives, recent activity, and handoff context before continuing.";
+  return t("handoffPromptBoardOnly", { resumeCall });
 }
 
 // Central Event Delegation
@@ -3476,9 +3570,6 @@ document.addEventListener("click", async (ev) => {
 
   const themeBtn = ev.target.closest("[data-theme-btn]");
   if (themeBtn) { applyTheme(themeBtn.dataset.themeBtn, true); return; }
-
-  const langBtn = ev.target.closest("[data-lang-btn]");
-  if (langBtn) { setLang(langBtn.dataset.langBtn); return; }
 
   const navBtn = ev.target.closest(".nav-btn");
   if (navBtn && !navBtn.disabled) { setView(navBtn.dataset.view); return; }
@@ -3557,7 +3648,7 @@ document.addEventListener("click", async (ev) => {
       if (!latestData) return;
       const u = latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp");
       await copyText(u);
-      showToast(L.toastCopiedUrl(u));
+      showToast(t("toastCopiedUrl", { url: u }));
       return;
     }
 
@@ -3597,7 +3688,7 @@ document.addEventListener("click", async (ev) => {
       const mode = actEl.dataset.mode;
       await apiPost("/_local/api/config", { security_profile: mode });
       const mObj = L.modes.find(x => x.id === mode);
-      showToast(L.toastModeSwitched(mObj ? mObj.name : mode));
+      showToast(t("toastModeSwitched", { mode: mObj ? mObj.name : mode }));
       refresh(false);
       return;
     }
@@ -3687,7 +3778,10 @@ document.addEventListener("click", async (ev) => {
       await apiPost("/_local/api/config", { disabled_toolsets: Array.from(cur) });
       await refresh(false);
       const tb2 = (latestData && latestData.token_budget) || {};
-      showToast(L.toastToolsetsUpdated(Number(tb2.schema_tools_count || 0), Number(tb2.schema_est_tokens || 0)));
+      showToast(t("toastToolsetsUpdated", {
+        cnt: Number(tb2.schema_tools_count || 0),
+        tok: fmtTok(Number(tb2.schema_est_tokens || 0))
+      }));
       return;
     }
     if (act === "toolsets-preset") {
@@ -3699,7 +3793,10 @@ document.addEventListener("click", async (ev) => {
       await apiPost("/_local/api/config", { disabled_toolsets: nextDisabled });
       await refresh(false);
       const tb2 = (latestData && latestData.token_budget) || {};
-      showToast(L.toastToolsetsUpdated(Number(tb2.schema_tools_count || 0), Number(tb2.schema_est_tokens || 0)));
+      showToast(t("toastToolsetsUpdated", {
+        cnt: Number(tb2.schema_tools_count || 0),
+        tok: fmtTok(Number(tb2.schema_est_tokens || 0))
+      }));
       return;
     }
     if (act === "toggle-auto-compact") {
@@ -3864,7 +3961,7 @@ document.addEventListener("click", async (ev) => {
       try {
         await apiPost("/_local/api/hub/preset", { preset_id: presetId, probe: true });
         const meta = (L.hubPresetMeta && L.hubPresetMeta[presetId]) || {};
-        showToast(L.toastPresetAdded(meta.label || presetId));
+        showToast(t("toastPresetAdded", { name: meta.label || presetId }));
         await Promise.all([refresh(false), loadHubPresets(false)]);
         setTimeout(() => refresh(false), 3000);
       } finally {
@@ -3922,9 +4019,10 @@ document.addEventListener("click", async (ev) => {
       try {
         const res = await apiPost("/_local/api/hub/batch", { action: batchAct });
         if (batchAct === "refresh_all") {
-          showToast(L.toastHubRefreshAll(res.succeeded ?? 0, res.total ?? 0));
+          showToast(t("toastHubRefreshAll", { ok: res.succeeded ?? 0, tot: res.total ?? 0 }));
         } else {
-          showToast(L.toastHubOptimized(res.changed_count ?? 0));
+          const changed = Number(res.changed_count ?? 0);
+          showToast(changed > 0 ? t("toastHubOptimized", { n: changed }) : L.toastHubOptimizedNone);
         }
         refresh(false);
       } finally {
@@ -3935,15 +4033,15 @@ document.addEventListener("click", async (ev) => {
     if (act === "hub-refresh") {
       const name = actEl.dataset.name;
       await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/refresh", {});
-      showToast(L.toastHubRefreshed(name));
+      showToast(t("toastHubRefreshed", { name }));
       refresh(false);
       return;
     }
     if (act === "hub-delete") {
       const name = actEl.dataset.name;
-      openConfirm(L.hubDelConfirmTitle(name), L.hubDelConfirmDesc, L.hubDelete, async () => {
+      openConfirm(t("hubDelConfirmTitle", { name }), L.hubDelConfirmDesc, L.hubDelete, async () => {
         await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/delete", {});
-        showToast(L.toastHubDeleted(name));
+        showToast(t("toastHubDeleted", { name }));
         await refresh(false);
         loadHubPresets(false);
       });
@@ -3984,7 +4082,7 @@ document.addEventListener("click", async (ev) => {
 
     if (act === "job-log-cancel" && activeJobLogId) {
       await apiPost("/_local/api/jobs/" + encodeURIComponent(activeJobLogId) + "/cancel", {});
-      showToast(L.toastCancelled(activeJobLogId));
+      showToast(t("toastCancelled", { id: activeJobLogId }));
       await fetchJobLogOnce(activeJobLogId, false);
       refresh(false);
       return;
@@ -3993,7 +4091,7 @@ document.addEventListener("click", async (ev) => {
     if (act === "cancel-job") {
       const id = actEl.dataset.id;
       await apiPost("/_local/api/jobs/" + encodeURIComponent(id) + "/cancel", {});
-      showToast(L.toastCancelled(id));
+      showToast(t("toastCancelled", { id }));
       refresh(false);
       return;
     }
@@ -4013,9 +4111,10 @@ document.addEventListener("click", async (ev) => {
     if (act === "grant-revoke") {
       const fid = actEl.dataset.familyId;
       const lbl = actEl.dataset.label || fid || "client";
-      openConfirm(L.grantRevokeTitle(lbl), L.grantRevokeDesc, L.grantRevokeBtn, async () => {
+      openConfirm(t("grantRevokeTitle", { name: lbl }), L.grantRevokeDesc, L.grantRevokeBtn, async () => {
         const res = await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/revoke", {});
-        showToast(L.toastGrantRevoked(res.revoked ?? 0));
+        const revCnt = Number(res.revoked ?? 0);
+        showToast(revCnt > 0 ? t("toastGrantRevokedCount", { n: revCnt }) : L.toastGrantRevoked);
         refresh(false);
       });
       return;
@@ -4076,7 +4175,7 @@ document.addEventListener("click", async (ev) => {
       const id = actEl.dataset.id;
       const item = memItems.find(it => String(it.id || "") === String(id));
       const title = (item && item.title) || id;
-      openConfirm(L.memDelConfirmTitle(title), L.memDelConfirmDesc, L.memDeleteBtn, async () => {
+      openConfirm(t("memDelConfirmTitle", { title }), L.memDelConfirmDesc, L.memDeleteBtn, async () => {
         await apiDelete("/_local/api/memory/" + encodeURIComponent(id));
         showToast(L.toastMemDeleted);
         await Promise.all([loadMemory(false), refresh(false)]);
@@ -4087,7 +4186,10 @@ document.addEventListener("click", async (ev) => {
       const lid = actEl.dataset.leaseId;
       const pkey = actEl.dataset.pathKey || lid;
       const owner = actEl.dataset.owner || "";
-      openConfirm(L.collabLeaseReleaseTitle(pkey), L.collabLeaseReleaseDesc(pkey, owner), L.collabLeaseReleaseBtn, async () => {
+      const desc = owner
+        ? t("collabLeaseReleaseDescOwner", { path: pkey, owner })
+        : t("collabLeaseReleaseDesc", { path: pkey });
+      openConfirm(L.collabLeaseReleaseTitle, desc, L.collabLeaseReleaseBtn, async () => {
         await apiPost("/_local/api/collab/leases/" + encodeURIComponent(lid) + "/release", {});
         showToast(L.toastLeaseReleased);
         await Promise.all([loadCollab(false), refresh(false)]);
@@ -4119,7 +4221,7 @@ document.addEventListener("click", async (ev) => {
     }
   } catch (e) {
     if (act === "complete-onboarding") setDlgErr("ob-err", e.message);
-    else showToast(L.toastErr(e.message));
+    else showToast(t("toastErr", { msg: e.message }));
   }
 });
 
@@ -4182,7 +4284,7 @@ if (collabForm) {
     try {
       await submitCollabPost();
     } catch (e) {
-      showToast(tr().toastErr(e.message));
+      showToast(t("toastErr", { msg: e.message }));
     }
   });
   const bodyTa = document.getElementById("collab-post-body");
@@ -4197,6 +4299,11 @@ if (collabForm) {
 }
 
 document.addEventListener("change", async (ev) => {
+  const langSel = ev.target && ev.target.closest ? ev.target.closest("select[data-lang-select]") : null;
+  if (langSel) {
+    setLang(langSel.value);
+    return;
+  }
   const sel = ev.target && ev.target.closest ? ev.target.closest('select[data-action="grant-profile"]') : null;
   if (!sel) return;
   const fid = sel.dataset.familyId || "";
@@ -4209,7 +4316,7 @@ document.addEventListener("change", async (ev) => {
     const res = await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/profile", { max_profile: nextProfile });
     const applied = String(res.max_profile || nextProfile).trim().toLowerCase();
     sel.dataset.prevProfile = applied;
-    showToast(L.toastGrantProfileSaved(grantProfileLabel(applied)));
+    showToast(t("toastGrantProfileSaved", { profile: grantProfileLabel(applied) }));
     if (latestData && Array.isArray(res.oauth_grants)) {
       latestData.oauth_grants = res.oauth_grants;
       lastSig.oauth = "";
@@ -4219,7 +4326,7 @@ document.addEventListener("change", async (ev) => {
     }
   } catch (e) {
     sel.value = prevProfile;
-    showToast(L.toastErr(e.message));
+    showToast(t("toastErr", { msg: e.message }));
   } finally {
     sel.disabled = false;
   }
@@ -4245,7 +4352,7 @@ document.addEventListener("submit", async (ev) => {
     showToast(tr().toastProcSent);
     refresh(false);
   } catch (e) {
-    showToast(tr().toastErr(e.message));
+    showToast(t("toastErr", { msg: e.message }));
   }
 });
 
@@ -4271,7 +4378,7 @@ document.addEventListener("toggle", (ev) => {
 window.addEventListener("storage", (ev) => {
   if (ev.key === "gembridge-theme") applyTheme(ev.newValue || "light", false);
   if (ev.key === "gembridge-lang") {
-    currentLang = (ev.newValue === "en") ? "en" : "zh";
+    currentLang = resolveSavedLang(ev.newValue) || detectBrowserLang();
     resetSigs();
     applyStaticLabels();
     if (latestData) render(latestData);

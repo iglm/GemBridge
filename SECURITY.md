@@ -6,9 +6,9 @@ Security fixes are backported to the current minor release line only:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.10.x` | Yes |
-| `0.9.x` | Security fixes only |
-| `< 0.9.0` | No |
+| `0.11.x` | Yes |
+| `0.10.x` | Security fixes only |
+| `< 0.10.0` | No |
 
 ## Reporting a Vulnerability
 

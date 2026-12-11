@@ -303,7 +303,21 @@ class TestV090AuditHardening(unittest.TestCase):
                         def log_message(self, *_args: Any) -> None:
                             pass
 
-                    srv = http.server.HTTPServer(("127.0.0.1", 0), _CookieHandler)
+                    _blocked_ports = {
+                        port, 2375, 7890, 7897, 8384, 8765, 8766, 9097, 9222, 9223, 9229,
+                        19222, 19223, 19224, 19225, 19226, 19227, 19228, 19229,
+                    }
+                    _reserved_srvs: list[http.server.HTTPServer] = []
+                    try:
+                        while True:
+                            _cand = http.server.HTTPServer(("127.0.0.1", 0), _CookieHandler)
+                            if _cand.server_address[1] not in _blocked_ports:
+                                srv = _cand
+                                break
+                            _reserved_srvs.append(_cand)
+                    finally:
+                        for _rs in _reserved_srvs:
+                            _rs.server_close()
                     srv_port = srv.server_address[1]
                     t_srv = threading.Thread(target=srv.handle_request, daemon=True)
                     t_srv.start()

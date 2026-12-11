@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light" translate="no">
+<html lang="en" data-theme="light" translate="no">
 <head>
 <meta charset="utf-8">
 <meta name="google" content="notranslate">
@@ -13,8 +13,27 @@
     document.documentElement.dataset.theme = t;
     var m = document.querySelector('meta[name="color-scheme"]');
     if (m) m.content = (t === "dark") ? "dark" : "light";
-    var l = localStorage.getItem("gembridge-lang") || "zh";
-    if (l === "en") document.documentElement.lang = "en";
+    var norm = function(raw) {
+      if (!raw) return "";
+      var s = String(raw).trim().toLowerCase().replace(/_/g, "-");
+      if (s === "zh-tw" || s === "zh-hk" || s === "zh-mo" || s.indexOf("zh-hant") === 0 || /^zh-[a-z]+-(?:tw|hk|mo)(?:-|$)/.test(s)) return "zh-TW";
+      if (s === "zh" || s.indexOf("zh-") === 0) return "zh";
+      if (s === "ja" || s.indexOf("ja-") === 0) return "ja";
+      if (s === "es" || s.indexOf("es-") === 0) return "es";
+      if (s === "ko" || s.indexOf("ko-") === 0) return "ko";
+      if (s === "en" || s.indexOf("en-") === 0) return "en";
+      return "";
+    };
+    var l = norm(localStorage.getItem("gembridge-lang"));
+    if (!l) {
+      var langs = (navigator.languages && navigator.languages.length) ? navigator.languages : (navigator.language ? [navigator.language] : []);
+      for (var i = 0; i < langs.length; i++) {
+        l = norm(langs[i]);
+        if (l) break;
+      }
+    }
+    var htmlLangMap = { en: "en", zh: "zh-CN", "zh-TW": "zh-TW", ja: "ja", es: "es", ko: "ko" };
+    document.documentElement.lang = htmlLangMap[l || "en"] || "en";
   } catch (e) {}
 })();
 </script>
@@ -39,28 +58,32 @@ __CONSOLE_CSS__
           <span class="brand-name">GemBridge</span>
           <span class="brand-ver">__SHORT_VERSION__</span>
         </div>
-        <span class="pill" id="login-mode-pill">LAN</span>
+        <span class="pill" id="login-mode-pill">LAN Login</span>
       </div>
-      <div class="seg" role="group" aria-label="语言">
-        <button type="button" data-lang-btn="zh" aria-pressed="true">中</button>
-        <button type="button" data-lang-btn="en" aria-pressed="false">EN</button>
-      </div>
+      <select class="lang-select" data-lang-select id="login-lang-select" aria-label="Language">
+        <option value="en">English</option>
+        <option value="zh">简体中文</option>
+        <option value="zh-TW">繁體中文</option>
+        <option value="ja">日本語</option>
+        <option value="es">Español</option>
+        <option value="ko">한국어</option>
+      </select>
     </div>
-    <h1 class="login-title" id="login-title">登录 GemBridge 管理页</h1>
-    <p class="login-sub" id="login-sub">请输入运行 GemBridge 这台电脑上的网关密码（可在启动终端或 gateway.env 中找到）。</p>
+    <h1 class="login-title" id="login-title">Sign in to GemBridge</h1>
+    <p class="login-sub" id="login-sub">Enter this computer's gateway password (shown in the startup terminal or gateway.env).</p>
     <div class="dlg-err" id="login-err"></div>
     <form class="login-form" id="ui-login-form" autocomplete="off">
       <div class="field">
-        <label for="ui-login-token" id="login-tok-lbl">网关密码</label>
-        <input type="password" class="input mono full" id="ui-login-token" name="token" autocomplete="current-password" placeholder="粘贴网关密码...">
+        <label for="ui-login-token" id="login-tok-lbl">Gateway password</label>
+        <input type="password" class="input mono full" id="ui-login-token" name="token" autocomplete="current-password" placeholder="Paste gateway password...">
       </div>
-      <button type="submit" class="btn btn-primary full" id="login-submit-btn">登录</button>
+      <button type="submit" class="btn btn-primary full" id="login-submit-btn">Sign in</button>
     </form>
-    <p class="login-hint" id="login-http-hint" hidden>提示：当前通过局域网 HTTP 访问，请仅在家里、公司等可信 Wi-Fi 或 Tailscale 内网中使用。</p>
+    <p class="login-hint" id="login-http-hint" hidden>Note: Connected over plain LAN HTTP. Use only on a trusted home/office Wi-Fi or Tailscale network.</p>
   </div>
 </section>
-<div class="shell" id="app-shell">
-  <aside class="rail" aria-label="主导航">
+<div class="shell" id="app-shell"__APP_SHELL_HIDDEN_ATTR__>
+  <aside class="rail" id="rail-aside" aria-label="Main navigation">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -77,61 +100,67 @@ __CONSOLE_CSS__
         <div class="brand-status">
           <span class="dot" id="rail-dot" aria-hidden="true"></span>
           <span id="rail-port">127.0.0.1</span>
-          <span class="rail-offline" id="rail-offline-badge" hidden>离线</span>
+          <span class="rail-offline" id="rail-offline-badge" hidden>Offline</span>
         </div>
       </div>
     </div>
 
-    <nav class="nav-list" id="nav-list" aria-label="控制中心视图">
+    <nav class="nav-list" id="nav-list" aria-label="Console views">
       <button type="button" class="nav-btn" data-view="overview" aria-current="page">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span class="nav-label" id="nav-lbl-overview">总览</span>
+        <span class="nav-label" id="nav-lbl-overview">Overview</span>
         <span class="nav-badge warn" id="nav-badge-overview" hidden>!</span>
       </button>
       <button type="button" class="nav-btn" data-view="workspace">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-        <span class="nav-label" id="nav-lbl-workspace">工作区</span>
+        <span class="nav-label" id="nav-lbl-workspace">Workspace</span>
         <span class="nav-badge" id="nav-badge-workspace" hidden>0</span>
       </button>
       <button type="button" class="nav-btn" data-view="hub">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 7.5V12m0 0-5 4.2M12 12l5 4.2"/></svg>
-        <span class="nav-label" id="nav-lbl-hub">MCP 聚合</span>
+        <span class="nav-label" id="nav-lbl-hub">MCP Hub</span>
         <span class="nav-badge" id="nav-badge-hub" hidden>0</span>
       </button>
       <button type="button" class="nav-btn" data-view="memory">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>
-        <span class="nav-label" id="nav-lbl-memory">记忆与协作</span>
+        <span class="nav-label" id="nav-lbl-memory">Memory &amp; Board</span>
         <span class="nav-badge" id="nav-badge-memory" hidden>0</span>
       </button>
       <button type="button" class="nav-btn" data-view="runtime">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2"/><path d="M13 14h4"/></svg>
-        <span class="nav-label" id="nav-lbl-runtime">进程与任务</span>
+        <span class="nav-label" id="nav-lbl-runtime">Processes</span>
         <span class="nav-badge" id="nav-badge-runtime" hidden>0</span>
       </button>
       <button type="button" class="nav-btn" data-view="activity">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
-        <span class="nav-label" id="nav-lbl-activity">快照与记录</span>
+        <span class="nav-label" id="nav-lbl-activity">History</span>
         <span class="nav-badge" id="nav-badge-activity" hidden>0</span>
       </button>
     </nav>
 
     <div class="rail-foot">
       <div class="rail-controls">
-        <div class="seg full" role="group" id="theme-group" aria-label="外观">
-          <button type="button" data-theme-btn="light" aria-pressed="true">浅色</button>
-          <button type="button" data-theme-btn="sage" aria-pressed="false">暖纸</button>
-          <button type="button" data-theme-btn="dark" aria-pressed="false">深色</button>
+        <div class="seg full" role="group" id="theme-group" aria-label="Appearance">
+          <button type="button" data-theme-btn="light" aria-pressed="true">Light</button>
+          <button type="button" data-theme-btn="sage" aria-pressed="false">Paper</button>
+          <button type="button" data-theme-btn="dark" aria-pressed="false">Dark</button>
         </div>
-        <div class="seg" role="group" id="lang-group" aria-label="语言">
-          <button type="button" data-lang-btn="zh" aria-pressed="true">中</button>
-          <button type="button" data-lang-btn="en" aria-pressed="false">EN</button>
-        </div>
+      </div>
+      <div class="rail-lang-row">
+        <select class="lang-select full" data-lang-select id="rail-lang-select" aria-label="Language">
+          <option value="en">English</option>
+          <option value="zh">简体中文</option>
+          <option value="zh-TW">繁體中文</option>
+          <option value="ja">日本語</option>
+          <option value="es">Español</option>
+          <option value="ko">한국어</option>
+        </select>
       </div>
       <div class="rail-meta">
-        <span id="rail-lock-note">本机回环</span>
+        <span id="rail-lock-note">Loopback</span>
         <span class="mono" id="rail-sync">--:--:--</span>
       </div>
-      <button type="button" class="btn btn-ghost btn-xs full" id="btn-ui-logout" data-action="ui-logout" hidden>退出登录</button>
+      <button type="button" class="btn btn-ghost btn-xs full" id="btn-ui-logout" data-action="ui-logout" hidden>Sign out</button>
     </div>
   </aside>
 
@@ -143,33 +172,33 @@ __CONSOLE_CSS__
         <div class="onboard-wrap">
           <div class="view-head">
             <div>
-              <h1 class="view-title" id="ob-title">初始化 GemBridge</h1>
-              <p class="view-sub" id="ob-sub">指定工作区与权限模式后启动网关。</p>
+              <h1 class="view-title" id="ob-title">Set up GemBridge</h1>
+              <p class="view-sub" id="ob-sub">Choose a workspace folder and permission profile to start.</p>
             </div>
           </div>
 
           <div class="card stack">
             <div class="card-head" style="margin-bottom:0">
-              <h2 class="card-title"><span class="step-num">1</span><span id="ob-s1-title">主工作区目录</span></h2>
+              <h2 class="card-title"><span class="step-num">1</span><span id="ob-s1-title">Primary Workspace</span></h2>
             </div>
-            <p class="card-desc" id="ob-s1-desc">默认读写、搜索与 Git 操作均限定在该目录内。</p>
+            <p class="card-desc" id="ob-s1-desc">Default root for relative file access, search, and git.</p>
             <div class="path-box">
-              <input type="text" class="input mono full" id="ob-ws-input" style="flex:1;min-width:220px" placeholder="选择或输入绝对路径...">
-              <button type="button" class="btn" id="ob-browse-btn" data-action="open-folder" data-target="onboarding">浏览...</button>
+              <input type="text" class="input mono full" id="ob-ws-input" style="flex:1;min-width:220px" placeholder="Select or enter an absolute path...">
+              <button type="button" class="btn" id="ob-browse-btn" data-action="open-folder" data-target="onboarding">Change...</button>
             </div>
           </div>
 
           <div class="sec-group">
             <div class="sec-head">
-              <h2 class="sec-title"><span class="step-num">2</span><span id="ob-s2-title">权限模式</span></h2>
-              <span class="sec-sub" id="ob-s2-desc">之后可随时热切换。</span>
+              <h2 class="sec-title"><span class="step-num">2</span><span id="ob-s2-title">Permission Profile</span></h2>
+              <span class="sec-sub" id="ob-s2-desc">Switch live anytime without restarting.</span>
             </div>
-            <div class="mode-grid" role="radiogroup" id="ob-mode-group" aria-label="选择默认权限模式"></div>
+            <div class="mode-grid" role="radiogroup" id="ob-mode-group" aria-label="Select default permission profile"></div>
           </div>
 
           <div class="dlg-err" id="ob-err"></div>
           <div style="display:flex;justify-content:flex-end;gap:8px">
-            <button type="button" class="btn btn-primary" id="ob-submit-btn" data-action="complete-onboarding">完成并启动</button>
+            <button type="button" class="btn btn-primary" id="ob-submit-btn" data-action="complete-onboarding">Start Gateway</button>
           </div>
         </div>
       </section>
@@ -178,10 +207,10 @@ __CONSOLE_CSS__
       <section class="view-section stack" id="view-overview" aria-labelledby="ov-title">
         <div class="view-head">
           <div>
-            <h1 class="view-title" id="ov-title">总览</h1>
+            <h1 class="view-title" id="ov-title">Overview</h1>
           </div>
           <div class="view-actions">
-            <button type="button" class="btn btn-sm" id="btn-refresh-ov" data-action="manual-refresh">刷新</button>
+            <button type="button" class="btn btn-sm" id="btn-refresh-ov" data-action="manual-refresh">Refresh</button>
           </div>
         </div>
 
@@ -189,15 +218,15 @@ __CONSOLE_CSS__
           <div class="panel-row hero-status-row">
             <div class="hero-state-inline">
               <span class="dot" id="hero-dot" aria-hidden="true"></span>
-              <h2 class="hero-heading" id="hero-heading">运行中</h2>
-              <span class="pill" id="hero-pill"><span id="hero-pill-text">正常运行</span></span>
-              <span class="meta-tag" id="hero-tools-pill">20 工具</span>
+              <h2 class="hero-heading" id="hero-heading">Gateway ready</h2>
+              <span class="pill" id="hero-pill"><span id="hero-pill-text">Running</span></span>
+              <span class="meta-tag" id="hero-tools-pill">0 tools</span>
             </div>
 
             <div class="pause-box" id="pause-box">
               <div class="pause-box-text">
-                <span class="pause-box-title" id="pause-title">暂停写入</span>
-                <span class="pause-box-sub" id="pause-sub">拦截远端修改</span>
+                <span class="pause-box-title" id="pause-title">Pause writes</span>
+                <span class="pause-box-sub" id="pause-sub">Block remote edits</span>
               </div>
               <button type="button" class="switch danger-sw" role="switch" id="pause-switch" aria-checked="false" aria-labelledby="pause-title" data-action="toggle-pause"></button>
             </div>
@@ -207,8 +236,8 @@ __CONSOLE_CSS__
             <span class="endpoint-k">MCP</span>
             <span class="endpoint-url" id="ov-mcp-url">http://127.0.0.1:8787/mcp</span>
             <div class="endpoint-btns">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-url" data-action="copy-mcp">复制地址</button>
-              <button type="button" class="btn btn-sm" id="btn-copy-tok-hero" data-action="copy-token">复制令牌</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-url" data-action="copy-mcp">Copy URL</button>
+              <button type="button" class="btn btn-sm" id="btn-copy-tok-hero" data-action="copy-token">Copy token</button>
             </div>
           </div>
 
@@ -216,41 +245,41 @@ __CONSOLE_CSS__
             <div class="pairing-left">
               <span class="endpoint-k">PAIR</span>
               <div class="pairing-info" id="pairing-idle">
-                <span class="pairing-hint" id="pairing-hint">粘贴到 Gemini / Claude OAuth 授权页，无需复制长令牌。</span>
+                <span class="pairing-hint" id="pairing-hint">Paste into Gemini/Claude OAuth consent page, no long token needed.</span>
               </div>
               <div class="pairing-active" id="pairing-active" hidden>
                 <code class="pairing-code" id="pairing-code-val">----</code>
                 <span class="pill mono" id="pairing-countdown">2:00</span>
                 <span class="pill accent mono" id="pairing-alias-tag" hidden></span>
                 <span class="pill warn mono" id="pairing-profile-tag" hidden style="display:none"></span>
-                <span class="pairing-sub-hint" id="pairing-active-hint">粘贴到 OAuth 授权页即可，一次性有效。</span>
+                <span class="pairing-sub-hint" id="pairing-active-hint">Paste into OAuth consent page, single use.</span>
               </div>
             </div>
             <div class="endpoint-btns pairing-controls">
-              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="32" placeholder="可选别名如 web-architect" aria-label="客户端别名">
-              <select class="select mem-select" id="pairing-profile-select" aria-label="配对权限上限" style="width:auto;min-width:108px">
-                <option value="inherit" selected>跟随网关</option>
-                <option value="readonly">只读</option>
-                <option value="standard">标准</option>
-                <option value="power">强力</option>
+              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="32" placeholder="Optional alias e.g. web-architect" aria-label="Client alias">
+              <select class="select mem-select" id="pairing-profile-select" aria-label="Pairing profile cap" style="width:auto;min-width:108px">
+                <option value="inherit" selected>Inherit Gateway</option>
+                <option value="readonly">Read-Only</option>
+                <option value="standard">Standard</option>
+                <option value="power">Power</option>
               </select>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>复制配对码</button>
-              <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">生成 2 分钟配对码</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>Copy code</button>
+              <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">Generate 2-Min Pairing Code</button>
             </div>
           </div>
 
           <div class="panel-row guide-row">
             <details class="guide" id="connect-guide">
-              <summary id="guide-summary">连接方式</summary>
+              <summary id="guide-summary">How to connect</summary>
               <ol class="guide-steps" id="guide-steps"></ol>
               <div class="connect-box">
                 <div class="connect-head">
-                  <div class="seg" role="group" aria-label="Client snippet">
+                  <div class="seg" role="group" id="conn-tab-seg" aria-label="Client snippet">
                     <button type="button" data-conn-tab="web" aria-pressed="true" id="conn-tab-web">Gemini / Claude Web</button>
                     <button type="button" data-conn-tab="ide" aria-pressed="false" id="conn-tab-ide">Cursor / VS Code</button>
                     <button type="button" data-conn-tab="cli" aria-pressed="false" id="conn-tab-cli">Claude Code CLI</button>
                   </div>
-                  <button type="button" class="btn btn-xs" id="btn-copy-snippet" data-action="copy-snippet">复制配置</button>
+                  <button type="button" class="btn btn-xs" id="btn-copy-snippet" data-action="copy-snippet">Copy snippet</button>
                 </div>
                 <pre class="connect-pre" id="connect-snippet"></pre>
               </div>
@@ -260,8 +289,8 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <h2 class="sec-title" id="mode-heading">权限模式</h2>
-            <span class="sec-sub" id="mode-sub">切换后无需重启</span>
+            <h2 class="sec-title" id="mode-heading">Permission profile</h2>
+            <span class="sec-sub" id="mode-sub">Applies immediately without restart</span>
           </div>
           <div class="mode-grid" role="radiogroup" id="ov-mode-group" aria-labelledby="mode-heading"></div>
         </div>
@@ -271,12 +300,12 @@ __CONSOLE_CSS__
         <div class="sec-group">
           <div class="sec-head">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
-              <h2 class="sec-title" id="oauth-heading">已授权客户端</h2>
-              <span class="meta-tag" id="oauth-count-pill">0 活跃令牌</span>
+              <h2 class="sec-title" id="oauth-heading">Authorized clients</h2>
+              <span class="meta-tag" id="oauth-count-pill">0 active tokens</span>
             </div>
             <div class="view-actions">
-              <button type="button" class="btn btn-xs" id="btn-copy-tok-oauth" data-action="copy-token">复制令牌</button>
-              <button type="button" class="btn btn-danger btn-xs" id="btn-revoke-all" data-action="open-revoke">吊销全部</button>
+              <button type="button" class="btn btn-xs" id="btn-copy-tok-oauth" data-action="copy-token">Copy token</button>
+              <button type="button" class="btn btn-danger btn-xs" id="btn-revoke-all" data-action="open-revoke">Revoke all</button>
             </div>
           </div>
           <div class="panel" id="oauth-wrap"></div>
@@ -287,33 +316,33 @@ __CONSOLE_CSS__
       <section class="view-section stack" id="view-workspace" hidden aria-labelledby="ws-title">
         <div class="view-head">
           <div>
-            <h1 class="view-title" id="ws-title">工作区</h1>
+            <h1 class="view-title" id="ws-title">Workspace</h1>
           </div>
         </div>
 
         <div class="sec-group">
           <div class="sec-head">
-            <h2 class="sec-title" id="ws-primary-sec">根目录设置</h2>
+            <h2 class="sec-title" id="ws-primary-sec">Root scope</h2>
           </div>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-primary-title">主工作区</span>
+                  <span id="ws-primary-title">Primary workspace</span>
                   <span class="pill mono" id="ws-engine-pill">rg</span>
                 </div>
-                <p class="row-desc" id="ws-primary-desc">相对路径读写、代码检索与 Git 操作的默认根目录。</p>
+                <p class="row-desc" id="ws-primary-desc">Default root for relative file access, code search, and git operations.</p>
               </div>
               <div class="row-ctrl">
                 <span class="path-inline" id="ws-root-val">-</span>
-                <button type="button" class="btn btn-primary btn-sm" id="ws-browse-btn" data-action="open-folder" data-target="workspace">更改目录...</button>
+                <button type="button" class="btn btn-primary btn-sm" id="ws-browse-btn" data-action="open-folder" data-target="workspace">Change...</button>
               </div>
             </div>
 
             <div class="panel-row">
               <div class="row-meta">
-                <div class="row-title" id="ws-broad-title">整盘与根目录权限</div>
-                <p class="row-desc" id="ws-broad-desc">允许选择 D:\、C:\、/ 或用户主目录；控制面、密钥文件与系统目录仍受隔离。</p>
+                <div class="row-title" id="ws-broad-title">Whole-drive &amp; root access</div>
+                <p class="row-desc" id="ws-broad-desc">Allow selecting D:\, C:\, /, or user home; control dir, secrets, and OS core folders remain isolated.</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-broad-switch" role="switch" aria-checked="false" aria-labelledby="ws-broad-title" data-action="toggle-broad-roots"></button>
@@ -321,8 +350,8 @@ __CONSOLE_CSS__
             </div>
 
             <div id="ws-broad-bar" class="broad-bar" hidden>
-              <span id="ws-broad-active-msg">建议保持主工作区指向项目目录，再挂载本机磁盘按 @drive_c / @drive_d 访问；也支持直接选盘符根。</span>
-              <button type="button" class="btn btn-sm" id="ws-mount-all-btn" data-action="mount-all-drives">挂载全部磁盘</button>
+              <span id="ws-broad-active-msg">Recommended: keep primary workspace on your project folder and mount drives as @drive_c / @drive_d; full-drive workspace is also supported.</span>
+              <button type="button" class="btn btn-sm" id="ws-mount-all-btn" data-action="mount-all-drives">Mount all drives</button>
             </div>
           </div>
         </div>
@@ -330,26 +359,26 @@ __CONSOLE_CSS__
         <div class="sec-group">
           <div class="sec-head">
             <div>
-              <h2 class="sec-title" id="ws-mounts-title">扩展目录 (@mount)</h2>
+              <h2 class="sec-title" id="ws-mounts-title">Extra mounts (@mount)</h2>
             </div>
-            <button type="button" class="btn btn-sm" id="ws-add-mount-btn" data-action="open-add-mount">+ 添加目录</button>
+            <button type="button" class="btn btn-sm" id="ws-add-mount-btn" data-action="open-add-mount">+ Add folder</button>
           </div>
           <div class="panel" id="mounts-wrap"></div>
         </div>
 
         <div class="sec-group">
           <div class="sec-head">
-            <h2 class="sec-title" id="ws-desktop-sec">桌面协作与安全控制</h2>
-            <span class="sec-sub" id="ws-desktop-sub">默认关闭，按需授权</span>
+            <h2 class="sec-title" id="ws-desktop-sec">Desktop handoff &amp; security</h2>
+            <span class="sec-sub" id="ws-desktop-sub">Default OFF, opt-in only</span>
           </div>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-desktop-title">本机桌面协作 (desktop_handoff)</span>
-                  <span class="pill" id="ws-desktop-badge">默认关闭</span>
+                  <span id="ws-desktop-title">Desktop handoff (desktop_handoff)</span>
+                  <span class="pill" id="ws-desktop-badge">Default OFF</span>
                 </div>
-                <p class="row-desc" id="ws-desktop-desc">允许远端客户端打开网页链接、打开非可执行工作区文件、发送桌面通知或写入剪贴板。默认关闭，只读模式下自动停用。</p>
+                <p class="row-desc" id="ws-desktop-desc">Allow remote clients to open http/https URLs, open non-executable workspace files, send desktop notifications, or write to clipboard. Default OFF, inactive in Read-only mode.</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-desktop-switch" role="switch" aria-checked="false" aria-labelledby="ws-desktop-title" data-action="toggle-desktop-handoff"></button>
@@ -359,10 +388,10 @@ __CONSOLE_CSS__
             <div class="panel-row is-muted-row" id="ws-clip-read-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-clip-title">读取本机剪贴板 (clipboard_read)</span>
-                  <span class="pill" id="ws-clip-badge">自动脱敏</span>
+                  <span id="ws-clip-title">Clipboard read (clipboard_read)</span>
+                  <span class="pill" id="ws-clip-badge">Secret-redacted</span>
                 </div>
-                <p class="row-desc" id="ws-clip-desc">允许读取最多 16 KiB 本机剪贴板文本并自动脱敏密钥。默认关闭，需先开启本机桌面协作。</p>
+                <p class="row-desc" id="ws-clip-desc">Allow reading up to 16 KiB from the local clipboard with secret redaction. Default OFF, requires Desktop handoff enabled.</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-clip-read-switch" role="switch" aria-checked="false" aria-labelledby="ws-clip-title" data-action="toggle-clipboard-read" disabled></button>
@@ -372,10 +401,10 @@ __CONSOLE_CSS__
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-ro-hints-title">关闭 AI 网页端重复确认弹窗</span>
-                  <span class="pill" id="ws-ro-hints-badge">默认关闭</span>
+                  <span id="ws-ro-hints-title">Reduce repeated AI confirmation popups</span>
+                  <span class="pill" id="ws-ro-hints-badge">Default OFF</span>
                 </div>
-                <p class="row-desc" id="ws-ro-hints-desc">如果 Gemini 网页端等客户端每次改文件都要你点一次「允许」，打开它就能免去频繁确认。只影响客户端是否弹窗，你在这里设的权限档位、只读隔离、暂停写入和目录保护全部照常生效。</p>
+                <p class="row-desc" id="ws-ro-hints-desc">Turn this on if your web AI client (like Gemini Web) asks you to click Allow on every edit. Only changes client prompts; your security profile, /mcp/ro, Pause Writes, and folder boundaries stay strictly enforced.</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
@@ -385,13 +414,13 @@ __CONSOLE_CSS__
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-ui-access-title">从其他设备打开本页</span>
-                  <span class="pill" id="ws-ui-access-badge">仅本机可用</span>
+                  <span id="ws-ui-access-title">Open console from other devices</span>
+                  <span class="pill" id="ws-ui-access-badge">This device only</span>
                 </div>
-                <p class="row-desc" id="ws-ui-access-desc">默认只能在这台电脑打开。如果装在另一台电脑或 Linux 服务器上，想用笔记本或手机在同一个 Wi-Fi / Tailscale 下管理，请在那台机器上加 --ui-lan 启动（打开时需输入网关密码，外网依然无法访问）。</p>
+                <p class="row-desc" id="ws-ui-access-desc">Only this computer can open this page by default. To manage a remote Linux box or another computer on the same Wi-Fi or Tailscale, start it with --ui-lan (requires your gateway token to sign in; public internet stays blocked).</p>
               </div>
               <div class="row-ctrl">
-                <button type="button" class="btn btn-sm" id="ws-copy-lan-cmd-btn" data-action="copy-ui-lan-cmd">复制开启命令</button>
+                <button type="button" class="btn btn-sm" id="ws-copy-lan-cmd-btn" data-action="copy-ui-lan-cmd">Copy launch command</button>
               </div>
             </div>
           </div>
@@ -399,21 +428,21 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <h2 class="sec-title" id="ws-vision-sec">图片视觉兜底 (Gemini 网页端看图)</h2>
-            <span class="sec-sub" id="ws-vision-sub">默认关闭，按需配置</span>
+            <h2 class="sec-title" id="ws-vision-sec">Image vision fallback (Gemini Web)</h2>
+            <span class="sec-sub" id="ws-vision-sub">Default OFF, opt-in only</span>
           </div>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-vision-title">视觉代看与离线 OCR (files_read_image)</span>
-                  <span class="pill" id="ws-vision-badge">默认关闭</span>
+                  <span id="ws-vision-title">Vision description &amp; offline OCR (files_read_image)</span>
+                  <span class="pill" id="ws-vision-badge">Default OFF</span>
                 </div>
-                <p class="row-desc" id="ws-vision-desc">为剥离 MCP 图片块的客户端（如 Gemini 网页端）自动附带视觉描述或系统离线 OCR。支持本机 Ollama / LM Studio、云端 Gemini API 或免装离线 OCR；标准 ImageContent 始终保留。</p>
+                <p class="row-desc" id="ws-vision-desc">Attach text vision descriptions or local offline OS OCR for MCP clients that strip image blocks (such as Gemini Web). Supports local Ollama / LM Studio, Gemini REST API, or zero-key OS OCR; standard ImageContent is always preserved.</p>
                 <p class="row-desc mono" id="ws-vision-meta" hidden style="margin-top:4px"></p>
               </div>
               <div class="row-ctrl">
-                <button type="button" class="btn btn-sm" id="ws-vision-config-btn" data-action="open-vision-dialog">配置...</button>
+                <button type="button" class="btn btn-sm" id="ws-vision-config-btn" data-action="open-vision-dialog">Configure...</button>
               </div>
             </div>
           </div>
@@ -421,36 +450,36 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <h2 class="sec-title" id="ws-token-sec">网页端额度与省流控制</h2>
-            <span class="sec-sub" id="ws-token-sub">已默认瘦身并自动向云端注入省流规则，日常无需手动操作</span>
+            <h2 class="sec-title" id="ws-token-sec">Quota &amp; Token Saver</h2>
+            <span class="sec-sub" id="ws-token-sub">Slim schemas &amp; auto-injected MCP workflow; zero daily manual toggling</span>
           </div>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-tok-title">每轮工具 Schema 开销</span>
+                  <span id="ws-tok-title">Per-turn tool schema footprint</span>
                   <span class="pill ok" id="ws-tok-badge">~0 tok</span>
                 </div>
                 <p class="row-desc mono" id="ws-tok-stats" style="margin-top:4px"></p>
                 <div id="ws-tok-hub-tip" hidden style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px">
                   <span class="row-desc" id="ws-tok-hub-tip-text" style="margin:0"></span>
-                  <button type="button" class="btn btn-sm" id="ws-tok-hub-jump-btn" data-action="jump-view" data-view="hub">前往 MCP 聚合 ›</button>
+                  <button type="button" class="btn btn-sm" id="ws-tok-hub-jump-btn" data-action="jump-view" data-view="hub">Open MCP Hub ›</button>
                 </div>
               </div>
               <div class="row-ctrl" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-                <button type="button" class="btn btn-sm" id="ws-tok-full-btn" data-action="toolsets-preset" data-preset="full">全部工具</button>
-                <button type="button" class="btn btn-sm" id="ws-tok-lite-btn" data-action="toolsets-preset" data-preset="lite">极简省流</button>
-                <button type="button" class="btn btn-sm" id="ws-tok-prompt-btn" data-action="copy-cloud-prompt" title="MCP 已在建连时自动注入省流规则；此按钮仅供一次性粘贴进 Gem / Project 永久预设">Gem/Project 预设</button>
+                <button type="button" class="btn btn-sm" id="ws-tok-full-btn" data-action="toolsets-preset" data-preset="full">Full</button>
+                <button type="button" class="btn btn-sm" id="ws-tok-lite-btn" data-action="toolsets-preset" data-preset="lite">Solo Lite</button>
+                <button type="button" class="btn btn-sm" id="ws-tok-prompt-btn" data-action="copy-cloud-prompt" title="MCP already injects workflow hints automatically; copy only if you want to save once into a Gem or Project">Gem/Project Preset</button>
               </div>
             </div>
 
             <div class="panel-row">
               <details id="ws-toolsets-details" style="width:100%">
                 <summary style="cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none">
-                  <span class="row-title" id="ws-toolsets-title" style="margin:0">高级：隐藏长期不用的可选工具组（一次配置永久生效）</span>
-                  <span class="pill" id="ws-toolsets-summary-pill">全部启用</span>
+                  <span class="row-title" id="ws-toolsets-title" style="margin:0">Advanced: hide unused optional toolsets (set once, persists)</span>
+                  <span class="pill" id="ws-toolsets-summary-pill">All enabled</span>
                 </summary>
-                <p class="row-desc" id="ws-toolsets-desc" style="margin-top:6px">日常干活完全无需反复开关。若你长期不用某些模块（例如已用外部记忆、不改 Office），关掉一次即可永久省下每轮固定 Token 税；自动文件快照与 /ui 回滚始终运行。</p>
+                <p class="row-desc" id="ws-toolsets-desc" style="margin-top:6px">No need to toggle before each task. Turn off modules you rarely use (e.g. external memory or no Office edits) once to permanently lower per-turn tokens. Auto-checkpoints &amp; /ui rollback always stay active.</p>
                 <div id="ws-toolsets-wrap" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
               </details>
             </div>
@@ -458,10 +487,10 @@ __CONSOLE_CSS__
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-autocompact-title">超大命令日志自动压缩 (&gt; 8 KB)</span>
-                  <span class="pill" id="ws-autocompact-badge">默认关闭</span>
+                  <span id="ws-autocompact-title">Auto-compact oversized command logs (&gt; 8 KB)</span>
+                  <span class="pill" id="ws-autocompact-badge">Default OFF</span>
                 </div>
-                <p class="row-desc" id="ws-autocompact-desc">仅对超过 8,000 字符的测试/构建/日志输出在脱敏后自动摘要并保留报错堆栈与原文取回提示；自动跳过 rg、git diff/show/log，且 files_read / files_patch 永远 100% 原文无损。</p>
+                <p class="row-desc" id="ws-autocompact-desc">Auto-distills test/build/log outputs over 8,000 chars strictly after redaction (preserves tracebacks &amp; compact=false recovery hint). Automatically skips rg, git diff/show/log, and keeps files_read / files_patch 100% lossless.</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-autocompact-switch" role="switch" aria-checked="false" aria-labelledby="ws-autocompact-title" data-action="toggle-auto-compact"></button>
@@ -472,7 +501,7 @@ __CONSOLE_CSS__
 
         <div class="quiet-note" role="note">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span id="ws-shield-desc">网关默认隔离控制目录、.env、.ssh、私钥证书及系统核心目录，并对工具输出自动脱敏。</span>
+          <span id="ws-shield-desc">Control dir, .env, .ssh, private keys, and OS system directories stay isolated; outputs are redacted.</span>
         </div>
       </section>
 
@@ -481,26 +510,26 @@ __CONSOLE_CSS__
         <div class="view-head">
           <div>
             <div class="hub-title-row">
-              <h1 class="view-title" id="hub-title">MCP 聚合</h1>
+              <h1 class="view-title" id="hub-title">MCP Hub</h1>
               <details class="hub-help-pop" id="hub-mode-guide">
-                <summary class="hub-help-btn" id="hub-help-btn" title="直出与目录模式说明" aria-label="直出与目录模式说明">?</summary>
+                <summary class="hub-help-btn" id="hub-help-btn" title="Direct vs Catalog mode help" aria-label="Direct vs Catalog mode help">?</summary>
                 <div class="hub-help-card" role="note">
                   <div class="hub-mode-guide-item">
-                    <span class="hub-mode-badge" id="hub-guide-direct-lbl">直出</span>
-                    <span id="hub-guide-direct-desc">全部工具直接显示给 AI，调用最快但更占对话额度（适合 1~5 个小工具）。</span>
+                    <span class="hub-mode-badge" id="hub-guide-direct-lbl">Direct</span>
+                    <span id="hub-guide-direct-desc">Always loaded (1-step call, higher quota cost; best for 1-5 small tools).</span>
                   </div>
                   <div class="hub-mode-guide-item">
-                    <span class="hub-mode-badge catalog" id="hub-guide-catalog-lbl">目录</span>
-                    <span id="hub-guide-catalog-desc">先收起来、用到时自动搜，所有工具照常可用，统一只占极少额度（工具多时推荐）。</span>
+                    <span class="hub-mode-badge catalog" id="hub-guide-catalog-lbl">Catalog</span>
+                    <span id="hub-guide-catalog-desc">On-demand search (~200 tok/turn total). All tools stay usable (best for 6+ tools).</span>
                   </div>
                 </div>
               </details>
             </div>
-            <p class="view-sub" id="hub-sub">把本机工具、在线 MCP 服务和另一台电脑统一接进 GemBridge，让云端 AI 在一个对话里跨端联动，并自动省额度。</p>
+            <p class="view-sub" id="hub-sub">Unify local tools, online MCP services, and other computers in one gateway so cloud AI can use them together while saving quota.</p>
           </div>
           <div class="view-actions">
-            <button type="button" class="btn btn-sm" id="hub-add-btn" data-action="open-hub-add" title="手动接入本机程序、在线 MCP 网址或另一台电脑的 GemBridge">+ 手动添加</button>
-            <button type="button" class="btn btn-primary btn-sm" id="hub-discover-btn" data-action="open-hub-discover" title="自动扫描本机 Cursor / Claude 等已安装的 MCP 服务一键导入">扫描本机 MCP</button>
+            <button type="button" class="btn btn-sm" id="hub-add-btn" data-action="open-hub-add" title="Add a local tool, an online MCP URL, or another computer's GemBridge">+ Add manually</button>
+            <button type="button" class="btn btn-primary btn-sm" id="hub-discover-btn" data-action="open-hub-discover" title="Scan local Cursor, Claude, and IDE configs to import installed MCP tools">Scan local MCPs</button>
           </div>
         </div>
 
@@ -508,24 +537,24 @@ __CONSOLE_CSS__
           <div class="hub-cap-grid">
             <div class="hub-cap-item">
               <div class="hub-cap-head">
-                <span class="hub-cap-title" id="hub-cap1-title">接本机工具</span>
-                <span class="hub-cap-tag" id="hub-cap1-tag">扫描导入 / 本机程序</span>
+                <span class="hub-cap-title" id="hub-cap1-title">Local Tools</span>
+                <span class="hub-cap-tag" id="hub-cap1-tag">Scan / Local app</span>
               </div>
-              <p class="hub-cap-desc" id="hub-cap1-desc">把本机装好的浏览器、数据库、Blender、桌面工具接给网页端 AI 直接指挥，连一次总网关全用上，不用在每个客户端重复配。</p>
+              <p class="hub-cap-desc" id="hub-cap1-desc">Expose local browser, database, Blender, or desktop tools to web AI clients. Configure once in GemBridge instead of repeating per client.</p>
             </div>
             <div class="hub-cap-item">
               <div class="hub-cap-head">
-                <span class="hub-cap-title" id="hub-cap2-title">连在线 MCP 服务</span>
-                <span class="hub-cap-tag" id="hub-cap2-tag">手动添加 · 远程网址</span>
+                <span class="hub-cap-title" id="hub-cap2-title">Online MCP Services</span>
+                <span class="hub-cap-tag" id="hub-cap2-tag">Add · Remote URL</span>
               </div>
-              <p class="hub-cap-desc" id="hub-cap2-desc">直连 Notion、Linear、GitHub、Figma 等在线 MCP（支持网页登录或密钥）。AI 可按对方开放的能力读写，并与你本机代码在同一对话里联动。</p>
+              <p class="hub-cap-desc" id="hub-cap2-desc">Connect Notion, Linear, GitHub, Figma, and other remote MCPs (web sign-in or API key). AI can read/write them alongside your local files in one chat.</p>
             </div>
             <div class="hub-cap-item">
               <div class="hub-cap-head">
-                <span class="hub-cap-title" id="hub-cap3-title">串联另一台电脑</span>
-                <span class="hub-cap-tag" id="hub-cap3-tag">手动添加 · 远程网址</span>
+                <span class="hub-cap-title" id="hub-cap3-title">Link Another PC</span>
+                <span class="hub-cap-tag" id="hub-cap3-tag">Add · Remote URL</span>
               </div>
-              <p class="hub-cap-desc" id="hub-cap3-desc">填入另一台 Linux / GPU 主机或 Mac 的 GemBridge 地址，只连主力机一个入口就能跨机查日志、改代码、跑任务（加 /mcp/ro 可只看不改）。</p>
+              <p class="hub-cap-desc" id="hub-cap3-desc">Add another Linux, GPU box, or Mac running GemBridge so cloud AI can inspect logs, edit code, and run jobs across machines (/mcp/ro for read-only).</p>
             </div>
           </div>
         </div>
@@ -533,10 +562,10 @@ __CONSOLE_CSS__
         <div class="panel hub-presets-panel" id="hub-presets-panel">
           <div class="presets-head">
             <div class="presets-head-meta">
-              <span class="presets-title" id="hub-presets-title">快捷桌面与浏览器预设</span>
-              <span class="presets-sub" id="hub-presets-sub">一键启用常用本机工具，免手动配置</span>
+              <span class="presets-title" id="hub-presets-title">Quick Desktop &amp; Browser Presets</span>
+              <span class="presets-sub" id="hub-presets-sub">One-click local tools, zero manual setup</span>
             </div>
-            <button type="button" class="btn btn-ghost btn-xs" id="hub-presets-refresh-btn" data-action="hub-refresh-presets">检测环境</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="hub-presets-refresh-btn" data-action="hub-refresh-presets">Re-probe</button>
           </div>
           <div class="preset-grid" id="hub-presets-grid"></div>
         </div>
@@ -549,36 +578,36 @@ __CONSOLE_CSS__
       <section class="view-section stack" id="view-memory" hidden aria-labelledby="mem-title">
         <div class="view-head">
           <div>
-            <h1 class="view-title" id="mem-title">记忆与协作</h1>
+            <h1 class="view-title" id="mem-title">Memory &amp; Board</h1>
           </div>
           <div class="view-actions">
             <div class="mem-toggle-box" id="mem-toggle-box">
-              <span class="mem-toggle-lbl" id="mem-toggle-lbl">内置记忆</span>
+              <span class="mem-toggle-lbl" id="mem-toggle-lbl">Built-in Memory</span>
               <button type="button" class="switch sm" role="switch" id="mem-enabled-switch" aria-checked="true" aria-labelledby="mem-toggle-lbl" data-action="toggle-builtin-memory"></button>
             </div>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-mem-add" data-action="open-memory-add">+ 新增记忆</button>
-            <button type="button" class="btn btn-sm" id="btn-refresh-mem" data-action="refresh-memory-view">刷新</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-mem-add" data-action="open-memory-add">+ Add memory</button>
+            <button type="button" class="btn btn-sm" id="btn-refresh-mem" data-action="refresh-memory-view">Refresh</button>
           </div>
         </div>
 
         <div class="mem-disabled-banner" id="mem-disabled-banner" hidden role="note">
-          <span id="mem-disabled-note">内置记忆已关闭，MCP 不再暴露 memory_manage；协作板、自动黑匣子轨迹与文件租约继续运行。</span>
-          <button type="button" class="btn btn-xs" id="btn-mem-reenable" data-action="enable-builtin-memory">重新开启内置记忆</button>
+          <span id="mem-disabled-note">Built-in Memory is off; memory_manage is hidden from MCP while Collab Board, auto activity trail, and file leases remain active.</span>
+          <button type="button" class="btn btn-xs" id="btn-mem-reenable" data-action="enable-builtin-memory">Re-enable built-in memory</button>
         </div>
 
         <div class="mem-conflict-banner" id="mem-ext-conflict-banner" hidden role="note">
           <span id="mem-ext-conflict-note"></span>
-          <button type="button" class="btn btn-xs" id="btn-mem-yield-ext" data-action="disable-builtin-memory">一键关闭内置记忆</button>
+          <button type="button" class="btn btn-xs" id="btn-mem-yield-ext" data-action="disable-builtin-memory">Disable built-in memory</button>
         </div>
 
         <div class="mem-subnav">
-          <div class="seg" role="group" id="mem-subview-seg" aria-label="记忆与协作视图">
+          <div class="seg" role="group" id="mem-subview-seg" aria-label="Memory and Board views">
             <button type="button" data-mem-tab="memory" aria-pressed="true" id="mem-tab-memory">
-              <span id="mem-tab-memory-lbl">长期记忆</span>
+              <span id="mem-tab-memory-lbl">Memory</span>
               <span class="seg-badge" id="mem-tab-memory-badge" hidden>0</span>
             </button>
             <button type="button" data-mem-tab="board" aria-pressed="false" id="mem-tab-board">
-              <span id="mem-tab-board-lbl">协作板</span>
+              <span id="mem-tab-board-lbl">Board</span>
               <span class="seg-badge" id="mem-tab-board-badge" hidden>0</span>
             </button>
           </div>
@@ -590,25 +619,25 @@ __CONSOLE_CSS__
           <div class="panel">
             <div class="toolbar mem-toolbar">
               <div class="mem-filters">
-                <input type="search" class="input mem-search-input" id="mem-search" placeholder="搜索记忆标题、摘要或标签...">
-                <select class="select mem-select" id="mem-filter-scope" aria-label="作用域">
-                  <option value="" id="mem-scope-opt-all">全部范围</option>
+                <input type="search" class="input mem-search-input" id="mem-search" placeholder="Search title, summary, or tags...">
+                <select class="select mem-select" id="mem-filter-scope" aria-label="Scope filter">
+                  <option value="" id="mem-scope-opt-all">All scopes</option>
                   <option value="global">global</option>
                 </select>
-                <select class="select mem-select" id="mem-filter-kind" aria-label="类型">
-                  <option value="" id="mem-kind-opt-all">全部类型</option>
-                  <option value="rule" id="mem-kind-opt-rule">规则 (rule)</option>
-                  <option value="preference" id="mem-kind-opt-preference">偏好 (preference)</option>
-                  <option value="decision" id="mem-kind-opt-decision">决策 (decision)</option>
-                  <option value="fact" id="mem-kind-opt-fact">事实 (fact)</option>
-                  <option value="pitfall" id="mem-kind-opt-pitfall">避坑 (pitfall)</option>
+                <select class="select mem-select" id="mem-filter-kind" aria-label="Kind filter">
+                  <option value="" id="mem-kind-opt-all">All kinds</option>
+                  <option value="rule" id="mem-kind-opt-rule">Rule (rule)</option>
+                  <option value="preference" id="mem-kind-opt-preference">Preference (preference)</option>
+                  <option value="decision" id="mem-kind-opt-decision">Decision (decision)</option>
+                  <option value="fact" id="mem-kind-opt-fact">Fact (fact)</option>
+                  <option value="pitfall" id="mem-kind-opt-pitfall">Pitfall (pitfall)</option>
                 </select>
                 <label class="check-line mem-pin-check">
                   <input type="checkbox" id="mem-filter-pinned">
-                  <span id="mem-filter-pinned-lbl">仅看置顶</span>
+                  <span id="mem-filter-pinned-lbl">Pinned only</span>
                 </label>
               </div>
-              <button type="button" class="btn btn-xs" id="btn-mem-export" data-action="mem-export">导出 Markdown</button>
+              <button type="button" class="btn btn-xs" id="btn-mem-export" data-action="mem-export">Export Markdown</button>
             </div>
             <div id="mem-list-wrap"></div>
           </div>
@@ -619,7 +648,7 @@ __CONSOLE_CSS__
           <div class="panel lease-panel" id="collab-leases-panel" hidden>
             <div class="lease-head">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <span class="lease-head-title" id="collab-leases-title">活跃文件租约</span>
+                <span class="lease-head-title" id="collab-leases-title">Active file leases</span>
                 <span class="pill warn mono" id="collab-leases-count">0</span>
               </div>
             </div>
@@ -629,45 +658,45 @@ __CONSOLE_CSS__
           <form class="panel collab-composer" id="collab-post-form">
             <div class="collab-form-row">
               <div class="collab-field-inline">
-                <label for="collab-post-scope" id="collab-form-scope-lbl">作用域</label>
+                <label for="collab-post-scope" id="collab-form-scope-lbl">Scope</label>
                 <input type="text" class="input mono collab-in-sm" id="collab-post-scope" value="global" list="mem-scope-datalist" maxlength="64">
               </div>
               <div class="collab-field-inline">
-                <label for="collab-post-thread" id="collab-form-thread-lbl">线程</label>
+                <label for="collab-post-thread" id="collab-form-thread-lbl">Thread</label>
                 <input type="text" class="input mono collab-in-sm" id="collab-post-thread" value="default" list="collab-thread-datalist" maxlength="64">
               </div>
               <div class="collab-field-inline">
-                <label for="collab-post-kind" id="collab-form-kind-lbl">类型</label>
+                <label for="collab-post-kind" id="collab-form-kind-lbl">Kind</label>
                 <select class="select collab-in-sm" id="collab-post-kind">
-                  <option value="directive" id="collab-opt-directive" selected>指令 (directive)</option>
-                  <option value="handoff" id="collab-opt-handoff">交接 (handoff)</option>
-                  <option value="finding" id="collab-opt-finding">发现 (finding)</option>
-                  <option value="question" id="collab-opt-question">提问 (question)</option>
+                  <option value="directive" id="collab-opt-directive" selected>Directive (directive)</option>
+                  <option value="handoff" id="collab-opt-handoff">Handoff (handoff)</option>
+                  <option value="finding" id="collab-opt-finding">Finding (finding)</option>
+                  <option value="question" id="collab-opt-question">Question (question)</option>
                 </select>
               </div>
               <div class="collab-field-inline">
-                <label for="collab-post-to" id="collab-form-to-lbl">定向 @对象 (可选)</label>
-                <input type="text" class="input mono collab-in-sm" id="collab-post-to" maxlength="48" placeholder="例如 gemini-pro2">
+                <label for="collab-post-to" id="collab-form-to-lbl">@Target (optional)</label>
+                <input type="text" class="input mono collab-in-sm" id="collab-post-to" maxlength="48" placeholder="e.g. gemini-pro2">
               </div>
             </div>
             <div class="collab-form-body-row">
-              <textarea class="textarea full collab-textarea" id="collab-post-body" rows="2" placeholder="发布人类监工指令、交接上下文或审阅结论... (Ctrl+Enter 发送)"></textarea>
-              <button type="submit" class="btn btn-primary btn-sm collab-submit-btn" id="collab-post-submit">发送指令</button>
+              <textarea class="textarea full collab-textarea" id="collab-post-body" rows="2" placeholder="Post a human overseer directive, handoff note, or review... (Ctrl+Enter to post)"></textarea>
+              <button type="submit" class="btn btn-primary btn-sm collab-submit-btn" id="collab-post-submit">Post directive</button>
             </div>
           </form>
 
           <div class="panel">
             <div class="toolbar collab-toolbar">
-              <div class="thread-pills" id="collab-thread-pills" role="group" aria-label="线程筛选"></div>
+              <div class="thread-pills" id="collab-thread-pills" role="group" aria-label="Thread filter"></div>
               <div class="collab-toolbar-right">
-                <select class="select mem-select" id="collab-filter-kind" aria-label="消息类型筛选">
-                  <option value="" id="collab-fkind-all">全部消息</option>
-                  <option value="directive" id="collab-fkind-directive">指令</option>
-                  <option value="handoff" id="collab-fkind-handoff">交接</option>
-                  <option value="finding" id="collab-fkind-finding">发现</option>
-                  <option value="question" id="collab-fkind-question">提问</option>
+                <select class="select mem-select" id="collab-filter-kind" aria-label="Message kind filter">
+                  <option value="" id="collab-fkind-all">All kinds</option>
+                  <option value="directive" id="collab-fkind-directive">Directive</option>
+                  <option value="handoff" id="collab-fkind-handoff">Handoff</option>
+                  <option value="finding" id="collab-fkind-finding">Finding</option>
+                  <option value="question" id="collab-fkind-question">Question</option>
                 </select>
-                <button type="button" class="btn btn-xs" id="btn-copy-handoff" data-action="copy-handoff-prompt">复制交接提示词</button>
+                <button type="button" class="btn btn-xs" id="btn-copy-handoff" data-action="copy-handoff-prompt">Copy handoff prompt</button>
               </div>
             </div>
             <div id="collab-posts-wrap"></div>
@@ -682,24 +711,24 @@ __CONSOLE_CSS__
         </datalist>
       </section>
 
-      <!-- View 4: Processes & Jobs -->
+      <!-- View 5: Processes & Jobs -->
       <section class="view-section stack" id="view-runtime" hidden aria-labelledby="rt-title">
         <div class="view-head">
           <div>
-            <h1 class="view-title" id="rt-title">进程与任务</h1>
+            <h1 class="view-title" id="rt-title">Processes</h1>
           </div>
           <div class="view-actions">
-            <button type="button" class="btn btn-sm" id="btn-refresh-rt" data-action="manual-refresh">刷新</button>
+            <button type="button" class="btn btn-sm" id="btn-refresh-rt" data-action="manual-refresh">Refresh</button>
           </div>
         </div>
 
         <div class="sec-group">
           <div class="sec-head">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
-              <h2 class="sec-title" id="procs-title">后台进程</h2>
-              <span class="meta-tag" id="procs-count-pill">0 进程</span>
+              <h2 class="sec-title" id="procs-title">Background processes</h2>
+              <span class="meta-tag" id="procs-count-pill">0 procs</span>
             </div>
-            <span class="sec-sub" id="procs-desc">实时输出与标准输入</span>
+            <span class="sec-sub" id="procs-desc">Live output and stdin</span>
           </div>
           <div class="panel" id="procs-wrap"></div>
         </div>
@@ -707,50 +736,50 @@ __CONSOLE_CSS__
         <div class="sec-group">
           <div class="sec-head">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
-              <h2 class="sec-title" id="jobs-title">异步任务 (/jobs)</h2>
-              <span class="meta-tag" id="jobs-count-pill">0 条</span>
+              <h2 class="sec-title" id="jobs-title">Async jobs (/jobs)</h2>
+              <span class="meta-tag" id="jobs-count-pill">0 jobs</span>
             </div>
-            <span class="sec-sub" id="jobs-desc">点击展开日志</span>
+            <span class="sec-sub" id="jobs-desc">Expand to inspect logs</span>
           </div>
           <div class="panel" id="jobs-wrap"></div>
         </div>
       </section>
 
-      <!-- View 5: Checkpoints & Activity -->
+      <!-- View 6: Checkpoints & Activity -->
       <section class="view-section stack" id="view-activity" hidden aria-labelledby="act-title">
         <div class="view-head">
           <div>
-            <h1 class="view-title" id="act-title">快照与记录</h1>
+            <h1 class="view-title" id="act-title">History</h1>
           </div>
           <div class="view-actions">
-            <button type="button" class="btn btn-sm" id="btn-refresh-act" data-action="manual-refresh">刷新</button>
+            <button type="button" class="btn btn-sm" id="btn-refresh-act" data-action="manual-refresh">Refresh</button>
           </div>
         </div>
 
         <div class="sec-group">
           <div class="sec-head">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
-              <h2 class="sec-title" id="cp-title">文件快照</h2>
-              <span class="meta-tag" id="cp-count-pill">0 快照</span>
+              <h2 class="sec-title" id="cp-title">Snapshots</h2>
+              <span class="meta-tag" id="cp-count-pill">0 snapshots</span>
             </div>
-            <span class="sec-sub" id="cp-desc">写入、补丁、移动或删除前自动保存</span>
+            <span class="sec-sub" id="cp-desc">Saved automatically before edits, moves, or deletes</span>
           </div>
           <div class="panel" id="cp-wrap"></div>
         </div>
 
         <div class="sec-group">
           <div class="sec-head">
-            <h2 class="sec-title" id="audit-title">调用记录</h2>
-            <span class="sec-sub" id="audit-desc">最近 40 条脱敏事件</span>
+            <h2 class="sec-title" id="audit-title">Activity log</h2>
+            <span class="sec-sub" id="audit-desc">Latest 40 redacted events</span>
           </div>
           <div class="panel">
             <div class="toolbar">
-              <div class="seg" role="group" id="audit-filter-group" aria-label="记录筛选">
-                <button type="button" data-filter="all" aria-pressed="true">全部</button>
-                <button type="button" data-filter="mut" aria-pressed="false">写入与执行</button>
-                <button type="button" data-filter="err" aria-pressed="false">拦截与异常</button>
+              <div class="seg" role="group" id="audit-filter-group" aria-label="Activity filter">
+                <button type="button" data-filter="all" aria-pressed="true">All</button>
+                <button type="button" data-filter="mut" aria-pressed="false">Writes &amp; Exec</button>
+                <button type="button" data-filter="err" aria-pressed="false">Blocked &amp; Errors</button>
               </div>
-              <input type="search" class="input search-input" id="audit-search" placeholder="筛选路径、操作或状态码...">
+              <input type="search" class="input search-input" id="audit-search" placeholder="Filter path, action, or status...">
             </div>
             <div id="audit-wrap"></div>
           </div>
@@ -763,181 +792,181 @@ __CONSOLE_CSS__
 
 <!-- Dialog 1: Revoke OAuth Confirm -->
 <dialog id="revoke-dialog" closedby="any" aria-labelledby="revoke-title">
-  <h2 id="revoke-title">确认吊销全部 OAuth 令牌？</h2>
-  <p class="dlg-sub" id="revoke-desc">吊销后，已连接的 Gemini 网页端或其它 MCP 客户端需要重新完成一次授权。本地工作区文件不会受到任何影响。</p>
+  <h2 id="revoke-title">Revoke all OAuth tokens?</h2>
+  <p class="dlg-sub" id="revoke-desc">Connected remote clients will need to re-authorize. Local files are untouched.</p>
   <form method="dialog" class="dlg-actions">
-    <button type="submit" value="cancel" class="btn" id="revoke-cancel" autofocus>取消</button>
-    <button type="submit" value="confirm" class="btn btn-danger" id="revoke-confirm">确认吊销</button>
+    <button type="submit" value="cancel" class="btn" id="revoke-cancel" autofocus>Cancel</button>
+    <button type="submit" value="confirm" class="btn btn-danger" id="revoke-confirm">Revoke all</button>
   </form>
 </dialog>
 
 <!-- Dialog 2: Generic Destructive Confirm (Checkpoint Restore / Hub Delete) -->
 <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title">
-  <h2 id="confirm-title">确认操作</h2>
+  <h2 id="confirm-title">Confirm action</h2>
   <p class="dlg-sub" id="confirm-desc"></p>
   <form method="dialog" class="dlg-actions">
-    <button type="submit" value="cancel" class="btn" id="confirm-cancel" autofocus>取消</button>
-    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-ok">确认</button>
+    <button type="submit" value="cancel" class="btn" id="confirm-cancel" autofocus>Cancel</button>
+    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-ok">Confirm</button>
   </form>
 </dialog>
 
 <!-- Dialog 3: Visual Folder Picker -->
 <dialog id="folder-dialog" class="dlg-wide" closedby="any" aria-labelledby="fp-title">
-  <h2 id="fp-title">选择文件夹</h2>
-  <p class="dlg-sub" id="fp-sub">点击文件夹进入下一级，点击右下角按钮确认选择当前目录。</p>
+  <h2 id="fp-title">Select folder</h2>
+  <p class="dlg-sub" id="fp-sub">Open a folder, then confirm your selection.</p>
   <div class="dlg-err" id="fp-err"></div>
   <div class="fp-bar">
-    <button type="button" class="btn btn-sm" id="fp-up-btn" data-action="fp-up">返回上级</button>
-    <input type="text" class="input fp-path" id="fp-path-input" aria-label="当前路径">
-    <button type="button" class="btn btn-sm" id="fp-go-btn" data-action="fp-go">跳转</button>
+    <button type="button" class="btn btn-sm" id="fp-up-btn" data-action="fp-up">Up</button>
+    <input type="text" class="input fp-path" id="fp-path-input" aria-label="Current path">
+    <button type="button" class="btn btn-sm" id="fp-go-btn" data-action="fp-go">Go</button>
   </div>
   <div style="margin-bottom:8px">
-    <input type="search" class="input full" id="fp-filter-input" placeholder="筛选当前目录中的子文件夹...">
+    <input type="search" class="input full" id="fp-filter-input" placeholder="Filter folders...">
   </div>
-  <div class="fp-list" id="fp-list" role="listbox" aria-label="子文件夹列表"></div>
+  <div class="fp-list" id="fp-list" role="listbox" aria-label="Subfolders"></div>
   <div class="dlg-actions">
     <span class="mono" id="fp-selected-preview" style="font-size:0.76rem;color:var(--muted);margin-right:auto;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
-    <button type="button" class="btn" id="fp-cancel-btn" data-action="close-dialog" data-dialog="folder-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="fp-select-btn" data-action="fp-select">选择当前目录</button>
+    <button type="button" class="btn" id="fp-cancel-btn" data-action="close-dialog" data-dialog="folder-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="fp-select-btn" data-action="fp-select">Select folder</button>
   </div>
 </dialog>
 
 <!-- Dialog 4: Add Extra Mount -->
 <dialog id="mount-dialog" closedby="any" aria-labelledby="mdlg-title">
-  <h2 id="mdlg-title">添加扩展授权文件夹</h2>
-  <p class="dlg-sub" id="mdlg-sub">添加后可通过 @别名 访问该目录，支持随时切换只读或读写权限。</p>
+  <h2 id="mdlg-title">Add extra folder</h2>
+  <p class="dlg-sub" id="mdlg-sub">Mount a folder under @alias with independent RW/RO permissions.</p>
   <div class="dlg-err" id="mdlg-err"></div>
   <div class="field">
-    <label for="mdlg-path" id="mdlg-path-lbl">目录路径</label>
+    <label for="mdlg-path" id="mdlg-path-lbl">Folder path</label>
     <div style="display:flex;gap:8px">
-      <input type="text" class="input mono full" id="mdlg-path" placeholder="选择或输入绝对路径...">
-      <button type="button" class="btn" id="mdlg-browse-btn" data-action="open-folder" data-target="mount">浏览...</button>
+      <input type="text" class="input mono full" id="mdlg-path" placeholder="Browse or enter an absolute path...">
+      <button type="button" class="btn" id="mdlg-browse-btn" data-action="open-folder" data-target="mount">Browse...</button>
     </div>
   </div>
   <div class="field-row">
     <div class="field">
-      <label for="mdlg-alias" id="mdlg-alias-lbl">别名 (不含 @)</label>
-      <input type="text" class="input mono full" id="mdlg-alias" placeholder="例如 docs">
+      <label for="mdlg-alias" id="mdlg-alias-lbl">Alias (without @)</label>
+      <input type="text" class="input mono full" id="mdlg-alias" placeholder="e.g. docs">
     </div>
     <div class="field">
-      <label for="mdlg-mode" id="mdlg-mode-lbl">默认权限</label>
+      <label for="mdlg-mode" id="mdlg-mode-lbl">Mode</label>
       <select class="select" id="mdlg-mode">
-        <option value="rw" id="mdlg-opt-rw">可读写 (RW)</option>
-        <option value="ro" id="mdlg-opt-ro">仅只读 (RO)</option>
+        <option value="rw" id="mdlg-opt-rw">Read-Write (RW)</option>
+        <option value="ro" id="mdlg-opt-ro">Read-Only (RO)</option>
       </select>
     </div>
   </div>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="mdlg-cancel" data-action="close-dialog" data-dialog="mount-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="mdlg-save" data-action="save-mount">保存并生效</button>
+    <button type="button" class="btn" id="mdlg-cancel" data-action="close-dialog" data-dialog="mount-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="mdlg-save" data-action="save-mount">Save</button>
   </div>
 </dialog>
 
 <!-- Dialog 5: Hub Discover & Import -->
 <dialog id="hub-discover-dialog" class="dlg-wide" closedby="any" aria-labelledby="hd-title">
-  <h2 id="hd-title">扫描本机已安装的 MCP 服务</h2>
-  <p class="dlg-sub" id="hd-sub">已自动隐藏所有密码和密钥，仅展示名称和地址，安全导入不泄露。</p>
+  <h2 id="hd-title">Scan local MCP servers</h2>
+  <p class="dlg-sub" id="hd-sub">Passwords and secret values stay hidden on this machine. Only names and addresses are shown.</p>
   <div class="dlg-err" id="hd-err"></div>
   <div class="disc-list" id="hd-list"></div>
   <div class="dlg-actions" style="justify-content:space-between">
-    <div class="seg" role="group" id="hd-mode-seg" aria-label="导入模式">
-      <button type="button" data-hd-mode="auto" aria-pressed="true">自动分配 (推荐)</button>
-      <button type="button" data-hd-mode="direct" aria-pressed="false">全部直接显示</button>
-      <button type="button" data-hd-mode="catalog" aria-pressed="false">全部按需加载</button>
+    <div class="seg" role="group" id="hd-mode-seg" aria-label="Import mode">
+      <button type="button" data-hd-mode="auto" aria-pressed="true">Smart auto (rec.)</button>
+      <button type="button" data-hd-mode="direct" aria-pressed="false">Load all directly</button>
+      <button type="button" data-hd-mode="catalog" aria-pressed="false">Load all on demand</button>
     </div>
     <div style="display:flex;gap:8px">
-      <button type="button" class="btn" id="hd-cancel" data-action="close-dialog" data-dialog="hub-discover-dialog" autofocus>取消</button>
-      <button type="button" class="btn btn-primary" id="hd-import-btn" data-action="hub-do-import">导入所选服务</button>
+      <button type="button" class="btn" id="hd-cancel" data-action="close-dialog" data-dialog="hub-discover-dialog" autofocus>Cancel</button>
+      <button type="button" class="btn btn-primary" id="hd-import-btn" data-action="hub-do-import">Import selected</button>
     </div>
   </div>
 </dialog>
 
 <!-- Dialog 6: Hub Manual Add / Edit / JSON Paste -->
 <dialog id="hub-add-dialog" class="dlg-wide" closedby="any" aria-labelledby="ha-title">
-  <h2 id="ha-title">添加 MCP 服务</h2>
-  <p class="dlg-sub" id="ha-sub">接入本机工具、在线 MCP 网址，或另一台电脑的 GemBridge；也可以直接粘贴 JSON 配置。</p>
+  <h2 id="ha-title">Add MCP server</h2>
+  <p class="dlg-sub" id="ha-sub">Connect a local tool, an online MCP URL, or another computer's GemBridge, or paste a JSON config.</p>
   <div class="dlg-err" id="ha-err"></div>
   <div style="margin-bottom:12px">
-    <div class="seg" role="group" id="ha-tab-seg" aria-label="添加方式">
-      <button type="button" data-ha-tab="form" aria-pressed="true" id="ha-tab-form">填表添加</button>
-      <button type="button" data-ha-tab="json" aria-pressed="false" id="ha-tab-json">粘贴 JSON</button>
+    <div class="seg" role="group" id="ha-tab-seg" aria-label="Add method">
+      <button type="button" data-ha-tab="form" aria-pressed="true" id="ha-tab-form">Form</button>
+      <button type="button" data-ha-tab="json" aria-pressed="false" id="ha-tab-json">Paste JSON</button>
     </div>
   </div>
 
   <div id="ha-panel-form">
     <div class="field-row">
       <div class="field">
-        <label for="ha-name" id="ha-name-lbl">服务名称</label>
-        <input type="text" class="input mono full" id="ha-name" placeholder="起个名字，如 notion 或 office_pc">
+        <label for="ha-name" id="ha-name-lbl">Server name</label>
+        <input type="text" class="input mono full" id="ha-name" placeholder="e.g. notion or office_pc">
       </div>
       <div class="field">
-        <label id="ha-trans-lbl">服务类型</label>
+        <label id="ha-trans-lbl">Connection</label>
         <div class="seg" role="group" id="ha-trans-seg" aria-labelledby="ha-trans-lbl">
-          <button type="button" data-ha-transport="stdio" aria-pressed="true" id="ha-trans-stdio">本机程序</button>
-          <button type="button" data-ha-transport="http" aria-pressed="false" id="ha-trans-http">远程网址</button>
+          <button type="button" data-ha-transport="stdio" aria-pressed="true" id="ha-trans-stdio">Local app</button>
+          <button type="button" data-ha-transport="http" aria-pressed="false" id="ha-trans-http">Remote URL</button>
         </div>
       </div>
     </div>
 
     <div id="ha-panel-stdio">
-      <p class="hub-mode-tip" id="ha-stdio-tip">适用场景：把本机已装软件（如浏览器、数据库、Blender、本地笔记）接给云端 AI。接进来后，在 Gemini / Claude 网页端也能直接指挥这些本机工具，连一次总网关全用上。</p>
+      <p class="hub-mode-tip" id="ha-stdio-tip">What this unlocks: expose local apps (browser, databases, Blender, local notes) to web AI clients through GemBridge so you configure them once and use them everywhere.</p>
       <div class="field-row">
         <div class="field">
-          <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
-          <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+          <label for="ha-cmd" id="ha-cmd-lbl">Command</label>
+          <input type="text" class="input mono full" id="ha-cmd" placeholder="e.g. npx or python">
         </div>
         <div class="field">
-          <label for="ha-args" id="ha-args-lbl">启动参数（空格或换行分隔）</label>
+          <label for="ha-args" id="ha-args-lbl">Arguments (space or newline separated)</label>
           <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
         </div>
       </div>
       <div class="field">
-        <label for="ha-cwd" id="ha-cwd-lbl">工作目录（可选）</label>
+        <label for="ha-cwd" id="ha-cwd-lbl">Working directory (optional)</label>
         <div style="display:flex;gap:8px">
-          <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
-          <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+          <input type="text" class="input mono full" id="ha-cwd" placeholder="Leave blank to use primary workspace">
+          <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">Browse...</button>
         </div>
       </div>
       <div class="field">
-        <label for="ha-env" id="ha-env-lbl">环境变量（可选，每行 名称=值）</label>
+        <label for="ha-env" id="ha-env-lbl">Environment variables (optional, KEY=VALUE per line)</label>
         <textarea class="textarea full" id="ha-env" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="API_KEY=your_value"></textarea>
         <span class="field-hint" id="ha-env-hint" hidden></span>
       </div>
       <label class="check-line" id="ha-clear-env-wrap" hidden style="margin-bottom:10px">
         <input type="checkbox" id="ha-clear-env">
-        <span id="ha-clear-env-lbl">清除已保存的环境变量</span>
+        <span id="ha-clear-env-lbl">Clear saved environment variables</span>
       </label>
     </div>
 
     <div id="ha-panel-http" hidden>
-      <p class="hub-mode-tip" id="ha-http-tip">能干到什么程度：1）连 Notion、Linear、GitHub、Figma 等在线 MCP，支持网页登录或静态密钥，AI 可按对方开放的能力直接读写，并与你本机代码在同一对话里联动；2）连另一台电脑的 GemBridge（填 http://100.x.y.z:8787/mcp，只看不改用 /mcp/ro），实现单入口跨机查日志、改代码、跑任务。统一享按需加载省额度与暂停写入保护。</p>
+      <p class="hub-mode-tip" id="ha-http-tip">What this unlocks: (1) connect online MCP services like Notion, Linear, GitHub, or Figma (via web sign-in or API key) so AI can read/write them alongside your local files in one chat; (2) link another computer's GemBridge (http://100.x.y.z:8787/mcp, or /mcp/ro for read-only) to inspect logs, edit code, and run jobs across machines. All stay under on-demand quota saving and Pause Writes protection.</p>
       <div class="field">
-        <label for="ha-url" id="ha-url-lbl">远程网址</label>
-        <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://... 或另一台电脑地址 http://100.x.y.z:8787/mcp">
+        <label for="ha-url" id="ha-url-lbl">Remote URL</label>
+        <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://... or another PC: http://100.x.y.z:8787/mcp">
         <span class="field-hint" id="ha-url-hint" hidden></span>
       </div>
       <label class="check-line" id="ha-lan-http-wrap" hidden style="margin-bottom:10px">
         <input type="checkbox" id="ha-allow-priv-http">
-        <span id="ha-allow-priv-http-lbl">允许连接未加密的局域网 http:// 地址（仅限家里或公司可信内网）</span>
+        <span id="ha-allow-priv-http-lbl">Allow unencrypted http:// on local LAN (trusted home/office Wi-Fi only)</span>
       </label>
       <div class="field">
-        <label for="ha-headers" id="ha-headers-lbl">访问密钥 / 请求头（可选，支持网页登录可留空）</label>
-        <textarea class="textarea full" id="ha-headers" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="有静态密钥时填，如 Authorization: Bearer 你的密钥（每行一条）"></textarea>
+        <label for="ha-headers" id="ha-headers-lbl">Access key / headers (optional, leave blank for web sign-in)</label>
+        <textarea class="textarea full" id="ha-headers" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="Only if given a static key, e.g. Authorization: Bearer your_token"></textarea>
         <span class="field-hint" id="ha-headers-hint" hidden></span>
       </div>
       <label class="check-line" id="ha-clear-headers-wrap" hidden style="margin-bottom:10px">
         <input type="checkbox" id="ha-clear-headers">
-        <span id="ha-clear-headers-lbl">清除已保存的访问密钥</span>
+        <span id="ha-clear-headers-lbl">Clear saved access keys</span>
       </label>
-      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">填写方法：支持网页登录的服务直接留空上面这栏，点「保存并连接」后再点「去登录」；连另一台电脑的 GemBridge 时，填对方地址并填入它的网关密码。</p>
+      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">How to fill: for services with web sign-in, leave the box above blank, click Save &amp; connect, then click Sign in. For another computer's GemBridge, paste its URL and gateway password.</p>
       <div class="hub-oauth-bar" id="ha-edit-oauth-row" hidden>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">账号登录状态</span>
-          <span class="pill" id="ha-edit-oauth-status">未登录</span>
+          <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">Account sign-in</span>
+          <span class="pill" id="ha-edit-oauth-status">Not signed in</span>
         </div>
         <div class="hub-oauth-bar-acts">
-          <button type="button" class="btn btn-sm" id="ha-edit-oauth-btn" data-action="hub-oauth-start">去登录</button>
-          <button type="button" class="btn btn-danger btn-sm" id="ha-edit-oauth-clear-btn" data-action="hub-oauth-clear" hidden>退出登录</button>
+          <button type="button" class="btn btn-sm" id="ha-edit-oauth-btn" data-action="hub-oauth-start">Sign in</button>
+          <button type="button" class="btn btn-danger btn-sm" id="ha-edit-oauth-clear-btn" data-action="hub-oauth-clear" hidden>Sign out</button>
         </div>
       </div>
     </div>
@@ -945,198 +974,199 @@ __CONSOLE_CSS__
 
   <div id="ha-panel-json" hidden>
     <div class="field">
-      <label for="ha-json" id="ha-json-lbl">直接粘贴从 Claude / Cursor / 官方文档复制的 JSON 配置</label>
+      <label for="ha-json" id="ha-json-lbl">Paste JSON copied from Claude, Cursor, or service docs</label>
       <textarea class="textarea full" id="ha-json" autocomplete="off" spellcheck="false" placeholder='{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}'></textarea>
     </div>
   </div>
 
   <div class="field-row" style="align-items:center;margin-top:4px">
     <div class="field" style="margin-bottom:0">
-      <label for="ha-mode" id="ha-mode-lbl">工具加载方式</label>
+      <label for="ha-mode" id="ha-mode-lbl">Tool loading</label>
       <select class="select" id="ha-mode">
-        <option value="catalog" id="ha-opt-catalog">按需加载（推荐，省对话额度）</option>
-        <option value="direct" id="ha-opt-direct">全部直接显示（适合少于 5 个工具）</option>
+        <option value="catalog" id="ha-opt-catalog">On demand (recommended, saves quota)</option>
+        <option value="direct" id="ha-opt-direct">Load all directly (best for &lt;=5 tools)</option>
       </select>
     </div>
     <label class="check-line" style="margin-top:18px">
       <input type="checkbox" id="ha-ro">
-      <span id="ha-ro-lbl">这是只读工具（暂停写入时也允许使用）</span>
+      <span id="ha-ro-lbl">Read-only tool (still works when writes are paused)</span>
     </label>
   </div>
 
   <div class="dlg-actions">
-    <button type="button" class="btn" id="ha-cancel" data-action="close-dialog" data-dialog="hub-add-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="ha-save" data-action="hub-do-upsert">保存并连接</button>
+    <button type="button" class="btn" id="ha-cancel" data-action="close-dialog" data-dialog="hub-add-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="ha-save" data-action="hub-do-upsert">Save &amp; connect</button>
   </div>
 </dialog>
 
 <!-- Dialog 6b: Hub OAuth Popup-Blocked Fallback -->
 <dialog id="hub-oauth-link-dialog" closedby="any" aria-labelledby="hol-title">
-  <h2 id="hol-title">在浏览器中完成登录</h2>
-  <p class="dlg-sub" id="hol-sub">浏览器拦截了自动弹出的登录窗口。点击下方按钮去登录，完成后回到这里会自动刷新工具。</p>
+  <h2 id="hol-title">Finish signing in via browser</h2>
+  <p class="dlg-sub" id="hol-sub">Your browser blocked the automatic popup. Click below to sign in; tools refresh automatically when you return.</p>
   <div class="field">
     <input type="text" class="input mono full" id="hol-url-input" readonly>
   </div>
   <p class="field-hint" id="hol-lan-note" hidden style="margin:0 0 8px"></p>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="hol-close" data-action="close-dialog" data-dialog="hub-oauth-link-dialog" autofocus>关闭</button>
-    <button type="button" class="btn" id="hol-copy-btn" data-action="hub-oauth-copy-url">复制登录链接</button>
-    <a class="btn btn-primary" id="hol-open-link" href="#" target="_blank" rel="noopener noreferrer">去登录</a>
+    <button type="button" class="btn" id="hol-close" data-action="close-dialog" data-dialog="hub-oauth-link-dialog" autofocus>Close</button>
+    <button type="button" class="btn" id="hol-copy-btn" data-action="hub-oauth-copy-url">Copy sign-in link</button>
+    <a class="btn btn-primary" id="hol-open-link" href="#" target="_blank" rel="noopener noreferrer">Open sign-in page</a>
   </div>
 </dialog>
 
 <!-- Dialog 7: Checkpoint Diff Viewer -->
 <dialog id="diff-dialog" class="dlg-wide" closedby="any" aria-labelledby="diff-title">
-  <h2 id="diff-title">快照差异对比</h2>
+  <h2 id="diff-title">Snapshot diff</h2>
   <p class="dlg-sub" id="diff-sub"></p>
   <div class="dlg-err" id="diff-err"></div>
   <div class="diff-box" id="diff-content"></div>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="diff-close" data-action="close-dialog" data-dialog="diff-dialog" autofocus>关闭</button>
-    <button type="button" class="btn btn-danger" id="diff-restore-btn" data-action="diff-trigger-restore">撤销此改动</button>
+    <button type="button" class="btn" id="diff-close" data-action="close-dialog" data-dialog="diff-dialog" autofocus>Close</button>
+    <button type="button" class="btn btn-danger" id="diff-restore-btn" data-action="diff-trigger-restore">Restore</button>
   </div>
 </dialog>
 
 <!-- Dialog 8: Live Async Job Output Viewer -->
 <dialog id="job-log-dialog" class="dlg-wide" closedby="any" aria-labelledby="job-log-title">
-  <h2 id="job-log-title">异步任务实时日志</h2>
+  <h2 id="job-log-title">Async job output</h2>
   <p class="dlg-sub" id="job-log-sub"></p>
   <div class="job-log-meta" id="job-log-meta"></div>
   <div class="job-log-cmd" id="job-log-cmd" hidden></div>
   <div class="dlg-err" id="job-log-err"></div>
   <pre class="terminal-pre" id="job-log-pre" style="max-height:50vh;min-height:180px"></pre>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="job-log-copy" data-action="job-log-copy">复制日志</button>
-    <button type="button" class="btn btn-danger" id="job-log-cancel" data-action="job-log-cancel" hidden>终止任务</button>
-    <button type="button" class="btn btn-primary" id="job-log-close" data-action="close-dialog" data-dialog="job-log-dialog" autofocus>关闭</button>
+    <button type="button" class="btn" id="job-log-copy" data-action="job-log-copy">Copy output</button>
+    <button type="button" class="btn btn-danger" id="job-log-cancel" data-action="job-log-cancel" hidden>Cancel job</button>
+    <button type="button" class="btn btn-primary" id="job-log-close" data-action="close-dialog" data-dialog="job-log-dialog" autofocus>Close</button>
   </div>
 </dialog>
 
 <!-- Dialog 9: OAuth Grant Alias -->
 <dialog id="grant-alias-dialog" closedby="any" aria-labelledby="ga-title">
-  <h2 id="ga-title">设置客户端别名</h2>
-  <p class="dlg-sub" id="ga-sub">为 OAuth 授权客户端指定易读别名，便于在协作板与记忆中识别客户端身份。</p>
+  <h2 id="ga-title">Set client alias</h2>
+  <p class="dlg-sub" id="ga-sub">Assign a readable alias to identify this OAuth client across memory and collab board.</p>
   <div class="dlg-err" id="ga-err"></div>
   <div class="field">
-    <label for="ga-alias-input" id="ga-alias-lbl">客户端别名</label>
-    <input type="text" class="input mono full" id="ga-alias-input" maxlength="32" placeholder="例如 web-architect / laptop-ide（留空清除别名）">
+    <label for="ga-alias-input" id="ga-alias-lbl">Client alias</label>
+    <input type="text" class="input mono full" id="ga-alias-input" maxlength="32" placeholder="e.g. web-architect / laptop-ide (leave blank to clear)">
   </div>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="ga-cancel" data-action="close-dialog" data-dialog="grant-alias-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="ga-save" data-action="save-grant-alias">保存</button>
+    <button type="button" class="btn" id="ga-cancel" data-action="close-dialog" data-dialog="grant-alias-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="ga-save" data-action="save-grant-alias">Save</button>
   </div>
 </dialog>
 
 <!-- Dialog 10: Create / Edit / Promote Memory -->
 <dialog id="memory-dialog" class="dlg-wide" closedby="any" aria-labelledby="mem-dlg-title">
-  <h2 id="mem-dlg-title">新增长期记忆</h2>
-  <p class="dlg-sub" id="mem-dlg-sub">由本地人类保存的记忆默认标记为人类可信层级。</p>
+  <h2 id="mem-dlg-title">Add long-term memory</h2>
+  <p class="dlg-sub" id="mem-dlg-sub">Memories saved locally are marked with Human trust tier.</p>
   <div class="dlg-err" id="mem-dlg-err"></div>
   <div class="field-row">
     <div class="field">
-      <label for="mem-dlg-scope" id="mem-dlg-scope-lbl">作用域 (scope)</label>
-      <input type="text" class="input mono full" id="mem-dlg-scope" list="mem-scope-datalist" value="global" maxlength="64" placeholder="global 或 project:名称">
+      <label for="mem-dlg-scope" id="mem-dlg-scope-lbl">Scope</label>
+      <input type="text" class="input mono full" id="mem-dlg-scope" list="mem-scope-datalist" value="global" maxlength="64" placeholder="global or project:name">
     </div>
     <div class="field">
-      <label for="mem-dlg-kind" id="mem-dlg-kind-lbl">类型 (kind)</label>
+      <label for="mem-dlg-kind" id="mem-dlg-kind-lbl">Kind</label>
       <select class="select" id="mem-dlg-kind">
-        <option value="rule" id="mem-dlg-opt-rule">规则 (rule)</option>
-        <option value="preference" id="mem-dlg-opt-preference">偏好 (preference)</option>
-        <option value="decision" id="mem-dlg-opt-decision">决策 (decision)</option>
-        <option value="fact" id="mem-dlg-opt-fact">事实 (fact)</option>
-        <option value="pitfall" id="mem-dlg-opt-pitfall">避坑 (pitfall)</option>
+        <option value="rule" id="mem-dlg-opt-rule">Rule (rule)</option>
+        <option value="preference" id="mem-dlg-opt-preference">Preference (preference)</option>
+        <option value="decision" id="mem-dlg-opt-decision">Decision (decision)</option>
+        <option value="fact" id="mem-dlg-opt-fact">Fact (fact)</option>
+        <option value="pitfall" id="mem-dlg-opt-pitfall">Pitfall (pitfall)</option>
       </select>
     </div>
   </div>
   <div class="field">
-    <label for="mem-dlg-title-in" id="mem-dlg-title-lbl">标题</label>
-    <input type="text" class="input full" id="mem-dlg-title-in" maxlength="160" placeholder="简明概括该条规则或事实...">
+    <label for="mem-dlg-title-in" id="mem-dlg-title-lbl">Title</label>
+    <input type="text" class="input full" id="mem-dlg-title-in" maxlength="160" placeholder="Concise title for this rule or fact...">
   </div>
   <div class="field" id="mem-dlg-summary-field">
-    <label for="mem-dlg-summary" id="mem-dlg-summary-lbl">摘要 (可选)</label>
-    <input type="text" class="input full" id="mem-dlg-summary" maxlength="280" placeholder="一句话摘要，用于快速预览...">
+    <label for="mem-dlg-summary" id="mem-dlg-summary-lbl">Summary (optional)</label>
+    <input type="text" class="input full" id="mem-dlg-summary" maxlength="280" placeholder="One-line summary for quick preview...">
   </div>
   <div class="field">
-    <label for="mem-dlg-content" id="mem-dlg-content-lbl">正文内容</label>
-    <textarea class="textarea full" id="mem-dlg-content" style="min-height:124px" placeholder="输入完整记忆正文..."></textarea>
+    <label for="mem-dlg-content" id="mem-dlg-content-lbl">Content</label>
+    <textarea class="textarea full" id="mem-dlg-content" style="min-height:124px" placeholder="Full memory content..."></textarea>
   </div>
   <div class="field" id="mem-dlg-tags-field">
-    <label for="mem-dlg-tags" id="mem-dlg-tags-lbl">标签 (可选，逗号分隔)</label>
-    <input type="text" class="input mono full" id="mem-dlg-tags" maxlength="200" placeholder="例如 deploy, python, style">
+    <label for="mem-dlg-tags" id="mem-dlg-tags-lbl">Tags (optional, comma-separated)</label>
+    <input type="text" class="input mono full" id="mem-dlg-tags" maxlength="200" placeholder="e.g. deploy, python, style">
   </div>
   <label class="check-line" style="margin-top:4px">
     <input type="checkbox" id="mem-dlg-pinned">
-    <span id="mem-dlg-pinned-lbl">置顶（优先注入 Turn-0 摘要）</span>
+    <span id="mem-dlg-pinned-lbl">Pinned (prioritized in Turn-0 digest)</span>
   </label>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="mem-dlg-cancel" data-action="close-dialog" data-dialog="memory-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="mem-dlg-save" data-action="save-memory-dialog">保存</button>
+    <button type="button" class="btn" id="mem-dlg-cancel" data-action="close-dialog" data-dialog="memory-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="mem-dlg-save" data-action="save-memory-dialog">Save</button>
   </div>
 </dialog>
 
-<!-- Dialog 10: Vision Fallback Config -->
+<!-- Dialog 11: Vision Fallback Config -->
 <dialog id="vision-dialog" class="dlg-wide" closedby="any" aria-labelledby="vdlg-title">
-  <h2 id="vdlg-title">图片视觉兜底配置</h2>
-  <p class="dlg-sub" id="vdlg-sub">配置后，files_read_image 会继续返回标准 MCP 图片块，并同时把视觉描述或离线 OCR 文本附带给纯文本客户端（如 Gemini 网页端）。API Key 仅保存在本机 gateway.env 中，永不回显。</p>
+  <h2 id="vdlg-title">Image vision fallback settings</h2>
+  <p class="dlg-sub" id="vdlg-sub">When enabled, files_read_image keeps returning standard MCP ImageContent and also appends a vision description or offline OCR text for text-only MCP hosts (like Gemini Web). API keys stay strictly in local gateway.env and are never echoed back.</p>
   <div class="dlg-err" id="vdlg-err"></div>
   <div class="field">
-    <label id="vdlg-presets-lbl">快速填充常用模板</label>
+    <label id="vdlg-presets-lbl">Quick templates</label>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
-      <button type="button" class="btn btn-sm" id="vdlg-preset-ollama" data-action="vision-preset" data-vp="ollama">Ollama (本机)</button>
-      <button type="button" class="btn btn-sm" id="vdlg-preset-lmstudio" data-action="vision-preset" data-vp="lmstudio">LM Studio (本机)</button>
+      <button type="button" class="btn btn-sm" id="vdlg-preset-ollama" data-action="vision-preset" data-vp="ollama">Ollama (local)</button>
+      <button type="button" class="btn btn-sm" id="vdlg-preset-lmstudio" data-action="vision-preset" data-vp="lmstudio">LM Studio (local)</button>
       <button type="button" class="btn btn-sm" id="vdlg-preset-gemini" data-action="vision-preset" data-vp="gemini">Gemini API</button>
-      <button type="button" class="btn btn-sm" id="vdlg-preset-ocr" data-action="vision-preset" data-vp="ocr">仅系统离线 OCR</button>
+      <button type="button" class="btn btn-sm" id="vdlg-preset-ocr" data-action="vision-preset" data-vp="ocr">OS offline OCR</button>
     </div>
   </div>
   <div class="field">
-    <label for="vdlg-provider" id="vdlg-provider-lbl">视觉后端</label>
+    <label for="vdlg-provider" id="vdlg-provider-lbl">Vision backend</label>
     <select class="select" id="vdlg-provider">
-      <option value="off" id="vdlg-opt-off">关闭（仅标准 ImageContent，零外发）</option>
-      <option value="gemini" id="vdlg-opt-gemini">Gemini REST API（推荐云端）</option>
-      <option value="openai" id="vdlg-opt-openai">OpenAI 兼容接口（Ollama / LM Studio / API）</option>
-      <option value="ocr" id="vdlg-opt-ocr">系统原生离线 OCR（零 API Key，仅读文字）</option>
+      <option value="off" id="vdlg-opt-off">Off (standard ImageContent only, zero outbound calls)</option>
+      <option value="gemini" id="vdlg-opt-gemini">Gemini REST API (cloud)</option>
+      <option value="openai" id="vdlg-opt-openai">OpenAI-compatible (Ollama / LM Studio / API)</option>
+      <option value="ocr" id="vdlg-opt-ocr">Built-in OS offline OCR (zero API key, text only)</option>
     </select>
   </div>
   <div id="vdlg-api-fields" hidden>
     <div class="field-row">
       <div class="field">
-        <label for="vdlg-url" id="vdlg-url-lbl">接口地址 (Base URL)</label>
+        <label for="vdlg-url" id="vdlg-url-lbl">Base URL</label>
         <input type="text" class="input mono full" id="vdlg-url" placeholder="http://127.0.0.1:11434/v1">
       </div>
       <div class="field">
-        <label for="vdlg-model" id="vdlg-model-lbl">视觉模型</label>
+        <label for="vdlg-model" id="vdlg-model-lbl">Vision model</label>
         <input type="text" class="input mono full" id="vdlg-model" placeholder="gemini-2.5-flash">
       </div>
     </div>
     <div class="field">
-      <label for="vdlg-key" id="vdlg-key-lbl">API Key（本地模型可留空）</label>
-      <input type="password" class="input mono full" id="vdlg-key" autocomplete="off" placeholder="输入 API Key...">
+      <label for="vdlg-key" id="vdlg-key-lbl">API Key (optional for local Ollama / LM Studio)</label>
+      <input type="password" class="input mono full" id="vdlg-key" autocomplete="off" placeholder="Enter API key (leave blank for local Ollama / LM Studio)">
     </div>
     <label class="check-line" id="vdlg-clear-key-wrap" hidden style="margin-bottom:10px">
       <input type="checkbox" id="vdlg-clear-key">
-      <span id="vdlg-clear-key-lbl">清除已保存的 API Key</span>
+      <span id="vdlg-clear-key-lbl">Clear saved API key</span>
     </label>
   </div>
   <label class="check-line" id="vdlg-auto-wrap" hidden style="margin-top:4px">
     <input type="checkbox" id="vdlg-auto" checked>
-    <span id="vdlg-auto-lbl">调用 files_read_image 时自动附带视觉描述 / OCR（无需模型额外传参）</span>
+    <span id="vdlg-auto-lbl">Automatically include vision description / OCR on files_read_image</span>
   </label>
   <div class="dlg-actions">
-    <button type="button" class="btn" id="vdlg-cancel" data-action="close-dialog" data-dialog="vision-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="vdlg-save" data-action="save-vision-dialog">保存并热生效</button>
+    <button type="button" class="btn" id="vdlg-cancel" data-action="close-dialog" data-dialog="vision-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="vdlg-save" data-action="save-vision-dialog">Save &amp; apply</button>
   </div>
 </dialog>
 
 <!-- Manual Popover Toast & Screen Reader Live Region -->
-<div role="region" aria-label="系统通知" class="toast-region" id="toast-region">
+<div role="region" aria-label="System notifications" class="toast-region" id="toast-region">
   <div id="toast-pop" class="toast-item" popover="manual">
     <span id="toast-msg"></span>
-    <button type="button" class="toast-close" id="toast-close-btn" aria-label="关闭通知" data-action="hide-toast">&times;</button>
+    <button type="button" class="toast-close" id="toast-close-btn" aria-label="Close notification" data-action="hide-toast">&times;</button>
   </div>
 </div>
 <div id="aria-live-fallback" class="sr-only" aria-live="polite"></div>
 
 <script nonce="__CSP_NONCE__">
+__I18N_LOCALES_JS__
 __I18N_JS__
 </script>
 <script nonce="__CSP_NONCE__">

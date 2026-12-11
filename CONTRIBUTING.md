@@ -19,10 +19,11 @@ Edit canonical submodules rather than backward-compatible facades:
 | `gateway/mcp/dispatch.py` | JSON-RPC 2.0 dispatch, `call_mcp_tool`, internal routing, and metrics |
 | `gateway/mcp/transport.py` | `MCPNotificationHub`, SSE streams, Streamable HTTP (`POST`/`GET`/`DELETE`/`OPTIONS`), OAuth challenge helpers |
 | `gateway/mcp/__init__.py` | Per-app `MCPServerRuntime` container and `build_mcp_and_oauth_routes(...)` |
-| `gateway/rest_routes.py`, `gateway/mcp_server.py` | **Thin compatibility facades only** — do not add new handler logic or new symbols here |
+| `gateway/hub/` | Modular MCP Hub (`manager.py`, `stdio_transport.py`, `http_transport.py`, `transport.py`, `oauth_client.py`, `net_guard.py`, `jobs.py`) supporting local `stdio` and remote Streamable HTTP MCP servers, OAuth 2.1 PKCE, DNS-pinned SSRF checks, SWR cache refresh, and multi-device federation |
+| `gateway/rest_routes.py`, `gateway/mcp_server.py`, `gateway/mcp_hub.py` | **Thin compatibility facades only** — do not add new handler logic or new symbols here |
 | `gateway/task_gateway.py` | ASGI `create_app(...)`, runtime config, and server startup |
 | `gateway/security.py`, `exec_policy.py`, `file_ops.py` | Auth, path/secret guards, allowlisted command policy, atomic file ops, and checkpoints |
-| `gateway/oauth_server.py`, `mcp_hub.py`, `local_ui.py` | OAuth 2.1 PKCE/DCR, `stdio` MCP Hub, and loopback `/ui` console (`gateway/ui_assets/`) |
+| `gateway/oauth_server.py`, `gateway/oauth_i18n.py`, `gateway/local_ui.py` | OAuth 2.1 PKCE/DCR, localized OAuth consent/callback pages, and loopback/opt-in LAN `/ui` console (`gateway/ui_assets/`, `gateway/ui_assets/locales/*.json`) |
 | `gateway/collab_store.py`, `memory_store.py`, `jobs_store.py` | SQLite WAL collaboration board, external memory, and async job persistence |
 
 ## Architectural Boundaries (CI-Enforced)
@@ -41,6 +42,18 @@ Edit canonical submodules rather than backward-compatible facades:
 - **Neutral framing**: Describe coordination features neutrally as multi-client / multi-agent workflows. Never bundle browser-automation scripts targeting third-party web UIs.
 - **Secret hygiene**: Never put literal token/webhook patterns (such as `ghp_` or real webhook URLs) in test files; construct synthetic test strings dynamically at runtime.
 - **Cross-OS CI safety**: Unit tests calling `exec_policy._build_rg_argv` directly must mock `gateway.exec_policy._resolve_rg_exec` because Linux unit-test runners do not install `rg`.
+
+## Adding or Improving a UI Language
+
+All `/ui` strings live as pure-data `{var}` templates in single-file JSON bundles under `gateway/ui_assets/locales/<lang>.json` (`en`, `zh`, `zh-TW`, `ja`, `es`, `ko`), which are embedded by `gateway/local_ui.py` and packaged automatically via `pyproject.toml`.
+
+- **Improve an existing language**: Edit `gateway/ui_assets/locales/<lang>.json` directly. Preserve all JSON keys, `{placeholder}` names, `modes[].id` values, CLI flags/env vars, and keep **zero em-dashes (`\u2014`)** anywhere under `gateway/ui_assets/`.
+- **Add a new language**: Copy `gateway/ui_assets/locales/en.json` to `gateway/ui_assets/locales/<lang>.json`, translate the strings, register the locale in `LANG_ORDER` / `LANG_META` / `detectBrowserLang()` (`gateway/ui_assets/i18n.js`) and the `<select data-lang-select>` options (`gateway/ui_assets/console.html`), and optionally add matching consent strings in `gateway/oauth_i18n.py`.
+- **Verify key parity & packaging**:
+
+```bash
+python -m unittest tests.test_i18n_and_packaging
+```
 
 ## Local Verification
 
