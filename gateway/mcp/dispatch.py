@@ -20,6 +20,7 @@ from .schemas import (
     _TOOL_TO_OPTIONAL_TOOLSET,
     _compact_json,
     build_effective_tool_defs,
+    compute_cached_native_schema_saved_chars,
     compute_schema_saved_chars,
     estimate_schema_tokens,
     list_effective_native_tool_defs,
@@ -161,26 +162,14 @@ def emit_tool_metrics(
         eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
         eff_mem = bool(st.get("builtin_memory_enabled", True))
         eff_dis = normalize_disabled_toolsets(st.get("disabled_toolsets"))
-        active_defs = list_effective_native_tool_defs(
+        schema_saved_chars = compute_cached_native_schema_saved_chars(
+            rt._schema_saved_cache_lock,
+            rt._schema_saved_cache,
             allow_shell=eff_shell,
             read_only=eff_ro,
             allow_desktop_handoff=eff_desktop,
             builtin_memory=eff_mem,
             disabled_toolsets=eff_dis,
-        )
-        full_defs = list_effective_native_tool_defs(
-            allow_shell=eff_shell,
-            read_only=eff_ro,
-            allow_desktop_handoff=eff_desktop,
-            builtin_memory=True,
-            disabled_toolsets=(),
-        )
-        active_native_chars, _ = estimate_schema_tokens(active_defs)
-        full_native_chars, _ = estimate_schema_tokens(full_defs)
-        schema_saved_chars = compute_schema_saved_chars(
-            full_native_count=len(full_defs),
-            full_native_chars=full_native_chars,
-            active_native_chars=active_native_chars,
         )
         try:
             rt.on_tool_result(name, out_chars, output_saved_chars, schema_saved_chars)

@@ -6,6 +6,7 @@ import asyncio
 import collections
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -22,7 +23,7 @@ from ..oauth_server import (
     _sha256_hex,
 )
 from .dispatch import SUPPORTED_MCP_VERSIONS, handle_jsonrpc_message
-from .schemas import _compact_json
+from .schemas import _compact_json, get_tool_write_lane
 
 if TYPE_CHECKING:
     from . import MCPServerRuntime
@@ -41,6 +42,98 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SERVER_ISSUED_SESSION_ID_RE = re.compile(r"^lagk_mcp_[0-9a-f]{24,32}$")
 _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 MAX_SESSION_CLIENT_NAMES = 256
+DEFAULT_MAX_CONCURRENT_WRITES = 2
+DEFAULT_WRITE_QUEUE_TIMEOUT_SEC = 30.0
+
+
+def _max_concurrent_writes() -> int:
+    raw = os.environ.get("TASK_GATEWAY_MAX_CONCURRENT_WRITES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_CONCURRENT_WRITES
+    try:
+        return max(1, min(16, int(raw)))
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_WRITES
+
+
+def _write_queue_timeout_sec() -> float:
+    raw = os.environ.get("TASK_GATEWAY_WRITE_QUEUE_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_WRITE_QUEUE_TIMEOUT_SEC
+    try:
+        val = float(raw)
+        if val != val:
+            return DEFAULT_WRITE_QUEUE_TIMEOUT_SEC
+        return max(0.1, min(120.0, val))
+    except ValueError:
+        return DEFAULT_WRITE_QUEUE_TIMEOUT_SEC
+
+
+async def _call_jsonrpc_with_write_gate(
+    rt: MCPServerRuntime,
+    request: Request,
+    payload: Any,
+    *,
+    ip: str,
+    ep_path: str,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Serialize excess concurrent workspace writes per (principal, session, lane) while reads bypass."""
+    if (
+        isinstance(payload, dict)
+        and payload.get("method") == "tools/call"
+        and isinstance(payload.get("params"), dict)
+    ):
+        tool_name = str(payload["params"].get("name") or "").strip()
+        lane = get_tool_write_lane(tool_name)
+        if lane is not None:
+            pk = rt._session_client_principal_key(request) or "anon"
+            raw_sid = (request.headers.get("mcp-session-id") or "").strip()
+            if raw_sid and _SAFE_SESSION_ID_RE.match(raw_sid):
+                scope_key = f"{pk}:sid:{raw_sid}"
+            else:
+                scope_key = f"{pk}:ip:{ip}"
+            max_w = _max_concurrent_writes()
+            timeout_s = _write_queue_timeout_sec()
+            sem = rt.get_write_semaphore(scope_key, lane, max_w)
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                rt.audit_event(
+                    ip,
+                    "POST",
+                    ep_path,
+                    429,
+                    {"reason": "write_queue_timeout", "tool": tool_name[:64], "lane": lane, "limit": max_w},
+                )
+                if "id" not in payload:
+                    return None, None, None
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id"),
+                        "error": {
+                            "code": -32002,
+                            "message": (
+                                f"Write concurrency queue timed out after {timeout_s:.1f}s "
+                                f"(max {max_w} concurrent writes per session). "
+                                "Retry sequentially or prefer files_patch."
+                            ),
+                            "data": {
+                                "tool": tool_name,
+                                "lane": lane,
+                                "max_concurrent_writes": max_w,
+                                "retryable": True,
+                            },
+                        },
+                    },
+                    None,
+                    None,
+                )
+            try:
+                return await handle_jsonrpc_message(rt, request, payload)
+            finally:
+                sem.release()
+    return await handle_jsonrpc_message(rt, request, payload)
 
 
 class MCPNotificationHub:
@@ -491,7 +584,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         neg_ver_batch: str | None = None
         try:
             for item in payload:
-                resp_obj, new_sid, neg_ver = await handle_jsonrpc_message(rt, request, item)
+                resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
+                    rt, request, item, ip=ip, ep_path=ep_path
+                )
                 if new_sid:
                     out_headers["Mcp-Session-Id"] = new_sid
                 if neg_ver:
@@ -558,7 +653,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         shutdown_event = rt.shutdown_event
 
         async def _sse_progress_stream():
-            task = asyncio.create_task(handle_jsonrpc_message(rt, request, payload))
+            task = asyncio.create_task(
+                _call_jsonrpc_with_write_gate(rt, request, payload, ip=ip, ep_path=ep_path)
+            )
             step = 0
             try:
                 while not task.done():
@@ -627,7 +724,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         )
 
     try:
-        resp_obj, new_sid, neg_ver = await handle_jsonrpc_message(rt, request, payload)
+        resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
+            rt, request, payload, ip=ip, ep_path=ep_path
+        )
     except Exception as exc:
         log.exception("Unhandled error in MCP request method=%s", method_name)
         rt.audit_event(ip, "POST", ep_path, 500, {"method": str(method_name)[:64], "error": type(exc).__name__})

@@ -53,8 +53,18 @@ MAX_OUTPUT_CHARS = 32000
 MIN_OUTPUT_CHARS = 4000
 MAX_OUTPUT_CHARS_CEILING = 80000
 MAX_EXTRA_PATH_ENTRIES = 16
+def _resolve_max_job_timeout() -> int:
+    raw = os.environ.get("TASK_GATEWAY_MAX_JOB_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(60, min(3600, int(raw)))
+        except ValueError:
+            pass
+    return 600
+
+
 MAX_SYNC_TIMEOUT = 30
-MAX_JOB_TIMEOUT = 600
+MAX_JOB_TIMEOUT = _resolve_max_job_timeout()
 MAX_CONCURRENT_JOBS = 3
 MAX_CONCURRENT_SYNC = 6
 DEFAULT_LIMIT_CONCURRENCY = 256
@@ -158,6 +168,11 @@ class RuntimeConfig:
         self._setup_required = setup_required
         self._api_token = api_token
         self._on_update = on_update
+        self._generation: int = 0
+
+    def get_generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -183,6 +198,7 @@ class RuntimeConfig:
                 "public_url": self._public_url,
                 "setup_required": self._setup_required,
                 "api_token": self._api_token,
+                "config_generation": self._generation,
             }
 
     def get_workspace_root(self) -> Path:
@@ -351,6 +367,7 @@ class RuntimeConfig:
                 or (self._builtin_memory_enabled != prev_builtin_memory)
                 or (self._disabled_toolsets != prev_disabled_toolsets)
             )
+            self._generation += 1
             snap = self.snapshot()
         if callable(self._on_update):
             self._on_update(snap)
@@ -439,11 +456,17 @@ class GatewayContext:
     auth_fails: collections.OrderedDict[str, collections.deque[float]] = field(
         default_factory=collections.OrderedDict
     )
+    oauth_auth_fails: collections.OrderedDict[str, collections.deque[float]] = field(
+        default_factory=collections.OrderedDict
+    )
     auth_recovery_last: collections.OrderedDict[str, float] = field(
         default_factory=collections.OrderedDict
     )
     global_recovery_checks: collections.deque[float] = field(default_factory=collections.deque)
     auth_lock: threading.Lock = field(default_factory=threading.Lock)
+    overview_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    _native_overview_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict, repr=False)
+    _rg_engine_cache: tuple[str, str, float, str] | None = field(default=None, repr=False)
 
     running_procs: dict[str, subprocess.Popen] = field(default_factory=dict)
     job_events: dict[str, threading.Event] = field(default_factory=dict)
@@ -697,6 +720,8 @@ class GatewayContext:
         self.flush_mcp_metrics(stop=False)
         if getattr(self, "oauth_store", None) is not None and hasattr(self.oauth_store, "flush_pending_last_seen"):
             self.oauth_store.flush_pending_last_seen()
+        if getattr(self, "collab", None) is not None and hasattr(self.collab, "flush_pending_activity"):
+            self.collab.flush_pending_activity(stop=False)
         for logger in (self.log, self.audit_logger):
             for handler in list(logger.handlers):
                 try:
@@ -710,6 +735,8 @@ class GatewayContext:
         self.flush_mcp_metrics(stop=True)
         if getattr(self, "oauth_store", None) is not None and hasattr(self.oauth_store, "close"):
             self.oauth_store.close()
+        if getattr(self, "collab", None) is not None and hasattr(self.collab, "close"):
+            self.collab.close()
         for logger in (self.log, self.audit_logger):
             for handler in list(logger.handlers):
                 try:

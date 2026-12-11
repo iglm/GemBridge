@@ -186,8 +186,7 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> JSONResponse:
                 "elapsed_s": elapsed,
             },
         )
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             get_caller_identity(request),
             "shell",
@@ -351,8 +350,7 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> JSONResponse:
         if tool in ("pytest", "python_check", "go_test", "cargo_check", "npm_test", "bun_test", "wt") or (
             tool == "git" and not _is_tool_call_readonly(tool, args)
         ):
-            await asyncio.to_thread(
-                _record_auto_activity,
+            _record_auto_activity(
                 ctx,
                 caller,
                 "wt" if tool == "wt" else "exec",
@@ -502,10 +500,12 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                 row["running_live"] = row["status"] == "running"
                 out_s_val = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
                 err_s_val = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
-                row["stdout_total_len"] = len(out_s_val)
-                row["stderr_total_len"] = len(err_s_val)
-                row["stdout_next_offset"] = len(out_s_val)
-                row["stderr_next_offset"] = len(err_s_val)
+                out_total = max(len(out_s_val), int(row.pop("stdout_total_chars", 0) or 0))
+                err_total = max(len(err_s_val), int(row.pop("stderr_total_chars", 0) or 0))
+                row["stdout_total_len"] = out_total
+                row["stderr_total_len"] = err_total
+                row["stdout_next_offset"] = out_total
+                row["stderr_next_offset"] = err_total
                 if row.get("started_at"):
                     row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
                 done = row["status"] not in ("queued", "running")
@@ -653,12 +653,26 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse
 
     full_stdout = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
     full_stderr = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
-    out_total = len(full_stdout)
-    err_total = len(full_stderr)
+    stored_out_total = int(row.pop("stdout_total_chars", 0) or 0)
+    stored_err_total = int(row.pop("stderr_total_chars", 0) or 0)
+    out_total = max(len(full_stdout), stored_out_total)
+    err_total = max(len(full_stderr), stored_err_total)
     if stdout_offset is not None:
-        row["stdout"] = full_stdout[min(stdout_offset, out_total) :]
+        if out_total <= len(full_stdout):
+            row["stdout"] = full_stdout[min(stdout_offset, out_total) :]
+        elif stdout_offset >= out_total:
+            row["stdout"] = ""
+        else:
+            delta = min(len(full_stdout), out_total - stdout_offset)
+            row["stdout"] = full_stdout[-delta:] if delta > 0 else ""
     if stderr_offset is not None:
-        row["stderr"] = full_stderr[min(stderr_offset, err_total) :]
+        if err_total <= len(full_stderr):
+            row["stderr"] = full_stderr[min(stderr_offset, err_total) :]
+        elif stderr_offset >= err_total:
+            row["stderr"] = ""
+        else:
+            delta = min(len(full_stderr), err_total - stderr_offset)
+            row["stderr"] = full_stderr[-delta:] if delta > 0 else ""
 
     tail_raw = request.query_params.get("tail_chars", "").strip()
     if tail_raw:

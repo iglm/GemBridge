@@ -527,6 +527,46 @@ async def _is_valid_bearer_async(ctx: GatewayContext, tok: str) -> bool:
     return await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok)
 
 
+def _prune_oauth_auth_locked(ctx: GatewayContext, now: float, ip: str) -> collections.deque[float] | None:
+    dq = ctx.oauth_auth_fails.get(ip)
+    if dq is not None:
+        while dq and now - dq[0] > AUTH_WINDOW_S:
+            dq.popleft()
+        if not dq:
+            ctx.oauth_auth_fails.pop(ip, None)
+            dq = None
+        else:
+            ctx.oauth_auth_fails.move_to_end(ip)
+    while len(ctx.oauth_auth_fails) > AUTH_MAX_TRACKED_IPS:
+        ctx.oauth_auth_fails.popitem(last=False)
+    return dq
+
+
+def _record_oauth_auth_failure(ctx: GatewayContext, ip: str) -> None:
+    now = time.monotonic()
+    with ctx.auth_lock:
+        dq = ctx.oauth_auth_fails.get(ip)
+        if dq is None:
+            dq = collections.deque()
+            ctx.oauth_auth_fails[ip] = dq
+        dq.append(now)
+        ctx.oauth_auth_fails.move_to_end(ip)
+        _prune_oauth_auth_locked(ctx, now, ip)
+
+
+def _is_oauth_ip_rate_limited(ctx: GatewayContext, ip: str) -> bool:
+    now = time.monotonic()
+    with ctx.auth_lock:
+        dq = _prune_oauth_auth_locked(ctx, now, ip)
+        return dq is not None and len(dq) >= AUTH_MAX_FAILS
+
+
+def _clear_auth_failures(ctx: GatewayContext, ip: str) -> None:
+    with ctx.auth_lock:
+        ctx.auth_fails.pop(ip, None)
+        ctx.auth_recovery_last.pop(ip, None)
+
+
 def _record_auth_failure(ctx: GatewayContext, ip: str) -> None:
     now = time.monotonic()
     with ctx.auth_lock:

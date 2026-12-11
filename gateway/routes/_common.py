@@ -168,7 +168,8 @@ def _record_auto_activity(
     if caller is None:
         return
     try:
-        ctx.collab.record_activity(
+        rec_fn = getattr(ctx.collab, "record_activity_async", None) or ctx.collab.record_activity
+        rec_fn(
             action=action,
             author=caller.author,
             principal_id=caller.principal_id,
@@ -208,8 +209,7 @@ async def _finalize_patch_with_verify(
     )
     act_name = "patch_multi" if isinstance(payload.get("files"), list) else "patch"
     if verify_spec is None:
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             act_name,
@@ -237,8 +237,7 @@ async def _finalize_patch_with_verify(
             200,
             {"verify_tool": verify_res["tool"], "verify_rc": 0, "elapsed_s": verify_res["elapsed_sec"]},
         )
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             act_name,
@@ -324,8 +323,7 @@ async def _finalize_patch_with_verify(
     rb_note = "rolled_back" if rolled_back else (rollback_skipped or "kept_on_disk")
     v_head = str(verify_res.get("output") or verify_res.get("stderr") or "").splitlines()[:1]
     v_snip = f" ({v_head[0][:90]})" if v_head else ""
-    await asyncio.to_thread(
-        _record_auto_activity,
+    _record_auto_activity(
         ctx,
         caller,
         act_name,

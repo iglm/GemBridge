@@ -29,6 +29,10 @@ from .context import (
     GatewayContext,
     validate_extra_path_entries,
 )
+from .runtime_extras import (
+    decode_mixed_utf8_gb18030 as _decode_mixed_utf8_gb18030,
+    trim_bounded_utf8 as _trim_bounded_utf8,
+)
 from .security import (
     ALWAYS_WRITE_PROTECTED_ROOT_FILES,
     DENIED_DIR_NAMES,
@@ -72,6 +76,12 @@ ALLOWED_ENV_KEYS = frozenset(
         "NUMBER_OF_PROCESSORS",
         "OS",
         "USERNAME",
+        "USERDOMAIN",
+        "COMPUTERNAME",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+        "PSMODULEPATH",
+        "SESSIONNAME",
         "USER",
         "LOGNAME",
         "SHELL",
@@ -2277,10 +2287,7 @@ def _kill_proc_tree(pid: int) -> None:
 def _append_bounded_bytes(buf: bytearray, chunk: bytes, max_bytes: int) -> bool:
     buf.extend(chunk)
     if len(buf) > max_bytes:
-        keep_head = max_bytes // 3
-        keep_tail = max_bytes - keep_head
-        trimmed = bytes(buf[:keep_head]) + b"\n... [output buffer truncated] ...\n" + bytes(buf[-keep_tail:])
-        buf[:] = trimmed
+        _trim_bounded_utf8(buf, max_bytes, b"\n... [output buffer truncated] ...\n")
         return True
     return False
 
@@ -2355,10 +2362,7 @@ def _run_sync_proc(
 
 
 def _decode_bytes(b: bytes) -> str:
-    try:
-        return b.decode("utf-8")
-    except UnicodeDecodeError:
-        return b.decode("gb18030", errors="replace")
+    return _decode_mixed_utf8_gb18030(b)
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool]:

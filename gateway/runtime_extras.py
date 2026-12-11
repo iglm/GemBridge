@@ -839,6 +839,37 @@ class _ManagedProcess:
             self.cond.notify_all()
 
 
+def trim_bounded_utf8(buf: bytearray, max_bytes: int, marker: bytes) -> None:
+    """Trim byte buffer in-place to ~80% of `max_bytes` on UTF-8 boundaries (amortized O(1))."""
+    if len(buf) <= max_bytes:
+        return
+    budget = max(0, max_bytes - len(marker))
+    target = max(0, int(budget * 0.80)) if budget >= 256 else budget
+    keep_head = target // 3
+    keep_tail = target - keep_head
+    while keep_head > 0 and keep_head < len(buf) and (buf[keep_head] & 0xC0) == 0x80:
+        keep_head -= 1
+    tail_start = max(keep_head, len(buf) - keep_tail)
+    while tail_start < len(buf) and (buf[tail_start] & 0xC0) == 0x80:
+        tail_start += 1
+    trimmed = bytes(buf[:keep_head]) + marker + bytes(buf[tail_start:])
+    buf[:] = trimmed
+
+
+def decode_mixed_utf8_gb18030(data: bytes) -> str:
+    """Decode strict UTF-8, falling back line-by-line to GB18030 so one OEM line never corrupts UTF-8."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        parts: list[str] = []
+        for line in data.splitlines(keepends=True):
+            try:
+                parts.append(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                parts.append(line.decode("gb18030", errors="replace"))
+        return "".join(parts)
+
+
 class PersistentProcessManager:
     """
     Bounded pool of detached long-lived/interactive subprocesses with incremental cursor reads,
@@ -914,7 +945,7 @@ class PersistentProcessManager:
         return buf, ""
 
     def _reader_worker(self, mp: _ManagedProcess, stream: Any) -> None:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="strict")
         read_fn = getattr(stream, "read1", None) or stream.read
         pending = ""
         try:
@@ -922,7 +953,12 @@ class PersistentProcessManager:
                 data = read_fn(4096)
                 if not data:
                     break
-                decoded = decoder.decode(data, final=False)
+                try:
+                    decoded = utf8_dec.decode(data, final=False)
+                except UnicodeDecodeError:
+                    buf_rem, _ = utf8_dec.getstate()
+                    utf8_dec.reset()
+                    decoded = decode_mixed_utf8_gb18030(buf_rem + data)
                 if decoded:
                     combined = pending + decoded
                     emit, pending = self._split_clixml_pending(combined)
@@ -931,7 +967,9 @@ class PersistentProcessManager:
                         if cleaned:
                             with mp.lock:
                                 mp.stage_raw_output_locked(cleaned, self._redact_fn)
-            tail = pending + decoder.decode(b"", final=True)
+            buf_rem, _ = utf8_dec.getstate()
+            tail_decoded = decode_mixed_utf8_gb18030(buf_rem) if buf_rem else ""
+            tail = pending + tail_decoded
             if tail:
                 cleaned = self._clean_fn(tail)
                 if cleaned:

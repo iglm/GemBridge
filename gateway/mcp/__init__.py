@@ -93,6 +93,10 @@ class MCPServerRuntime:
         self._issued_sessions: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._tools_cache_lock = threading.Lock()
         self._tools_list_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        self._schema_saved_cache_lock = threading.Lock()
+        self._schema_saved_cache: dict[tuple[Any, ...], int] = {}
+        self._write_sems_lock = threading.Lock()
+        self._write_sems: collections.OrderedDict[tuple[str, str], tuple[int, asyncio.Semaphore, Any]] = collections.OrderedDict()
         self._session_clients_lock = threading.Lock()
         self._session_clients: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
         self._unauth_audit_lock = threading.Lock()
@@ -107,12 +111,74 @@ class MCPServerRuntime:
             self._tools_list_cache.clear()
         return self.notify_hub.notify_tools_changed()
 
-    def on_oauth_revoke(self) -> None:
+    def get_write_semaphore(self, scope_key: str, lane: str, limit: int) -> asyncio.Semaphore:
+        """Return a per-(session, lane) bounded asyncio.Semaphore with safe idle-only LRU pruning."""
+        safe_limit = max(1, min(16, int(limit)))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        key = (str(scope_key or "default"), str(lane or "fs"))
+        with self._write_sems_lock:
+            hit = self._write_sems.get(key)
+            if hit is not None and hit[0] == safe_limit and hit[2] is loop:
+                self._write_sems.move_to_end(key)
+                return hit[1]
+            sem = asyncio.Semaphore(safe_limit)
+            self._write_sems[key] = (safe_limit, sem, loop)
+            self._write_sems.move_to_end(key)
+            if len(self._write_sems) > MAX_SESSION_CLIENT_NAMES:
+                evict_keys: list[tuple[str, str]] = []
+                excess = len(self._write_sems) - MAX_SESSION_CLIENT_NAMES
+                for k, (lim, s, _lp) in self._write_sems.items():
+                    if k == key:
+                        continue
+                    waiters = getattr(s, "_waiters", None)
+                    if getattr(s, "_value", 0) >= lim and not waiters:
+                        evict_keys.append(k)
+                        if len(evict_keys) >= excess:
+                            break
+                for k in evict_keys:
+                    self._write_sems.pop(k, None)
+            return sem
+
+    def _prune_write_sems_by_prefix(self, prefix: str) -> None:
+        with self._write_sems_lock:
+            stale = [k for k in self._write_sems if k[0].startswith(prefix)]
+            for k in stale:
+                self._write_sems.pop(k, None)
+
+    def _prune_idle_write_sems_by_sid(self, session_id: str) -> None:
+        suffix = f":sid:{session_id}"
+        with self._write_sems_lock:
+            stale = [
+                k
+                for k, (lim, s, _lp) in self._write_sems.items()
+                if k[0].endswith(suffix)
+                and getattr(s, "_value", 0) >= lim
+                and not getattr(s, "_waiters", None)
+            ]
+            for k in stale:
+                self._write_sems.pop(k, None)
+
+    def on_oauth_revoke(self, family_id: str | None = None) -> None:
+        fid = str(family_id or "").strip()
+        if fid:
+            self.notify_hub.close_family(fid)
+            p_key = f"oauth:{fid}"
+            with self._session_clients_lock:
+                stale = [k for k in self._session_clients if k[0] == p_key]
+                for k in stale:
+                    self._session_clients.pop(k, None)
+            self._prune_write_sems_by_prefix(f"{p_key}:")
+            return
         self.notify_hub.close_all()
         with self._issued_sessions_lock:
             self._issued_sessions.clear()
         with self._session_clients_lock:
             self._session_clients.clear()
+        with self._write_sems_lock:
+            self._write_sems.clear()
 
     def bind_callbacks(self) -> None:
         if self.mcp_hub is not None:
@@ -143,14 +209,22 @@ class MCPServerRuntime:
         with self._issued_sessions_lock:
             return self._issued_sessions.pop(session_id, None) is not None
 
+    @staticmethod
+    def _session_client_principal_key(request: Request) -> str:
+        ident = getattr(getattr(request, "state", None), "caller_identity", None)
+        pid = str(getattr(ident, "principal_id", "") or "")
+        if pid.startswith("oauth:") and pid != "oauth:unknown":
+            return pid
+        return extract_token_fp(request)
+
     def attach_session_client_name(self, request: Request) -> None:
         raw_sid = (request.headers.get("mcp-session-id") or "").strip()
         if not raw_sid or not _SAFE_SESSION_ID_RE.match(raw_sid):
             return
-        tfp = extract_token_fp(request)
-        if not tfp:
+        pk = self._session_client_principal_key(request)
+        if not pk:
             return
-        key = (tfp, raw_sid)
+        key = (pk, raw_sid)
         with self._session_clients_lock:
             cname = self._session_clients.get(key)
             if cname:
@@ -167,10 +241,10 @@ class MCPServerRuntime:
         raw_cname = str(cinfo.get("name") or "").strip()
         if not raw_cname or not _SAFE_CLIENT_HDR_RE.match(raw_cname) or raw_cname.lower() in RESERVED_ALIASES:
             return
-        tfp = extract_token_fp(request)
-        if not tfp:
+        pk = self._session_client_principal_key(request)
+        if not pk:
             return
-        key = (tfp, session_id)
+        key = (pk, session_id)
         with self._session_clients_lock:
             self._session_clients[key] = raw_cname
             self._session_clients.move_to_end(key)
@@ -180,11 +254,12 @@ class MCPServerRuntime:
     def forget_session_client_name(self, request: Request, session_id: str) -> None:
         if not session_id:
             return
-        tfp = extract_token_fp(request)
-        if not tfp:
+        pk = self._session_client_principal_key(request)
+        if not pk:
             return
         with self._session_clients_lock:
-            self._session_clients.pop((tfp, session_id), None)
+            self._session_clients.pop((pk, session_id), None)
+        self._prune_idle_write_sems_by_sid(session_id)
 
     def forget_session_by_id(self, session_id: str) -> None:
         if not session_id:
@@ -193,6 +268,7 @@ class MCPServerRuntime:
             stale_keys = [k for k in self._session_clients if k[1] == session_id]
             for k in stale_keys:
                 self._session_clients.pop(k, None)
+        self._prune_idle_write_sems_by_sid(session_id)
 
     async def run_check_auth(self, request: Request) -> tuple[bool, JSONResponse | None]:
         if self.check_auth_async is not None:
@@ -293,6 +369,9 @@ def build_mcp_and_oauth_routes(
     check_auth_async: Callable[[Request], Awaitable[tuple[bool, JSONResponse | None]]] | None = None,
     record_auth_failure: Callable[[str], None],
     is_ip_rate_limited: Callable[[str], bool],
+    record_oauth_auth_failure: Callable[[str], None] | None = None,
+    is_oauth_ip_rate_limited: Callable[[str], bool] | None = None,
+    clear_auth_failures: Callable[[str], None] | None = None,
     client_ip: Callable[[Request], str],
     audit_event: Callable[[str, str, str, int, dict[str, Any] | None], None],
     max_body_bytes: int,
@@ -377,6 +456,9 @@ def build_mcp_and_oauth_routes(
         api_token=api_token,
         record_auth_failure=record_auth_failure,
         is_ip_rate_limited=is_ip_rate_limited,
+        record_oauth_auth_failure=record_oauth_auth_failure,
+        is_oauth_ip_rate_limited=is_oauth_ip_rate_limited,
+        clear_auth_failures=clear_auth_failures,
         client_ip=client_ip,
         audit_event=audit_event,
         allow_shell=allow_shell,
