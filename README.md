@@ -212,6 +212,76 @@ To probe a live public HTTPS endpoint:
 python verify.py --public-url https://gembridge.example.com
 ```
 
+## 🔀 Flujos de trabajo
+
+Estos tres diagramas resumen cómo trabaja este fork de GemBridge en la casa:
+qué piezas lo componen, cómo viaja una petición desde un cliente de IA hasta
+las herramientas locales y cómo se verifica una entrega antes de darla por
+cerrada. El proyecto original es de
+[mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge); este
+fork conserva su contenido y crédito, y añade la integración de la casa.
+
+### 1. Arquitectura
+
+El cliente en la nube llega por HTTPS al endpoint MCP; GemBridge autentica,
+aplica el perfil de permisos y reparte el trabajo entre sus herramientas
+nativas, el hub de servidores MCP locales y el tablero de colaboración.
+
+```mermaid
+flowchart TD
+  Cliente["☁️ Cliente IA en la nube<br/>Gemini Web · Claude Web · Muse"]
+  Tunel["🔒 Túnel HTTPS<br/>Tailscale Funnel o cloudflared"]
+  Gateway["🌉 GemBridge<br/>/mcp · OAuth 2.1 · /v1/*"]
+  Permisos["🛡️ Perfiles de permiso<br/>power · standard · read-only"]
+  Nativas["🧰 Herramientas nativas<br/>archivos · búsqueda · parches"]
+  Hub["🧩 MCP Hub<br/>servidores stdio y remotos"]
+  Tablero["📋 Tablero de colaboración<br/>bloqueos y verificación"]
+  Repo["📁 Repositorios locales<br/>snapshots y rollback"]
+  Cliente --> Tunel --> Gateway --> Permisos
+  Permisos --> Nativas
+  Permisos --> Hub
+  Permisos --> Tablero
+  Nativas --> Repo
+  Hub --> Repo
+```
+
+### 2. Flujo de trabajo y uso
+
+El uso diario sigue siempre la misma cadena: el cliente pide, el hub enruta a
+la herramienta adecuada, la herramienta trabaja sobre el repositorio local con
+snapshot previo si va a mutar algo, y el resultado vuelve como reporte
+compacto al cliente.
+
+```mermaid
+flowchart LR
+  A["1️⃣ Cliente IA<br/>pide una tarea"] --> B["2️⃣ Hub GemBridge<br/>autentica y enruta"]
+  B --> C["3️⃣ Herramientas<br/>nativas o del hub MCP"]
+  C --> D["4️⃣ Trabajo local<br/>lectura, parche o prueba"]
+  D --> E{"¿Muta archivos?"}
+  E -->|"Sí"| F["📸 Snapshot previo<br/>diff y rollback posible"]
+  F --> G["5️⃣ Resultado<br/>compacto y redactado"]
+  E -->|"No"| G
+  G --> H["6️⃣ Reporte al cliente<br/>con evidencia del cambio"]
+```
+
+### 3. Verificación y calidad
+
+Ninguna entrega se aprueba a sí misma: un verificador distinto revisa la
+evidencia (diff, pruebas y hash de los archivos tocados), las correcciones
+vuelven al productor con motivo concreto y la CI del repositorio corre la
+suite en cada cambio para que el puente no se rompa en silencio.
+
+```mermaid
+flowchart TD
+  Prod["🛠️ Productor entrega<br/>diff + pruebas + riesgos"] --> Evid["🔐 Evidencia y hash<br/>archivos y reporte releídos"]
+  Evid --> Verif["🧑‍⚖️ Verificador distinto<br/>contrasta contra la fuente"]
+  Verif --> Dict{"¿Aprueba?"}
+  Dict -->|"No"| Corr["↩️ Corrección concreta<br/>vuelve al productor"]
+  Corr --> Prod
+  Dict -->|"Sí"| Cierre["✅ Cierre registrado<br/>con evidencia citada"]
+  CI["🤖 CI en GitHub Actions<br/>suite rápida y E2E"] -.->|"respalda"| Evid
+```
+
 ## License
 
 [MIT](https://github.com/iglm/GemBridge/blob/main/LICENSE)
