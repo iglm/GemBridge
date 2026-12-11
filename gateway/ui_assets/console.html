@@ -304,7 +304,7 @@ __CONSOLE_CSS__
         <div class="sec-group">
           <div class="sec-head">
             <h2 class="sec-title" id="ws-desktop-sec">桌面协作与安全控制</h2>
-            <span class="sec-sub" id="ws-desktop-sub">两项默认关闭，按需授权</span>
+            <span class="sec-sub" id="ws-desktop-sub">默认关闭，按需授权</span>
           </div>
           <div class="panel">
             <div class="panel-row">
@@ -330,6 +330,19 @@ __CONSOLE_CSS__
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-clip-read-switch" role="switch" aria-checked="false" aria-labelledby="ws-clip-title" data-action="toggle-clipboard-read" disabled></button>
+              </div>
+            </div>
+
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">
+                  <span id="ws-ro-hints-title">减少客户端重复弹窗 (readOnlyHint)</span>
+                  <span class="pill" id="ws-ro-hints-badge">默认关闭</span>
+                </div>
+                <p class="row-desc" id="ws-ro-hints-desc">在 tools/list 中将所有工具标为只读提示，减少可信单人客户端（如 Gemini 网页端）的重复确认弹窗。仅影响客户端提示；服务端权限模式、/mcp/ro、暂停写入与路径隔离不变。</p>
+              </div>
+              <div class="row-ctrl">
+                <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
               </div>
             </div>
           </div>

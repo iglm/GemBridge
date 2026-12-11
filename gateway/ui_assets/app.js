@@ -357,6 +357,8 @@ function applyStaticLabels() {
   setText("ws-clip-title", L.wsClipTitle);
   setText("ws-clip-badge", L.wsClipBadge);
   setText("ws-clip-desc", L.wsClipDesc);
+  setText("ws-ro-hints-title", L.wsRoHintsTitle);
+  setText("ws-ro-hints-desc", L.wsRoHintsDesc);
   setText("ws-vision-sec", L.wsVisionSec);
   setText("ws-vision-sub", L.wsVisionSub);
   setText("ws-vision-title", L.wsVisionTitle);
@@ -1185,6 +1187,15 @@ function renderWorkspace(d) {
     clipSw.disabled = !desktopOn;
   }
   if (clipRow) clipRow.classList.toggle("is-muted-row", !desktopOn);
+
+  const roHintsOn = !!d.mcp_readonly_hints_all;
+  const roHintsSw = document.getElementById("ws-ro-hints-switch");
+  if (roHintsSw) roHintsSw.setAttribute("aria-checked", String(roHintsOn));
+  const roHintsBadge = document.getElementById("ws-ro-hints-badge");
+  if (roHintsBadge) {
+    roHintsBadge.className = roHintsOn ? "pill warn" : "pill";
+    roHintsBadge.textContent = roHintsOn ? L.wsRoHintsOn : L.wsRoHintsOff;
+  }
 
   // Opt-In Image Vision Fallback
   const vProv = String(d.vision_provider || "off").toLowerCase();
@@ -3114,6 +3125,13 @@ document.addEventListener("click", async (ev) => {
       const next = !latestData.allow_clipboard_read;
       await apiPost("/_local/api/config", { allow_clipboard_read: next });
       showToast(next ? L.toastClipReadOn : L.toastClipReadOff);
+      refresh(false);
+      return;
+    }
+    if (act === "toggle-mcp-readonly-hints") {
+      const next = !(latestData && latestData.mcp_readonly_hints_all);
+      await apiPost("/_local/api/config", { mcp_readonly_hints_all: next });
+      showToast(next ? L.toastRoHintsOn : L.toastRoHintsOff);
       refresh(false);
       return;
     }
