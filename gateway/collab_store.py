@@ -95,7 +95,12 @@ UNTRUSTED_COLLAB_NOTE = (
 )
 
 _SAFE_THREAD_RE = re.compile(
-    r"^[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff._\-:/]{1,64}$"
+    r"^[A-Za-z0-9"
+    r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"
+    r"\u3040-\u309f\u30a0-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uac00-\ud7a3"
+    r"._\-:]{1,64}$"
 )
 
 
@@ -438,13 +443,14 @@ class CollabStore:
                 raise ValueError(f"Refused to store redacted/sensitive secret in '{field_name}'")
 
     def _normalize_thread_id(self, thread_id: str | None, *, default: str = "default") -> str:
-        raw = str(thread_id or "").strip()
+        raw_in = str(thread_id or "")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_in):
+            raise ValueError("thread_id must not contain control characters")
+        raw = raw_in.strip()
         if not raw:
             return default
-        if any(ch in raw for ch in ("\x00", "\r", "\n")):
-            raise ValueError("thread_id must not contain control characters")
         self._guard_secret(raw, "thread_id")
-        if len(raw) > MAX_THREAD_ID_CHARS or not _SAFE_THREAD_RE.match(raw):
+        if ".." in raw or len(raw) > MAX_THREAD_ID_CHARS or not _SAFE_THREAD_RE.match(raw):
             raise ValueError(
                 f"Invalid thread_id {raw!r}: must be 1..{MAX_THREAD_ID_CHARS} safe chars"
             )

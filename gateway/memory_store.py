@@ -67,8 +67,8 @@ _QUERY_SEGMENT_RE = re.compile(
 _PATH_OR_SYMBOL_RE = re.compile(r"[/\\:@=+*#.\-]")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SAFE_PROJECT_RE = re.compile(
-    r"^[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]"
-    r"[A-Za-z0-9._\-\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af ]{0,79}$"
+    r"^[A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7a3]"
+    r"[A-Za-z0-9._\-\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7a3]{0,79}$"
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+")
 
@@ -132,7 +132,7 @@ def normalize_scope(raw_scope: str | None, allow_empty: bool = False) -> str:
         return "" if allow_empty else "global"
     if not isinstance(raw_scope, str):
         raise ValueError("scope must be a string")
-    if any(ch in raw_scope for ch in ("\x00", "\r", "\n")):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_scope):
         raise ValueError("scope must not contain control characters")
 
     s = raw_scope.strip()
@@ -157,6 +157,8 @@ def normalize_scope(raw_scope: str | None, allow_empty: bool = False) -> str:
             if allow_empty:
                 return ""
             raise ValueError("scope cannot be 'project:all' or 'project:*'")
+        if "/" in s or "\\" in s:
+            raise ValueError(f"Invalid project scope name: {raw_scope!r}")
 
     if _WIN_DRIVE_RE.match(s):
         raise ValueError(f"Drive paths are not valid memory scopes: {raw_scope!r}")
@@ -198,7 +200,7 @@ def normalize_scope(raw_scope: str | None, allow_empty: bool = False) -> str:
         raise ValueError(f"Invalid scope name: {raw_scope!r}")
     if top_low == "global" and not had_project_prefix and len(parts) == 1:
         return "global"
-    if not _SAFE_PROJECT_RE.match(top_dir):
+    if ".." in top_dir or not _SAFE_PROJECT_RE.match(top_dir):
         raise ValueError(f"Invalid project scope name: {top_dir!r}")
     return f"project:{top_dir}"
 

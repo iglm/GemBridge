@@ -82,13 +82,12 @@ class TestUiJsSyntaxAndSecurity(unittest.TestCase):
         self.assertEqual(data["project"]["version"], gateway.__version__)
 
     def test_zero_em_dashes_in_ui_assets(self) -> None:
-        files = sorted(UI_ASSETS_DIR.iterdir())
+        files = sorted(p for p in UI_ASSETS_DIR.rglob("*") if p.is_file())
         self.assertGreaterEqual(len(files), 4)
         for f in files:
-            if not f.is_file():
-                continue
             text = f.read_text(encoding="utf-8")
-            self.assertNotIn("\u2014", text, f"Unexpected em-dash found in {f.name}")
+            rel = f.relative_to(UI_ASSETS_DIR).as_posix()
+            self.assertNotIn("\u2014", text, f"Unexpected em-dash found in {rel}")
 
     def test_rendered_ui_csp_nonce_and_ui_csrf(self) -> None:
         app = _build_minimal_ui_app()

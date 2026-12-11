@@ -43,13 +43,16 @@ from starlette.routing import Route
 try:
     from gateway import __version__ as _PKG_VERSION
     from gateway import config as _cfg
+    from gateway.oauth_i18n import render_hub_oauth_callback_html
 except Exception:
     try:
         from . import __version__ as _PKG_VERSION  # type: ignore[no-redef]
         from . import config as _cfg  # type: ignore[no-redef]
+        from .oauth_i18n import render_hub_oauth_callback_html  # type: ignore[no-redef]
     except Exception:
         _PKG_VERSION = "0.11.1"
         _cfg = None  # type: ignore[assignment]
+        render_hub_oauth_callback_html = None  # type: ignore[assignment]
 
 UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.1")
 
@@ -466,7 +469,7 @@ class UiAccessGuard:
                     return None, peer_str, mode
             if allow_csrf:
                 if not self.validate_origin(request, mode, validated_host):
-                    return JSONResponse({"ok": False, "error": "Invalid local origin"}, status_code=403, headers=_NO_STORE), peer_str, mode
+                    return JSONResponse({"ok": False, "error": "Invalid local origin", "error_code": "csrf_invalid"}, status_code=403, headers=_NO_STORE), peer_str, mode
                 got = (
                     request.headers.get("x-gembridge-ui-csrf")
                     or request.headers.get("x-gembridge-csrf")
@@ -474,13 +477,13 @@ class UiAccessGuard:
                 ).strip()
                 if got and hmac.compare_digest(got, self.process_csrf):
                     return None, peer_str, mode
-            return JSONResponse({"ok": False, "error": "Invalid UI CSRF token"}, status_code=403, headers=_NO_STORE), peer_str, mode
+            return JSONResponse({"ok": False, "error": "Invalid UI CSRF token", "error_code": "csrf_invalid"}, status_code=403, headers=_NO_STORE), peer_str, mode
 
         # Non-loopback LAN peer: authenticate session FIRST (401), then Origin + per-session CSRF (403).
         sess = self.get_valid_session(request)
         if sess is None:
             resp = JSONResponse(
-                {"ok": False, "error": "Authentication required", "auth_required": True},
+                {"ok": False, "error": "Authentication required", "error_code": "auth_required", "auth_required": True},
                 status_code=401,
                 headers=_NO_STORE,
             )
@@ -491,7 +494,7 @@ class UiAccessGuard:
             return None, peer_str, mode
         if allow_csrf:
             if not self.validate_origin(request, mode, validated_host):
-                return JSONResponse({"ok": False, "error": "Invalid UI origin"}, status_code=403, headers=_NO_STORE), peer_str, mode
+                return JSONResponse({"ok": False, "error": "Invalid UI origin", "error_code": "csrf_invalid"}, status_code=403, headers=_NO_STORE), peer_str, mode
             got = (
                 request.headers.get("x-gembridge-ui-csrf")
                 or request.headers.get("x-gembridge-csrf")
@@ -499,7 +502,7 @@ class UiAccessGuard:
             ).strip()
             if got and hmac.compare_digest(got, sess.csrf):
                 return None, peer_str, mode
-        return JSONResponse({"ok": False, "error": "Invalid UI CSRF token"}, status_code=403, headers=_NO_STORE), peer_str, mode
+        return JSONResponse({"ok": False, "error": "Invalid UI CSRF token", "error_code": "csrf_invalid"}, status_code=403, headers=_NO_STORE), peer_str, mode
 
 
 def is_strict_local_request(request: Request, bind_port: int) -> bool:
@@ -536,29 +539,78 @@ def _is_valid_local_origin(request: Request, bind_port: int) -> bool:
     return any(referer.startswith(o + "/") or referer == o for o in allowed_origins)
 
 
+def _load_locale_dir_from_path(locales_dir: Path) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not locales_dir.is_dir():
+        return out
+    for p in sorted(locales_dir.glob("*.json")):
+        if not p.is_file():
+            continue
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            out[p.stem] = parsed
+    return out
+
+
+def _load_locale_dir_from_resources() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        locales_res = importlib.resources.files("gateway").joinpath("ui_assets", "locales")
+        if not locales_res.is_dir():
+            return out
+        entries = sorted(locales_res.iterdir(), key=lambda x: getattr(x, "name", ""))
+        for entry in entries:
+            name = getattr(entry, "name", "")
+            if not name.endswith(".json") or not entry.is_file():
+                continue
+            parsed = json.loads(entry.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                out[name[:-5]] = parsed
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return {}
+    return out
+
+
+def _serialize_locales_js(locales: dict[str, Any]) -> str:
+    """Serialize UI locale dict to a safe inline JS statement immune to </script> breakout."""
+    raw_json = json.dumps(locales, ensure_ascii=False, separators=(",", ":"))
+    safe_json = (
+        raw_json.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+    return f"const I18N_LOCALES = {safe_json};"
+
+
 @functools.lru_cache(maxsize=1)
-def _load_ui_assets() -> tuple[str, str, str, str]:
-    """Load modular UI assets from adjacent ui_assets/ first, falling back to importlib.resources."""
+def _load_ui_assets() -> tuple[str, str, str, str, dict[str, dict[str, Any]]]:
+    """Load modular UI assets & locales/*.json from adjacent ui_assets/ first, falling back to importlib.resources."""
     names = ("console.html", "console.css", "i18n.js", "app.js")
     local_dir = Path(__file__).resolve().parent / "ui_assets"
     if (local_dir / "console.html").is_file():
-        return tuple(
-            (local_dir / n).read_text(encoding="utf-8") for n in names
-        )  # type: ignore[return-value]
+        texts = tuple((local_dir / n).read_text(encoding="utf-8") for n in names)
+        locales = _load_locale_dir_from_path(local_dir / "locales")
+        if not locales:
+            locales = _load_locale_dir_from_resources()
+        return (*texts, locales)  # type: ignore[return-value]
     pkg_dir = importlib.resources.files("gateway").joinpath("ui_assets")
-    return tuple(
-        pkg_dir.joinpath(n).read_text(encoding="utf-8") for n in names
-    )  # type: ignore[return-value]
+    texts = tuple(pkg_dir.joinpath(n).read_text(encoding="utf-8") for n in names)
+    locales = _load_locale_dir_from_resources()
+    return (*texts, locales)  # type: ignore[return-value]
 
 
 @functools.lru_cache(maxsize=1)
 def _get_assembled_template() -> str:
-    """Assemble static HTML/CSS/JS shell once, keeping only per-render CSRF & CSP nonce placeholders."""
-    html_tmpl, css_text, i18n_js, app_js = _load_ui_assets()
+    """Assemble static HTML/CSS/JS shell once, keeping only per-render CSRF, auth hidden attr & CSP nonce placeholders."""
+    html_tmpl, css_text, i18n_js, app_js, locales = _load_ui_assets()
     short_ver = "v" + UI_DEFAULT_VERSION.split("-", 1)[0]
+    locales_js = _serialize_locales_js(locales)
     return (
         html_tmpl
         .replace("__CONSOLE_CSS__", css_text)
+        .replace("__I18N_LOCALES_JS__", locales_js)
         .replace("__I18N_JS__", i18n_js)
         .replace("__APP_JS__", app_js)
         .replace("__SHORT_VERSION__", short_ver)
@@ -575,8 +627,10 @@ def _render_dashboard_html(
 ) -> str:
     """Render single-HTML console with active CSRF token, auth boot state, and per-render script CSP nonce."""
     nonce = csp_nonce if csp_nonce is not None else secrets.token_urlsafe(16)
+    app_shell_hidden = " hidden" if auth_required else ""
     return (
         _get_assembled_template()
+        .replace("__APP_SHELL_HIDDEN_ATTR__", app_shell_hidden)
         .replace("__UI_CSRF_JSON__", json.dumps(ui_csrf))
         .replace("__UI_AUTH_REQUIRED_JSON__", json.dumps(bool(auth_required)))
         .replace("__UI_ACCESS_MODE_JSON__", json.dumps("lan" if access_mode == "lan" else "loopback"))
@@ -673,7 +727,7 @@ async def _read_json_object(
         try:
             if int(cl_hdr) > max_bytes:
                 return None, JSONResponse(
-                    {"ok": False, "error": f"Request body exceeds {max_bytes} bytes"},
+                    {"ok": False, "error": f"Request body exceeds {max_bytes} bytes", "error_code": "body_invalid"},
                     status_code=413,
                     headers=_NO_STORE,
                 )
@@ -686,7 +740,7 @@ async def _read_json_object(
             continue
         if len(buf) + len(chunk) > max_bytes:
             return None, JSONResponse(
-                {"ok": False, "error": f"Request body exceeds {max_bytes} bytes"},
+                {"ok": False, "error": f"Request body exceeds {max_bytes} bytes", "error_code": "body_invalid"},
                 status_code=413,
                 headers=_NO_STORE,
             )
@@ -697,9 +751,9 @@ async def _read_json_object(
     try:
         obj = json.loads(buf.decode("utf-8"))
     except Exception:
-        return None, JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_NO_STORE)
+        return None, JSONResponse({"ok": False, "error": "Invalid JSON body", "error_code": "body_invalid"}, status_code=400, headers=_NO_STORE)
     if not isinstance(obj, dict):
-        return None, JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400, headers=_NO_STORE)
+        return None, JSONResponse({"ok": False, "error": "JSON body must be an object", "error_code": "body_invalid"}, status_code=400, headers=_NO_STORE)
     return obj, None
 
 
@@ -828,7 +882,7 @@ def build_local_ui_routes(
             return Response(status_code=404)
         mode, peer_str, validated_host = cls
         if not ui_guard.validate_origin(request, mode, validated_host):
-            return JSONResponse({"ok": False, "error": "Invalid UI origin"}, status_code=403, headers=_NO_STORE)
+            return JSONResponse({"ok": False, "error": "Invalid UI origin", "error_code": "csrf_invalid"}, status_code=403, headers=_NO_STORE)
         body, err = await _read_json_object(request, max_bytes=_MAX_LOGIN_JSON_BYTES)
         if err is not None:
             return err
@@ -839,7 +893,11 @@ def build_local_ui_routes(
         if limited:
             audit_event(peer_str, "POST", "/_local/api/auth/login", 429, {"reason": "ui_auth_rate_limited"})
             return JSONResponse(
-                {"ok": False, "error": "Too many failed login attempts. Try again later."},
+                {
+                    "ok": False,
+                    "error": "Too many failed login attempts. Try again later.",
+                    "error_code": "rate_limited",
+                },
                 status_code=429,
                 headers={**_NO_STORE, "Retry-After": str(retry_after)},
             )
@@ -851,6 +909,7 @@ def build_local_ui_routes(
                 {
                     "ok": False,
                     "error": "LAN UI login unavailable until TASK_GATEWAY_TOKEN is configured on the host.",
+                    "error_code": "setup_required",
                 },
                 status_code=503,
                 headers=_NO_STORE,
@@ -862,7 +921,7 @@ def build_local_ui_routes(
             ui_guard.record_login_failure(peer_str)
             audit_event(peer_str, "POST", "/_local/api/auth/login", 401, {"reason": "invalid_token"})
             return JSONResponse(
-                {"ok": False, "error": "Invalid access token"},
+                {"ok": False, "error": "Invalid access token", "error_code": "invalid_token"},
                 status_code=401,
                 headers=_NO_STORE,
             )
@@ -1288,17 +1347,25 @@ def build_local_ui_routes(
         except Exception as exc:
             status_code, msg = 502, f"OAuth callback error ({type(exc).__name__})."
         audit_event(peer_str, "GET", "/_local/oauth/callback", status_code, {"ok": status_code == 200})
-        body = (
-            "<!doctype html><html><meta charset='utf-8'><title>GemBridge MCP OAuth</title>"
-            "<body style='font-family:system-ui,sans-serif;padding:2rem;max-width:520px;margin:auto;color:#111'>"
-            f"<h2>{html.escape(msg)}</h2></body></html>"
-        )
+        if callable(render_hub_oauth_callback_html):
+            body = render_hub_oauth_callback_html(
+                status_code,
+                msg,
+                accept_language=request.headers.get("accept-language"),
+            )
+        else:
+            body = (
+                "<!doctype html><html><meta charset='utf-8'><title>GemBridge MCP OAuth</title>"
+                "<body style='font-family:system-ui,sans-serif;padding:2rem;max-width:520px;margin:auto;color:#111'>"
+                f"<h2>{html.escape(msg)}</h2></body></html>"
+            )
         return HTMLResponse(
             body,
             status_code=status_code,
             headers={
                 "Cache-Control": "no-store",
                 "Pragma": "no-cache",
+                "Vary": "Accept-Language",
                 "X-Frame-Options": "DENY",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",

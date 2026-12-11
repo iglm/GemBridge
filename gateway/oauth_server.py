@@ -43,6 +43,16 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from .oauth_i18n import (
+    HTML_LANG_ATTR,
+    OAUTH_LANG_LABELS,
+    SUPPORTED_OAUTH_LANGS,
+    get_oauth_consent_strings,
+    localize_alias_error,
+    render_rich_html,
+    resolve_oauth_lang,
+)
+
 def _default_refresh_grace_s() -> float:
     raw = os.environ.get("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip()
     if raw:
@@ -81,7 +91,21 @@ RESERVED_ALIASES = frozenset(
         "coordinator",
     }
 )
-_CLIENT_ALIAS_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,32}$")
+_UNICODE_WORD_CHARS = (
+    r"A-Za-z0-9"
+    r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"
+    r"\u3040-\u309f\u30a0-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uac00-\ud7a3"
+)
+_CLIENT_ALIAS_RE = re.compile(rf"^[{_UNICODE_WORD_CHARS}._\-]{{1,32}}$")
+_SLUG_STRIP_RE = re.compile(
+    r"[^a-z0-9"
+    r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"
+    r"\u3040-\u309f\u30a0-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uac00-\ud7a3]+"
+)
 _LAST_SEEN_TOUCH_INTERVAL_S = 60.0
 _ACCESS_TOKEN_CACHE_TTL_S = 300.0
 _MAX_ACCESS_TOKEN_CACHE = 256
@@ -287,11 +311,13 @@ def validate_client_alias(raw: str) -> str:
     """Validate optional client alias (1..32 safe chars, excluding reserved identities)."""
     if not isinstance(raw, str):
         raise ValueError("Client alias must be a string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Client alias must not contain control characters.")
     s = raw.strip()
     if not s:
         return ""
-    if len(s) > 32 or not _CLIENT_ALIAS_RE.match(s):
-        raise ValueError("Client alias must be 1-32 characters (letters, digits, CJK, '.', '_', '-').")
+    if ".." in s or len(s) > 32 or not _CLIENT_ALIAS_RE.match(s):
+        raise ValueError("Client alias must be 1-32 characters (letters, digits, CJK/Kana/Hangul, '.', '_', '-').")
     if s.lower() in RESERVED_ALIASES:
         raise ValueError(f"Client alias '{s}' is reserved and cannot be used.")
     return s
@@ -299,7 +325,7 @@ def validate_client_alias(raw: str) -> str:
 
 def _slugify_client_name(client_name: str) -> str:
     raw = (client_name or "").strip().lower()
-    slug = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", raw).strip("-")
+    slug = _SLUG_STRIP_RE.sub("-", raw).strip("-")
     if not slug:
         return "client"
     slug = slug[:24].rstrip("-")
@@ -1865,6 +1891,7 @@ def _consent_headers() -> dict[str, str]:
     return {
         "Cache-Control": "no-store",
         "Pragma": "no-cache",
+        "Vary": "Accept-Language",
         "X-Frame-Options": "DENY",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
     }
@@ -1902,6 +1929,18 @@ def build_auth_server_metadata(base_url: str) -> dict[str, Any]:
     }
 
 
+_SWITCHER_PARAM_KEYS: tuple[str, ...] = (
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "code_challenge",
+    "code_challenge_method",
+    "state",
+    "scope",
+    "resource",
+)
+
+
 def _render_consent_html(
     *,
     client_name: str,
@@ -1915,13 +1954,44 @@ def _render_consent_html(
     allow_desktop_handoff: bool = False,
     bind_port: int = 8787,
     tool_count: int | None = None,
+    lang: str = "en",
 ) -> str:
+    eff_lang = resolve_oauth_lang(lang, None)
+    html_lang = HTML_LANG_ATTR[eff_lang]
+    s = get_oauth_consent_strings(eff_lang)
+
+    hidden_out = dict(hidden_fields)
+    hidden_out["lang"] = eff_lang
     hidden_html = "\n".join(
         f'<input type="hidden" name="{html.escape(k, quote=True)}" value="{html.escape(v, quote=True)}">'
-        for k, v in hidden_fields.items()
+        for k, v in hidden_out.items()
     )
     err_html = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
     ui_url = f"http://127.0.0.1:{int(bind_port)}/ui"
+
+    base_link_params = [
+        (k, str(hidden_fields[k]))
+        for k in _SWITCHER_PARAM_KEYS
+        if k in hidden_fields and str(hidden_fields[k]) != ""
+    ]
+    lang_links: list[str] = []
+    for code in SUPPORTED_OAUTH_LANGS:
+        href = "/oauth/authorize?" + urlencode(base_link_params + [("lang", code)])
+        label = OAUTH_LANG_LABELS[code]
+        if code == eff_lang:
+            lang_links.append(
+                f'<a class="lang-link active" aria-current="true" href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+            )
+        else:
+            lang_links.append(
+                f'<a class="lang-link" href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+            )
+    lang_bar_html = (
+        f'<nav class="lang-bar" aria-label="{html.escape(s["lang_nav_aria"], quote=True)}">'
+        + "".join(lang_links)
+        + "</nav>"
+    )
+
     if tool_count is None:
         from .mcp_server import list_effective_tool_names
 
@@ -1935,44 +2005,56 @@ def _render_consent_html(
     else:
         tool_cnt = int(tool_count)
     if read_only:
-        profile_badge = f'<span class="badge warn">Read-only · {tool_cnt} tools</span>'
+        badge_text = s["badge_readonly"].replace("{count}", str(tool_cnt))
+        profile_badge = f'<span class="badge warn">{html.escape(badge_text)}</span>'
         scope_bullets = (
-            "<li><strong>Read-Only Audit Mode (TASK_GATEWAY_READ_ONLY=1):</strong> browse, glob, search, outline, read code &amp; inspect images strictly inside the workspace</li>"
-            "<li>Run read-only dev inspections (git status/diff/log, rg, local loopback GET probes)</li>"
-            "<li>Zero file writes, zero shell execution, zero desktop GUI control, and automatic .env/.git isolation</li>"
+            f"<li><strong>{html.escape(s['scope_ro_1_strong'])}</strong> {html.escape(s['scope_ro_1_rest'])}</li>"
+            f"<li>{html.escape(s['scope_ro_2'])}</li>"
+            f"<li>{html.escape(s['scope_ro_3'])}</li>"
         )
     else:
-        profile_badge = (
-            f'<span class="badge">Power · {tool_cnt} tools</span>'
-            if allow_shell
-            else f'<span class="badge">Standard · {tool_cnt} tools</span>'
-        )
+        badge_key = "badge_power" if allow_shell else "badge_standard"
+        badge_text = s[badge_key].replace("{count}", str(tool_cnt))
+        profile_badge = f'<span class="badge">{html.escape(badge_text)}</span>'
         shell_bullet = (
-            '<li class="warn-li"><strong>Power Mode enabled (TASK_GATEWAY_ALLOW_SHELL=1):</strong> '
-            "workspace-jailed shell commands (sync &lt;=30s, async jobs &lt;=600s) and persistent processes with clean env, secret redaction &amp; automatic file snapshots</li>"
+            f'<li class="warn-li"><strong>{html.escape(s["scope_shell_on_strong"])}</strong> '
+            f"{html.escape(s['scope_shell_on_rest'])}</li>"
             if allow_shell
-            else "<li>No arbitrary shell and automatic .env/.git isolation</li>"
+            else f"<li>{html.escape(s['scope_shell_off'])}</li>"
         )
         desktop_bullet = (
-            '<li class="warn-li"><strong>Desktop Handoff enabled (TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1):</strong> '
-            "open http(s) URLs or non-executable workspace files locally, show OS notifications, and clipboard handoff</li>"
+            f'<li class="warn-li"><strong>{html.escape(s["scope_desktop_on_strong"])}</strong> '
+            f"{html.escape(s['scope_desktop_on_rest'])}</li>"
             if allow_desktop_handoff
-            else ("" if allow_shell else "<li>Zero desktop GUI control</li>")
+            else ("" if allow_shell else f"<li>{html.escape(s['scope_desktop_off'])}</li>")
         )
         scope_bullets = (
-            "<li>Read, glob, search, outline, inspect images, patch, write, move, and delete files strictly inside the configured workspace</li>"
-            "<li>Run allowlisted dev tools (git, tests, build checks, worktrees), live async jobs &amp; loopback HTTP probes</li>"
+            f"<li>{html.escape(s['scope_rw_1'])}</li>"
+            f"<li>{html.escape(s['scope_rw_2'])}</li>"
             + shell_bullet
             + desktop_bullet
         )
+
+    ws_display = s["workspace_fallback"] if workspace_root == "configured-workspace" else workspace_root
+    token_label_html = render_rich_html(s["token_label"], {"code_fmt": "<code>XXXX-XXXX</code>"})
+    ui_link_html = f'<a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a>'
+    token_hint_html = render_rich_html(
+        s["token_hint"],
+        {
+            "ui_link": ui_link_html,
+            "pair_cmd": "<code>gembridge pair</code>",
+            "token_cmd": "<code>gembridge token</code>",
+        },
+    )
+
     return f"""<!DOCTYPE html>
-<html lang="en" translate="no">
+<html lang="{html.escape(html_lang, quote=True)}" translate="no">
 <head>
 <meta charset="utf-8">
 <meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Authorize GemBridge MCP Access</title>
+<title>{html.escape(s["page_title"])}</title>
 <style>
   :root {{
     --bg: #fafafa;
@@ -2045,7 +2127,33 @@ def _render_consent_html(
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 6px;
+    margin-bottom: 10px;
+  }}
+  .lang-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 0 0 12px;
+  }}
+  .lang-link {{
+    font-size: 0.72rem;
+    line-height: 1.25;
+    padding: 3px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--subtle);
+    color: var(--text-2);
+    text-decoration: none;
+  }}
+  .lang-link:hover {{
+    border-color: var(--border-strong);
+    color: var(--text);
+  }}
+  .lang-link.active {{
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
   }}
   .brand {{
     display: inline-flex;
@@ -2199,12 +2307,13 @@ def _render_consent_html(
       <div class="brand"><span class="mark">G</span> GemBridge</div>
       {profile_badge}
     </div>
-    <h1>Authorize Remote MCP Access</h1>
-    <p class="sub">Approve this client to connect to your local GemBridge gateway.</p>
+    {lang_bar_html}
+    <h1>{html.escape(s["heading"])}</h1>
+    <p class="sub">{html.escape(s["subtitle"])}</p>
     <div class="meta">
-      <div class="meta-row"><span class="k">Client</span><span class="v">{html.escape(client_name)}</span></div>
-      <div class="meta-row"><span class="k">Callback</span><span class="v">{html.escape(redirect_host)}</span></div>
-      <div class="meta-row"><span class="k">Workspace</span><span class="v">{html.escape(workspace_root)}</span></div>
+      <div class="meta-row"><span class="k">{html.escape(s["meta_client"])}</span><span class="v">{html.escape(client_name)}</span></div>
+      <div class="meta-row"><span class="k">{html.escape(s["meta_callback"])}</span><span class="v">{html.escape(redirect_host)}</span></div>
+      <div class="meta-row"><span class="k">{html.escape(s["meta_workspace"])}</span><span class="v">{html.escape(ws_display)}</span></div>
     </div>
     <ul>
       {scope_bullets}
@@ -2212,15 +2321,15 @@ def _render_consent_html(
     {err_html}
     <form method="post" action="/oauth/authorize">
       {hidden_html}
-      <label for="gateway_token">One-time Pairing Code (<code>XXXX-XXXX</code>) or Gateway Token</label>
-      <p class="hint">Need a code? Open <a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a> to generate a 2-minute pairing code (or copy token), or run <code>gembridge pair</code> / <code>gembridge token</code>.</p>
-      <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="One-time Pairing Code (XXXX-XXXX) or Gateway Token">
-      <label for="client_alias">Client Label (optional)</label>
-      <p class="hint">Label this browser or client for audit logs and collaboration (1-32 chars). Leave blank to inherit a pairing label or auto-name.</p>
-      <input id="client_alias" name="client_alias" type="text" maxlength="32" autocomplete="off" value="{html.escape(client_alias, quote=True)}" placeholder="e.g. web-architect">
+      <label for="gateway_token">{token_label_html}</label>
+      <p class="hint">{token_hint_html}</p>
+      <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="{html.escape(s['token_placeholder'], quote=True)}">
+      <label for="client_alias">{html.escape(s["alias_label"])}</label>
+      <p class="hint">{html.escape(s["alias_hint"])}</p>
+      <input id="client_alias" name="client_alias" type="text" maxlength="32" autocomplete="off" value="{html.escape(client_alias, quote=True)}" placeholder="{html.escape(s['alias_placeholder'], quote=True)}">
       <div class="row">
-        <button type="submit" name="approve" value="1" class="approve">Approve Access</button>
-        <button type="submit" name="deny" value="1" class="deny" formnovalidate>Deny</button>
+        <button type="submit" name="approve" value="1" class="approve">{html.escape(s["btn_approve"])}</button>
+        <button type="submit" name="deny" value="1" class="deny" formnovalidate>{html.escape(s["btn_deny"])}</button>
       </div>
     </form>
   </div>
@@ -2425,6 +2534,7 @@ def build_oauth_routes(
             csrf_resource,
             executor=control_executor,
         )
+        lang = resolve_oauth_lang(qp.get("lang"), request.headers.get("accept-language"))
         hidden = {
             "csrf": csrf,
             "response_type": "code",
@@ -2435,6 +2545,7 @@ def build_oauth_routes(
             "state": qp.get("state", ""),
             "scope": qp.get("scope", "mcp:tools") or "mcp:tools",
             "resource": norm_resource,
+            "lang": lang,
         }
         rhost = _redirect_display_host(qp["redirect_uri"])
         st = _effective_consent_state(_runtime_state(), norm_resource)
@@ -2448,6 +2559,7 @@ def build_oauth_routes(
             allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
             bind_port=bind_port,
             tool_count=_consent_tool_count(st),
+            lang=lang,
         )
         audit_event(ip, "GET", "/oauth/authorize", 200, {"client_id": client["client_id"], "redirect_host": rhost})
         return HTMLResponse(page, status_code=200, headers=_consent_headers())
@@ -2471,6 +2583,11 @@ def build_oauth_routes(
         redirect_uri = form["redirect_uri"]
         state = form.get("state", "")
         raw_alias = form.get("client_alias", "")
+        lang = resolve_oauth_lang(
+            form.get("lang") or request.query_params.get("lang"),
+            request.headers.get("accept-language"),
+        )
+        consent_strings = get_oauth_consent_strings(lang)
         rhost = _redirect_display_host(redirect_uri)
         st = _effective_consent_state(_runtime_state(), norm_resource)
 
@@ -2504,19 +2621,21 @@ def build_oauth_routes(
                 "state": state,
                 "scope": form.get("scope", "mcp:tools") or "mcp:tools",
                 "resource": norm_resource,
+                "lang": lang,
             }
             page = _render_consent_html(
                 client_name=client["client_name"],
                 redirect_host=rhost,
                 workspace_root=_workspace_display_label(st["workspace_root"]),
                 hidden_fields=hidden,
-                error_msg="Authorization session was expired or refreshed. Enter a fresh Pairing Code or TASK_GATEWAY_TOKEN and click Approve Access again.",
+                error_msg=consent_strings["err_csrf_expired"],
                 client_alias=raw_alias.strip()[:32],
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
                 bind_port=bind_port,
                 tool_count=_consent_tool_count(st),
+                lang=lang,
             )
             return HTMLResponse(page, status_code=400, headers=_consent_headers())
 
@@ -2555,19 +2674,21 @@ def build_oauth_routes(
                 "state": state,
                 "scope": form.get("scope", "mcp:tools") or "mcp:tools",
                 "resource": norm_resource,
+                "lang": lang,
             }
             page = _render_consent_html(
                 client_name=client["client_name"],
                 redirect_host=rhost,
                 workspace_root=_workspace_display_label(st["workspace_root"]),
                 hidden_fields=hidden,
-                error_msg=str(exc),
+                error_msg=localize_alias_error(lang, raw_alias, exc),
                 client_alias=raw_alias.strip()[:32],
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
                 bind_port=bind_port,
                 tool_count=_consent_tool_count(st),
+                lang=lang,
             )
             return HTMLResponse(page, status_code=400, headers=_consent_headers())
 
@@ -2605,19 +2726,21 @@ def build_oauth_routes(
                 "state": state,
                 "scope": form.get("scope", "mcp:tools") or "mcp:tools",
                 "resource": norm_resource,
+                "lang": lang,
             }
             page = _render_consent_html(
                 client_name=client["client_name"],
                 redirect_host=rhost,
                 workspace_root=_workspace_display_label(st["workspace_root"]),
                 hidden_fields=hidden,
-                error_msg="Invalid Pairing Code or TASK_GATEWAY_TOKEN. Generate a fresh 2-minute code in /ui (or run `gembridge pair`), or paste your 64-hex token.",
+                error_msg=consent_strings["err_invalid_token"],
                 client_alias=clean_form_alias,
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
                 bind_port=bind_port,
                 tool_count=_consent_tool_count(st),
+                lang=lang,
             )
             return HTMLResponse(page, status_code=401, headers=_consent_headers())
 
