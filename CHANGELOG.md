@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-11
+
+### Added
+- **Zero-Config SWR Cached-Tools Refresh in MCP Hub (`gateway/mcp_hub.py`, `gateway/mcp_discovery.py`, `docs/CACHED-TOOLS-REFRESH.md`, inspired by [#28](https://github.com/mingzi206-gh/GemBridge/pull/28))**:
+  - Automatic Stale-While-Revalidate (SWR) tool cache refresh across three zero-config triggers: local executable/script `mtime` drift (`cached_tools_source_mtime`), 24h background TTL expiration (`TASK_GATEWAY_HUB_CACHE_TTL_SEC`, `0` disables), and opportunistic debounced `tools/list` reconcile on first live `call_tool` start.
+  - Preserves per-server opt-in `refresh_cached_tools_on_start` escape hatch (including `/_local/api/mcp_hub/{name}/toggle` pass-through), atomic replacement with rollback on persistence errors, zero-churn equality check (no `_tools_generation` bump or notification when tools are unchanged), and summary diagnostics (`cached_tool_count`, `live_tool_count`, `cached_tools_updated_at`, `cached_tools_age_sec`, `cached_tools_stale`, `last_live_tools_at`).
+- **Declarative Write-Concurrency Gate & Non-Blocking Async Activity Writer (`gateway/mcp/schemas.py`, `gateway/mcp/transport.py`, `gateway/collab_store.py`, closes [#26](https://github.com/mingzi206-gh/GemBridge/issues/26), inspired by [#27](https://github.com/mingzi206-gh/GemBridge/pull/27))**:
+  - Declared `ToolSpec.write_lane="fs"` in `TOOL_REGISTRY` covering `files_patch`, `files_write`, `files_move`, `files_delete`, and `office_write`, paired with a concise anti-fan-out hint on `files_write` within the schema token budget gate.
+  - Per-`(principal, session, lane)` bounded write gate (`TASK_GATEWAY_MAX_CONCURRENT_WRITES`, default `2`; `TASK_GATEWAY_WRITE_QUEUE_TIMEOUT`, default `30s`) across single, batch, and SSE-progress `tools/call` paths, returning retryable JSON-RPC `-32002` (notification-safe when `"id"` is absent) while read tools bypass completely.
+  - Single-writer batched `CollabStore.record_activity_async()` with O(1) idle-check read-your-writes flush and deterministic teardown in `GatewayContext`, removing SQLite write-lock contention from hot write paths.
+- **Full Windows Unit-Test Gate in CI (`.github/workflows/ci.yml`)**: Enabled `python -m unittest discover -s tests -v` on `windows-latest` alongside existing Linux/macOS/Windows E2E checks (158 unit tests + 40 E2E checks).
+
+### Fixed
+- **Auth, Session Isolation & Instance-Scoped Caches (inspired by [#30](https://github.com/mingzi206-gh/GemBridge/pull/30))**:
+  - Dual-bucket auth rate limiting (`auth_fails` vs `oauth_auth_fails`) prevents stale `/mcp` Bearer/refresh retry storms from locking out interactive `/oauth/authorize` while preserving strict 429 pairing-code brute-force protection and clearing prior `/mcp` IP lockouts on genuine user consent.
+  - Scoped OAuth revocation (`on_oauth_revoke(family_id)`) closes only the revoked family's SSE streams, session client entries, and write semaphores instead of kicking all connected clients; added configurable `TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC` (default `30s`) and JSON `null`-to-empty coercion on `/oauth/token`.
+  - Moved `/_local/api/overview` native schema metrics and 30s `rg` detection caches onto `GatewayContext` keyed by `RuntimeConfig.get_generation()` + `office_ops` capability flags, moved schema-savings caching onto `MCPServerRuntime`, and reused `oauth_summary["grants"]` to eliminate duplicate SQLite queries.
+- **Streaming, Lossless Patching, Windows & UI Hardening (inspired by [#30](https://github.com/mingzi206-gh/GemBridge/pull/30))**:
+  - Unified UTF-8-boundary-safe `trim_bounded_utf8` and line-by-line mixed UTF-8/GB18030 decoding in `gateway/runtime_extras.py`; enforced strict UTF-8 -> GB18030 decode on `files_patch` to prevent lossy corruption of undecodable files; preserved declared `destructiveHint` in non-readonly mode.
+  - Added monotonic `stdout_total_chars` / `stderr_total_chars` job offsets past 32 KB, cancellable `job_semaphore` wait on shutdown, and configurable `TASK_GATEWAY_MAX_JOB_TIMEOUT_SEC`.
+  - Added 64-bit `ctypes` `argtypes`/`restype` and `STILL_ACTIVE` check in `task_gateway_ctl._pid_alive`, `Stop-ScheduledTask` and PowerShell single-quote escaping in `service.py`, active-config verification for `tailscale funnel status`, WinRT OCR timeout fallback (`gateway/vision_bridge.py`), and UI polling mutex/backoff, modal toasts, and `toolsets` diff tracking.
+
 ## [0.10.0] - 2026-12-10
 
 ### Added
