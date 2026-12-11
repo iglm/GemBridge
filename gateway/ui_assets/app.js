@@ -470,6 +470,8 @@ function applyStaticLabels() {
   setText("ha-tab-form", L.haTabForm);
   setText("ha-tab-json", L.haTabJson);
   setText("ha-name-lbl", L.haNameLbl);
+  const haNameEl = document.getElementById("ha-name");
+  if (haNameEl && L.haNamePh) haNameEl.placeholder = L.haNamePh;
   setText("ha-trans-lbl", L.haTransLbl);
   setText("ha-trans-stdio", L.haTransStdio);
   setText("ha-trans-http", L.haTransHttp);
@@ -485,6 +487,8 @@ function applyStaticLabels() {
   setText("ha-url-hint", L.haUrlRedactedHint);
   setText("ha-allow-priv-http-lbl", L.haAllowPrivHttpLbl);
   setText("ha-headers-lbl", L.haHeadersLbl);
+  const haHdrEl = document.getElementById("ha-headers");
+  if (haHdrEl && L.haHeadersPh) haHdrEl.placeholder = L.haHeadersPh;
   setText("ha-clear-headers-lbl", L.haClearHeadersLbl);
   setText("ha-http-oauth-hint", L.haHttpOAuthHint);
   setText("ha-edit-oauth-lbl", L.haEditOAuthLbl);
