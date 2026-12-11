@@ -36,7 +36,7 @@ Even when a cloud client has no native Windows/desktop app and runs inside an is
 
 It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a local web control console (loopback-only by default, with opt-in token-authenticated LAN/Tailscale mode for headless Linux) for managing workspaces, permissions, checkpoints, one-time pairing codes, and both local `stdio` and remote Streamable HTTP MCP servers.
 
-![GemBridge 20s Demo: uvx launch, live mode switch, MCP Hub, automatic checkpoint diff and rollback](https://raw.githubusercontent.com/iglm/GemBridge/main/assets/demo.gif)
+![GemBridge Demo: 6-language /ui, 2-min OAuth pairing code, live permission hot-switch, unified Local + Remote HTTP MCP Hub, and snapshot diff rollback](https://raw.githubusercontent.com/iglm/GemBridge/main/assets/demo.gif)
 
 ## What it does
 
