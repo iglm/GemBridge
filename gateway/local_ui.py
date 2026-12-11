@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import functools
 import hashlib
 import hmac
+import html
 import importlib.resources
 import inspect
 import ipaddress
@@ -616,21 +617,37 @@ def _prepare_raw_hub_upsert_payload(
     if not isinstance(parsed, dict):
         raise ValueError("JSON payload must be an object")
 
-    if isinstance(parsed.get("mcpServers"), dict) or isinstance(parsed.get("servers"), dict):
+    if (
+        isinstance(parsed.get("mcpServers"), dict)
+        or isinstance(parsed.get("servers"), dict)
+        or isinstance(parsed.get("mcp_servers"), dict)
+    ):
         return parsed, True
 
-    # Single server object {name, command, ...}
-    if isinstance(parsed.get("command"), str) or isinstance(parsed.get("name"), str):
+    # Single server object {name, command/url, ...}
+    if (
+        isinstance(parsed.get("command"), str)
+        or any(isinstance(parsed.get(k), str) and parsed.get(k).strip() for k in ("url", "serverUrl", "httpUrl"))
+        or isinstance(parsed.get("name"), str)
+    ):
         single = dict(parsed)
         single.setdefault("preserve_existing_env", False)
+        single.setdefault("preserve_existing_headers", False)
         if req_mode in ("direct", "catalog") and "mode" not in single:
             single["mode"] = req_mode
         if isinstance(req_ro, bool) and "read_only" not in single:
             single["read_only"] = req_ro
         return single, False
 
-    # Bare map of server entries: {"memory": {"command": "npx", ...}}
-    if any(isinstance(v, dict) and isinstance(v.get("command"), str) for v in parsed.values()):
+    # Bare map of server entries: {"memory": {"command": "npx", ...}} or {"monid": {"url": "https://..."}}
+    if any(
+        isinstance(v, dict)
+        and (
+            isinstance(v.get("command"), str)
+            or any(isinstance(v.get(k), str) and v.get(k).strip() for k in ("url", "serverUrl", "httpUrl"))
+        )
+        for v in parsed.values()
+    ):
         return {"mcpServers": parsed}, True
 
     return parsed, False
@@ -719,6 +736,9 @@ def build_local_ui_routes(
     hub_refresh: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     hub_delete: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     hub_batch: Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+    hub_oauth_start: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+    hub_oauth_clear: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+    hub_oauth_callback: Callable[[str, str, str, str, str], Awaitable[tuple[int, str]] | tuple[int, str]] | None = None,
     ui_allow_lan: bool = False,
     ui_allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
     ui_allowed_hosts: tuple[str, ...] = (),
@@ -1168,7 +1188,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_refresh, name)
         except ValueError as exc:
-            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/refresh", 400, {"name": name, "error": str(exc)})
+            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/refresh", 400, {"name": name, "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/refresh", resp.status_code, {"name": name})
@@ -1186,7 +1206,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_delete, name)
         except ValueError as exc:
-            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/delete", 400, {"name": name, "error": str(exc)})
+            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/delete", 400, {"name": name, "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/delete", resp.status_code, {"name": name})
@@ -1205,14 +1225,89 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_batch, payload)
         except ValueError as exc:
-            audit_event(peer_str, "POST", "/_local/api/hub/batch", 400, {"action": str(payload.get("action", ""))[:40], "error": str(exc)})
+            audit_event(peer_str, "POST", "/_local/api/hub/batch", 400, {"action": str(payload.get("action", ""))[:40], "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         audit_event(peer_str, "POST", "/_local/api/hub/batch", resp.status_code, {"action": str(payload.get("action", ""))[:40]})
         return resp
 
+    async def handle_hub_oauth_start(request: Request) -> Response:
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
+        if blocked is not None:
+            return blocked
+        if hub_oauth_start is None:
+            return _not_configured("hub_oauth_start")
+        name = (request.path_params.get("name") or "").strip()
+        if not name:
+            return JSONResponse({"ok": False, "error": "Missing server name"}, status_code=400, headers=_NO_STORE)
+        try:
+            res = await _invoke_cb(hub_oauth_start, name)
+        except ValueError as exc:
+            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/oauth/start", 400, {"name": name, "error": type(exc).__name__})
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
+        resp = _result_response(res, default_error_status=400)
+        audit_event(peer_str, "POST", f"/_local/api/hub/{name}/oauth/start", resp.status_code, {"name": name})
+        return resp
+
+    async def handle_hub_oauth_clear(request: Request) -> Response:
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
+        if blocked is not None:
+            return blocked
+        if hub_oauth_clear is None:
+            return _not_configured("hub_oauth_clear")
+        name = (request.path_params.get("name") or "").strip()
+        if not name:
+            return JSONResponse({"ok": False, "error": "Missing server name"}, status_code=400, headers=_NO_STORE)
+        try:
+            res = await _invoke_cb(hub_oauth_clear, name)
+        except ValueError as exc:
+            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/oauth/clear", 400, {"name": name, "error": type(exc).__name__})
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
+        resp = _result_response(res, default_error_status=404)
+        audit_event(peer_str, "POST", f"/_local/api/hub/{name}/oauth/clear", resp.status_code, {"name": name})
+        return resp
+
+    async def handle_hub_oauth_callback(request: Request) -> Response:
+        # Must pass proxy-header 404 kill-switch, loopback/CIDR, and exact bind_port Host check.
+        # Authenticated via 192-bit single-use PKCE `state` (external IdP redirects omit SameSite=Strict cookies).
+        cls = ui_guard.classify_request(request)
+        if cls is None:
+            return Response(status_code=404)
+        _mode, peer_str, _validated_host = cls
+        if hub_oauth_callback is None:
+            return _not_configured("hub_oauth_callback")
+        qp = request.query_params
+        state = str(qp.get("state") or "").strip()
+        code = str(qp.get("code") or "").strip()
+        err = str(qp.get("error") or "").strip()
+        err_desc = str(qp.get("error_description") or "").strip()
+        iss = str(qp.get("iss") or "").strip()
+        try:
+            res = await _invoke_cb(hub_oauth_callback, state, code, err, err_desc, iss)
+            status_code, msg = int(res[0]), str(res[1])
+        except Exception as exc:
+            status_code, msg = 502, f"OAuth callback error ({type(exc).__name__})."
+        audit_event(peer_str, "GET", "/_local/oauth/callback", status_code, {"ok": status_code == 200})
+        body = (
+            "<!doctype html><html><meta charset='utf-8'><title>GemBridge MCP OAuth</title>"
+            "<body style='font-family:system-ui,sans-serif;padding:2rem;max-width:520px;margin:auto;color:#111'>"
+            f"<h2>{html.escape(msg)}</h2></body></html>"
+        )
+        return HTMLResponse(
+            body,
+            status_code=status_code,
+            headers={
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            },
+        )
+
     return [
         Route("/ui", handle_ui, methods=["GET"]),
+        Route("/_local/oauth/callback", handle_hub_oauth_callback, methods=["GET"]),
         Route("/_local/api/auth/login", handle_auth_login, methods=["POST"]),
         Route("/_local/api/auth/logout", handle_auth_logout, methods=["POST"]),
         Route("/_local/api/overview", handle_overview, methods=["GET"]),
@@ -1234,4 +1329,6 @@ def build_local_ui_routes(
         Route("/_local/api/hub/{name}/toggle", handle_hub_toggle, methods=["POST"]),
         Route("/_local/api/hub/{name}/refresh", handle_hub_refresh, methods=["POST"]),
         Route("/_local/api/hub/{name}/delete", handle_hub_delete, methods=["POST"]),
+        Route("/_local/api/hub/{name}/oauth/start", handle_hub_oauth_start, methods=["POST"]),
+        Route("/_local/api/hub/{name}/oauth/clear", handle_hub_oauth_clear, methods=["POST"]),
     ]

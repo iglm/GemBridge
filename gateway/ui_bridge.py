@@ -475,8 +475,22 @@ async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[st
 async def _ui_hub_upsert(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     upsert_async = getattr(ctx.mcp_hub, "upsert_from_json_async", None)
     if callable(upsert_async):
-        return await upsert_async(payload)
-    return ctx.mcp_hub.upsert_from_json(payload)
+        res = await upsert_async(payload)
+    else:
+        res = ctx.mcp_hub.upsert_from_json(payload)
+    srv_list = (
+        res.get("servers")
+        if isinstance(res.get("servers"), list)
+        else ([res["server"]] if isinstance(res.get("server"), dict) else [])
+    )
+    enabled_names = [str(s["name"]) for s in srv_list if isinstance(s, dict) and s.get("enabled") and s.get("name")]
+    probe_many = getattr(ctx.mcp_hub, "probe_servers", None)
+    if enabled_names and callable(probe_many):
+        try:
+            asyncio.create_task(probe_many(enabled_names, concurrency=4))
+        except RuntimeError:
+            pass
+    return res
 
 
 async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -526,6 +540,51 @@ async def _ui_hub_delete(ctx: GatewayContext, name: str) -> dict[str, Any]:
         return await ctx.mcp_hub.delete_server(name)
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
+
+
+async def _ui_hub_oauth_start(ctx: GatewayContext, name: str) -> dict[str, Any]:
+    try:
+        return await ctx.mcp_hub.start_http_oauth(name)
+    except KeyError as exc:
+        return {"ok": False, "error": ctx.redact(str(exc)), "status_code": 404}
+    except ValueError as exc:
+        return {"ok": False, "error": ctx.redact(str(exc)), "status_code": 400}
+    except Exception as exc:
+        raw_err = f"{type(exc).__name__}: {str(exc)[:240]}"
+        redact_hub = getattr(ctx.mcp_hub, "_redact_text", None)
+        collect_sec = getattr(ctx.mcp_hub, "_collect_secret_values", None)
+        if callable(redact_hub) and callable(collect_sec):
+            try:
+                raw_err = redact_hub(raw_err, collect_sec(name))
+            except Exception:
+                pass
+        return {"ok": False, "error": ctx.redact(raw_err), "status_code": 502}
+
+
+async def _ui_hub_oauth_clear(ctx: GatewayContext, name: str) -> dict[str, Any]:
+    try:
+        return await ctx.mcp_hub.clear_http_oauth(name)
+    except KeyError as exc:
+        return {"ok": False, "error": ctx.redact(str(exc)), "status_code": 404}
+    except ValueError as exc:
+        return {"ok": False, "error": ctx.redact(str(exc)), "status_code": 400}
+
+
+async def _ui_hub_oauth_callback(
+    ctx: GatewayContext,
+    state: str,
+    code: str,
+    error: str,
+    error_description: str,
+    iss: str,
+) -> tuple[int, str]:
+    return await ctx.mcp_hub.complete_http_oauth_callback(
+        state,
+        code=code,
+        error=error,
+        error_description=error_description,
+        iss=iss,
+    )
 
 
 def _detect_overview_search_engine_cached(ctx: GatewayContext, ws_str: str) -> str:
@@ -981,6 +1040,11 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         hub_refresh=lambda name: _ui_hub_refresh(ctx, name),
         hub_delete=lambda name: _ui_hub_delete(ctx, name),
         hub_batch=lambda payload: _ui_hub_batch(ctx, payload),
+        hub_oauth_start=lambda name: _ui_hub_oauth_start(ctx, name),
+        hub_oauth_clear=lambda name: _ui_hub_oauth_clear(ctx, name),
+        hub_oauth_callback=lambda state, code, error, error_desc, iss: _ui_hub_oauth_callback(
+            ctx, state, code, error, error_desc, iss
+        ),
         ui_allow_lan=ctx.ui_allow_lan,
         ui_allowed_cidrs=ctx.ui_allowed_cidrs,
         ui_allowed_hosts=ctx.ui_allowed_hosts,

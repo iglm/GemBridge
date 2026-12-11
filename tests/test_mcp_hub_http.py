@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import secrets
 import socket
 import tempfile
@@ -17,7 +19,7 @@ import urllib.parse
 
 import uvicorn
 
-from gateway import mcp_discovery, mcp_hub, task_gateway
+from gateway import local_ui, mcp_discovery, mcp_hub, task_gateway
 from gateway.hub import http_transport, net_guard, oauth_client
 
 
@@ -924,6 +926,354 @@ class TestMcpHttpSecurityAndTransport(unittest.TestCase):
                 srv_b.should_exit = True
                 th_a.join(timeout=5.0)
                 th_b.join(timeout=5.0)
+
+    def test_prepare_raw_hub_upsert_payload_http_variants(self) -> None:
+        # 1. Single HTTP server with serverUrl + preserve_existing_headers
+        p1, multi1 = local_ui._prepare_raw_hub_upsert_payload(
+            '{"name":"peer_a","serverUrl":"https://a.example.com/mcp","preserve_existing_headers":false}',
+            req_mode="catalog",
+            req_ro=True,
+        )
+        self.assertFalse(multi1)
+        self.assertEqual(p1["name"], "peer_a")
+        self.assertEqual(p1["mode"], "catalog")
+        self.assertTrue(p1["read_only"])
+        self.assertFalse(p1["preserve_existing_headers"])
+
+        # 2. mcp_servers snake_case wrapper
+        p2, multi2 = local_ui._prepare_raw_hub_upsert_payload(
+            '{"mcp_servers":{"remote1":{"url":"https://b.example.com/mcp"}}}',
+            req_mode="catalog",
+        )
+        self.assertTrue(multi2)
+        self.assertIn("mcp_servers", p2)
+
+        # 3. Bare multi-server map with httpUrl and url (including JSONC comment + trailing comma)
+        p3, multi3 = local_ui._prepare_raw_hub_upsert_payload(
+            '{\n  // peer map\n  "p1": {"url": "https://p1.example.com/mcp"},\n  "p2": {"httpUrl": "https://p2.example.com/mcp"},\n}',
+            req_mode="direct",
+        )
+        self.assertTrue(multi3)
+        self.assertIn("mcpServers", p3)
+        self.assertEqual(set(p3["mcpServers"].keys()), {"p1", "p2"})
+
+    def test_local_ui_hub_oauth_routes_callback_security_and_lan_auth(self) -> None:
+        async def _asgi_call(
+            app: object,
+            method: str,
+            path: str,
+            payload: dict | None = None,
+            *,
+            client_ip: str = "127.0.0.1",
+            host: str = "127.0.0.1:18821",
+            port: int = 18821,
+            headers: dict[str, str] | None = None,
+            cookie: str = "",
+        ) -> tuple[int, dict[str, str], list[str], bytes]:
+            raw_body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            req_hdrs: list[tuple[bytes, bytes]] = [(b"host", host.encode("latin-1"))]
+            if payload is not None:
+                req_hdrs.append((b"content-type", b"application/json"))
+                req_hdrs.append((b"content-length", str(len(raw_body)).encode("ascii")))
+            if cookie:
+                req_hdrs.append((b"cookie", cookie.encode("latin-1")))
+            for k, v in (headers or {}).items():
+                req_hdrs.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+            p_only, qs_s = (path.split("?", 1) + [""])[:2]
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": method.upper(),
+                "scheme": "http",
+                "path": p_only,
+                "raw_path": p_only.encode("ascii"),
+                "query_string": qs_s.encode("ascii"),
+                "headers": req_hdrs,
+                "client": (client_ip, 51234),
+                "server": ("127.0.0.1", port),
+            }
+            sent = False
+
+            async def _receive() -> dict:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": raw_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            status = 500
+            hdr_map: dict[str, str] = {}
+            set_cookies: list[str] = []
+            chunks: list[bytes] = []
+
+            async def _send(msg: dict) -> None:
+                nonlocal status
+                if msg["type"] == "http.response.start":
+                    status = int(msg["status"])
+                    for hk, hv in msg.get("headers") or []:
+                        k_s = hk.decode("latin-1").lower()
+                        v_s = hv.decode("latin-1")
+                        hdr_map[k_s] = v_s
+                        if k_s == "set-cookie":
+                            set_cookies.append(v_s)
+                elif msg["type"] == "http.response.body":
+                    chunks.append(bytes(msg.get("body") or b""))
+
+            await app(scope, _receive, _send)  # type: ignore[misc]
+            return status, hdr_map, set_cookies, b"".join(chunks)
+
+        oauth_tok = "oa_ui_" + secrets.token_hex(12)
+        mock_state = _MockMcpState(required_bearer=oauth_tok)
+        mock_srv, mock_port = _start_mock_server(mock_state)
+        mock_base = f"http://127.0.0.1:{mock_port}"
+        try:
+            with tempfile.TemporaryDirectory(prefix="gb_ui_oauth_") as td:
+                root = Path(td).resolve()
+                home = root / "home"
+                ws = root / "ws"
+                home.mkdir()
+                ws.mkdir()
+                api_tok = "ui_tok_" + secrets.token_hex(16)
+                port = 18821
+                app = task_gateway.create_app(
+                    home_dir=home,
+                    env_overrides={
+                        "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                        "TASK_GATEWAY_TOKEN": api_tok,
+                        "TASK_GATEWAY_PORT": str(port),
+                        "TASK_GATEWAY_HOST": "0.0.0.0",
+                        "TASK_GATEWAY_UI_ALLOW_LAN": "1",
+                        "TASK_GATEWAY_SECURITY_PROFILE": "power",
+                        "TASK_GATEWAY_ALLOW_SHELL": "1",
+                        "TASK_GATEWAY_READ_ONLY": "0",
+                    },
+                )
+                ctx = app.state.ctx
+                try:
+                    ctx.mcp_hub.upsert_server(
+                        "oauth_srv",
+                        transport="http",
+                        url=f"{mock_base}/mcp",
+                        mode="catalog",
+                        enabled=True,
+                    )
+                    ctx.mcp_hub.upsert_server(
+                        "stdio_srv",
+                        transport="stdio",
+                        command="python",
+                        args=["-c", "pass"],
+                        enabled=False,
+                    )
+                    bad_sec = "super_secret_" + secrets.token_hex(6)
+                    ctx.mcp_hub.upsert_server(
+                        "bad_oauth",
+                        transport="http",
+                        url=f"{mock_base}/mcp-unreachable-oauth",
+                        headers={"X-Secret": bad_sec},
+                        enabled=True,
+                    )
+
+                    async def _run_ui_checks() -> None:
+                        # Fetch /ui over loopback to obtain CSRF token
+                        st_ui, _, _, body_ui = await _asgi_call(app, "GET", "/ui", host=f"127.0.0.1:{port}", port=port)
+                        self.assertEqual(st_ui, 200)
+                        m_csrf = re.search(r'const\s+UI_CSRF\s*=\s*("[^"]*")', body_ui.decode("utf-8"))
+                        assert m_csrf is not None
+                        csrf = json.loads(m_csrf.group(1))
+                        local_hdrs = {
+                            "origin": f"http://127.0.0.1:{port}",
+                            "x-gembridge-ui-csrf": csrf,
+                        }
+
+                        # 1. Missing CSRF -> 403
+                        st_no_csrf, _, _, _ = await _asgi_call(
+                            app, "POST", "/_local/api/hub/oauth_srv/oauth/start", {}, host=f"127.0.0.1:{port}", port=port
+                        )
+                        self.assertEqual(st_no_csrf, 403)
+
+                        # 2. Unknown server -> 404; stdio server -> 400
+                        st_404, _, _, _ = await _asgi_call(
+                            app, "POST", "/_local/api/hub/missing_srv/oauth/start", {},
+                            host=f"127.0.0.1:{port}", port=port, headers=local_hdrs,
+                        )
+                        self.assertEqual(st_404, 404)
+                        st_400, _, _, _ = await _asgi_call(
+                            app, "POST", "/_local/api/hub/stdio_srv/oauth/start", {},
+                            host=f"127.0.0.1:{port}", port=port, headers=local_hdrs,
+                        )
+                        self.assertEqual(st_400, 400)
+
+                        # 3. Start OAuth on valid HTTP server -> 200 with gateway /_local/oauth/callback redirect_uri
+                        st_start, _, _, body_start = await _asgi_call(
+                            app, "POST", "/_local/api/hub/oauth_srv/oauth/start", {},
+                            host=f"127.0.0.1:{port}", port=port, headers=local_hdrs,
+                        )
+                        self.assertEqual(st_start, 200, body_start)
+                        start_obj = json.loads(body_start.decode("utf-8"))
+                        self.assertTrue(start_obj["ok"])
+                        auth_url = start_obj["authorize_url"]
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query)
+                        self.assertEqual(qs["redirect_uri"][0], f"http://127.0.0.1:{port}/_local/oauth/callback")
+                        state_tok = qs["state"][0]
+
+                        # 4. Proxy-header kill switch on /_local/oauth/callback -> 404 (even from loopback!)
+                        st_px, _, _, _ = await _asgi_call(
+                            app,
+                            "GET",
+                            f"/_local/oauth/callback?state={state_tok}&code=good_code&iss={urllib.parse.quote(mock_base, safe='')}",
+                            host=f"127.0.0.1:{port}",
+                            port=port,
+                            headers={"x-forwarded-for": "1.2.3.4"},
+                        )
+                        self.assertEqual(st_px, 404)
+
+                        # 5. Wrong Host port on /_local/oauth/callback -> 404
+                        st_host, _, _, _ = await _asgi_call(
+                            app,
+                            "GET",
+                            f"/_local/oauth/callback?state={state_tok}&code=good_code",
+                            host="127.0.0.1:9999",
+                            port=port,
+                        )
+                        self.assertEqual(st_host, 404)
+
+                        # 6. Unknown state -> 400
+                        st_bad_st, _, _, _ = await _asgi_call(
+                            app,
+                            "GET",
+                            "/_local/oauth/callback?state=bogus_state&code=good_code",
+                            host=f"127.0.0.1:{port}",
+                            port=port,
+                        )
+                        self.assertEqual(st_bad_st, 400)
+
+                        # 7. Valid top-level redirect callback (NO cookie, NO CSRF header) -> 200 HTML + token saved!
+                        st_cb, cb_hdrs, _, cb_body = await _asgi_call(
+                            app,
+                            "GET",
+                            f"/_local/oauth/callback?state={state_tok}&code=good_code&iss={urllib.parse.quote(mock_base, safe='')}",
+                            host=f"127.0.0.1:{port}",
+                            port=port,
+                        )
+                        self.assertEqual(st_cb, 200, cb_body)
+                        self.assertIn("no-store", cb_hdrs.get("cache-control", ""))
+                        self.assertEqual(cb_hdrs.get("x-frame-options", ""), "DENY")
+                        self.assertEqual(cb_hdrs.get("x-content-type-options", ""), "nosniff")
+                        self.assertIn("GemBridge MCP authorization succeeded", cb_body.decode("utf-8"))
+                        self.assertTrue(ctx.mcp_hub._oauth_store.has_token("oauth_srv"))
+
+                        # 8. Replaying same single-use state -> 400
+                        st_replay, _, _, _ = await _asgi_call(
+                            app,
+                            "GET",
+                            f"/_local/oauth/callback?state={state_tok}&code=good_code&iss={urllib.parse.quote(mock_base, safe='')}",
+                            host=f"127.0.0.1:{port}",
+                            port=port,
+                        )
+                        self.assertEqual(st_replay, 400)
+
+                        # 9. LAN UI auth check on /_local/api/hub/{name}/oauth/clear:
+                        # Unauthenticated LAN client -> 401
+                        st_lan_unauth, _, _, _ = await _asgi_call(
+                            app,
+                            "POST",
+                            "/_local/api/hub/oauth_srv/oauth/clear",
+                            {},
+                            client_ip="192.168.1.44",
+                            host=f"192.168.1.10:{port}",
+                            port=port,
+                            headers={"origin": f"http://192.168.1.10:{port}", "x-gembridge-ui-csrf": csrf},
+                        )
+                        self.assertEqual(st_lan_unauth, 401)
+                        self.assertTrue(ctx.mcp_hub._oauth_store.has_token("oauth_srv"))
+
+                        # Authenticate LAN session via /_local/api/auth/login -> cookie + session CSRF -> 200 revokes token!
+                        st_login, _, sc_list, body_login = await _asgi_call(
+                            app,
+                            "POST",
+                            "/_local/api/auth/login",
+                            {"token": api_tok},
+                            client_ip="192.168.1.44",
+                            host=f"192.168.1.10:{port}",
+                            port=port,
+                            headers={"origin": f"http://192.168.1.10:{port}"},
+                        )
+                        self.assertEqual(st_login, 200, body_login)
+                        lan_csrf = json.loads(body_login.decode("utf-8"))["csrf"]
+                        cookie_pair = ""
+                        for raw_sc in sc_list:
+                            sc = SimpleCookie()
+                            sc.load(raw_sc)
+                            if "gembridge_ui_sess" in sc:
+                                cookie_pair = f"gembridge_ui_sess={sc['gembridge_ui_sess'].value}"
+                                break
+                        self.assertTrue(cookie_pair)
+
+                        st_clr, _, _, body_clr = await _asgi_call(
+                            app,
+                            "POST",
+                            "/_local/api/hub/oauth_srv/oauth/clear",
+                            {},
+                            client_ip="192.168.1.44",
+                            host=f"192.168.1.10:{port}",
+                            port=port,
+                            cookie=cookie_pair,
+                            headers={"origin": f"http://192.168.1.10:{port}", "x-gembridge-ui-csrf": lan_csrf},
+                        )
+                        self.assertEqual(st_clr, 200, body_clr)
+                        self.assertFalse(ctx.mcp_hub._oauth_store.has_token("oauth_srv"))
+
+                        # 10. OAuth start upstream error -> 502 with header secret redacted!
+                        with mock.patch.object(
+                            ctx.mcp_hub,
+                            "start_http_oauth",
+                            side_effect=RuntimeError(f"discovery failed leaking {bad_sec}"),
+                        ):
+                            st_502, _, _, body_502 = await _asgi_call(
+                                app,
+                                "POST",
+                                "/_local/api/hub/bad_oauth/oauth/start",
+                                {},
+                                host=f"127.0.0.1:{port}",
+                                port=port,
+                                headers=local_hdrs,
+                            )
+                        self.assertEqual(st_502, 502, body_502)
+                        self.assertNotIn(bad_sec, body_502.decode("utf-8"))
+
+                    asyncio.run(_run_ui_checks())
+                finally:
+                    ctx.mcp_hub._oauth_store.close_all()
+                    ctx.close_loggers()
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_ui_assets_and_federation_doc_invariants(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        assets_dir = repo_root / "gateway" / "ui_assets"
+        for name in ("console.html", "console.css", "i18n.js", "app.js"):
+            text = (assets_dir / name).read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", text, f"Em dash found in ui_assets/{name}")
+        html_text = (assets_dir / "console.html").read_text(encoding="utf-8")
+        for req_id in (
+            'id="ha-trans-seg"',
+            'id="ha-panel-http"',
+            'id="ha-lan-http-wrap"',
+            'id="ha-edit-oauth-row"',
+            'id="hub-oauth-link-dialog"',
+            'id="ws-ro-hints-switch"',
+            'id="ui-login-gate"',
+        ):
+            self.assertIn(req_id, html_text)
+        fed_doc = repo_root / "docs" / "MULTI-DEVICE-FEDERATION.md"
+        self.assertTrue(fed_doc.is_file())
+        doc_text = fed_doc.read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", doc_text)
+        self.assertIn("X-GemBridge-Via", doc_text)
+        self.assertIn("allow_private_http", doc_text)
+        self.assertIn("/mcp/ro", doc_text)
 
 
 if __name__ == "__main__":

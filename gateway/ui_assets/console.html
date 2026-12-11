@@ -793,8 +793,8 @@ __CONSOLE_CSS__
 
 <!-- Dialog 5: Hub Discover & Import -->
 <dialog id="hub-discover-dialog" class="dlg-wide" closedby="any" aria-labelledby="hd-title">
-  <h2 id="hd-title">扫描本机已安装的 stdio MCP</h2>
-  <p class="dlg-sub" id="hd-sub">仅展示服务端名称、命令与环境变量键名，敏感密钥值不会返回到浏览器。</p>
+  <h2 id="hd-title">扫描本机已安装的 MCP 服务</h2>
+  <p class="dlg-sub" id="hd-sub">仅展示服务名、启动命令或远程地址与密钥键名，环境变量、请求头和 URL 凭据值不会返回到浏览器。</p>
   <div class="dlg-err" id="hd-err"></div>
   <div class="disc-list" id="hd-list"></div>
   <div class="dlg-actions" style="justify-content:space-between">
@@ -810,10 +810,10 @@ __CONSOLE_CSS__
   </div>
 </dialog>
 
-<!-- Dialog 6: Hub Manual Add / JSON Paste -->
+<!-- Dialog 6: Hub Manual Add / Edit / JSON Paste -->
 <dialog id="hub-add-dialog" class="dlg-wide" closedby="any" aria-labelledby="ha-title">
-  <h2 id="ha-title">手动添加本地 MCP 服务</h2>
-  <p class="dlg-sub" id="ha-sub">填写单个 stdio 服务配置，或直接粘贴 mcpServers / 单服务 JSON (支持 JSONC 注释与尾逗号)。</p>
+  <h2 id="ha-title">添加 MCP 服务</h2>
+  <p class="dlg-sub" id="ha-sub">填写本地 stdio 或远程 Streamable HTTP MCP 配置，或粘贴 mcpServers / 单服务 JSON (支持 JSONC 注释与尾逗号)。</p>
   <div class="dlg-err" id="ha-err"></div>
   <div style="margin-bottom:12px">
     <div class="seg" role="group" id="ha-tab-seg" aria-label="添加方式">
@@ -826,34 +826,83 @@ __CONSOLE_CSS__
     <div class="field-row">
       <div class="field">
         <label for="ha-name" id="ha-name-lbl">服务名称 (字母/数字/下划线)</label>
-        <input type="text" class="input mono full" id="ha-name" placeholder="例如 filesystem">
+        <input type="text" class="input mono full" id="ha-name" placeholder="例如 filesystem 或 remote_pc">
       </div>
       <div class="field">
-        <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
-        <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+        <label id="ha-trans-lbl">传输方式</label>
+        <div class="seg" role="group" id="ha-trans-seg" aria-labelledby="ha-trans-lbl">
+          <button type="button" data-ha-transport="stdio" aria-pressed="true" id="ha-trans-stdio">本地 stdio</button>
+          <button type="button" data-ha-transport="http" aria-pressed="false" id="ha-trans-http">远程 HTTP</button>
+        </div>
       </div>
     </div>
-    <div class="field">
-      <label for="ha-args" id="ha-args-lbl">启动参数 (每行一个或空格分隔)</label>
-      <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
-    </div>
-    <div class="field">
-      <label for="ha-cwd" id="ha-cwd-lbl">工作目录 (可选)</label>
-      <div style="display:flex;gap:8px">
-        <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
-        <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+
+    <div id="ha-panel-stdio">
+      <div class="field-row">
+        <div class="field">
+          <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
+          <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+        </div>
+        <div class="field">
+          <label for="ha-args" id="ha-args-lbl">启动参数 (每行一个或空格分隔)</label>
+          <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
+        </div>
       </div>
+      <div class="field">
+        <label for="ha-cwd" id="ha-cwd-lbl">工作目录 (可选)</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
+          <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="ha-env" id="ha-env-lbl">环境变量 (可选，每行 KEY=VALUE)</label>
+        <textarea class="textarea full" id="ha-env" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="API_KEY=your_value"></textarea>
+        <span class="field-hint" id="ha-env-hint" hidden></span>
+      </div>
+      <label class="check-line" id="ha-clear-env-wrap" hidden style="margin-bottom:10px">
+        <input type="checkbox" id="ha-clear-env">
+        <span id="ha-clear-env-lbl">清除已保存的环境变量</span>
+      </label>
     </div>
-    <div class="field">
-      <label for="ha-env" id="ha-env-lbl">环境变量 (可选，每行 KEY=VALUE)</label>
-      <textarea class="textarea full" id="ha-env" style="min-height:74px" placeholder="API_KEY=your_value"></textarea>
+
+    <div id="ha-panel-http" hidden>
+      <div class="field">
+        <label for="ha-url" id="ha-url-lbl">远程 MCP 地址 (Streamable HTTP)</label>
+        <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://mcp.example.com/mcp">
+        <span class="field-hint" id="ha-url-hint" hidden></span>
+      </div>
+      <label class="check-line" id="ha-lan-http-wrap" hidden style="margin-bottom:10px">
+        <input type="checkbox" id="ha-allow-priv-http">
+        <span id="ha-allow-priv-http-lbl">允许明文内网 HTTP（仅限可信局域网，如未启用 HTTPS 的家庭设备）</span>
+      </label>
+      <div class="field">
+        <label for="ha-headers" id="ha-headers-lbl">自定义请求头 (可选，每行 Header: Value)</label>
+        <textarea class="textarea full" id="ha-headers" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="Authorization: Bearer your_token"></textarea>
+        <span class="field-hint" id="ha-headers-hint" hidden></span>
+      </div>
+      <label class="check-line" id="ha-clear-headers-wrap" hidden style="margin-bottom:10px">
+        <input type="checkbox" id="ha-clear-headers">
+        <span id="ha-clear-headers-lbl">清除已保存的请求头</span>
+      </label>
+      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">如果远程服务支持 OAuth 2.1 PKCE，可直接留空请求头并保存；探测返回 401 后再点击登录即可自动完成授权。</p>
+      <div class="hub-oauth-bar" id="ha-edit-oauth-row" hidden>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">OAuth 2.1 状态</span>
+          <span class="pill" id="ha-edit-oauth-status">未连接</span>
+        </div>
+        <div class="hub-oauth-bar-acts">
+          <button type="button" class="btn btn-sm" id="ha-edit-oauth-btn" data-action="hub-oauth-start">登录 OAuth</button>
+          <button type="button" class="btn btn-danger btn-sm" id="ha-edit-oauth-clear-btn" data-action="hub-oauth-clear" hidden>撤销 OAuth</button>
+        </div>
+      </div>
     </div>
   </div>
 
   <div id="ha-panel-json" hidden>
     <div class="field">
-      <label for="ha-json" id="ha-json-lbl">粘贴 mcpServers、servers 或单服务 JSON/JSONC</label>
-      <textarea class="textarea full" id="ha-json" placeholder='{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}'></textarea>
+      <label for="ha-json" id="ha-json-lbl">粘贴 mcpServers、servers、mcp_servers 或单服务 JSON/JSONC</label>
+      <textarea class="textarea full" id="ha-json" autocomplete="off" spellcheck="false" placeholder='{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}'></textarea>
     </div>
   </div>
 
@@ -874,6 +923,21 @@ __CONSOLE_CSS__
   <div class="dlg-actions">
     <button type="button" class="btn" id="ha-cancel" data-action="close-dialog" data-dialog="hub-add-dialog" autofocus>取消</button>
     <button type="button" class="btn btn-primary" id="ha-save" data-action="hub-do-upsert">保存并探测工具</button>
+  </div>
+</dialog>
+
+<!-- Dialog 6b: Hub OAuth Popup-Blocked Fallback -->
+<dialog id="hub-oauth-link-dialog" closedby="any" aria-labelledby="hol-title">
+  <h2 id="hol-title">继续浏览器 OAuth 登录</h2>
+  <p class="dlg-sub" id="hol-sub">浏览器拦截了自动弹窗。请点击下方按钮打开授权页，完成后返回控制台会自动刷新工具列表。</p>
+  <div class="field">
+    <input type="text" class="input mono full" id="hol-url-input" readonly>
+  </div>
+  <p class="field-hint" id="hol-lan-note" hidden style="margin:0 0 8px"></p>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="hol-close" data-action="close-dialog" data-dialog="hub-oauth-link-dialog" autofocus>关闭</button>
+    <button type="button" class="btn" id="hol-copy-btn" data-action="hub-oauth-copy-url">复制链接</button>
+    <a class="btn btn-primary" id="hol-open-link" href="#" target="_blank" rel="noopener noreferrer">打开授权页</a>
   </div>
 </dialog>
 
