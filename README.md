@@ -1,6 +1,26 @@
-# GemBridge
+<p align="center"><img src="assets/readme-hero.svg" alt="GemBridge — Lucas Mateo Tabares Franco" width="100%"></p>
 
-> **Fork de Lucas Mateo Tabares Franco (`iglm/GemBridge`).** Proyecto original: [mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge). Los enlaces de este README apuntan a este fork; la rama `casa` lleva la integración de la casa.
+<p align="center"><strong>Fork de Lucas Mateo Tabares Franco</strong> · Proyecto original: <a href="https://github.com/mingzi206-gh/GemBridge">mingzi206-gh/GemBridge</a> · Rama <code>casa</code>: integración de la casa</p>
+
+## Arquitectura en una mirada
+
+```mermaid
+flowchart LR
+  A["☁️ Cliente IA en la nube"] -->|"HTTPS · OAuth 2.1"| B["🌉 GemBridge /mcp"]
+  B --> C["🧩 Herramientas MCP locales"]
+  B --> D["📋 Tablero de colaboración"]
+  D --> E["✅ Compuerta de verificación"]
+  C --> F["📁 Repositorios locales"]
+```
+
+| Pieza | Qué hace | Entrada |
+|---|---|---|
+| 🌉 Gateway | MCP remoto y gateway de tareas sobre HTTPS | `/mcp` · `/v1/*` |
+| 🧩 Hub | Herramientas locales con caché y diagnósticos | [Caché de herramientas](docs/CACHED-TOOLS-REFRESH.md) |
+| 📋 Colaboración | Bloqueos, evidencia y verificación entre agentes | Tablero `collab_board` |
+| 🔗 Federación | Varios dispositivos, un solo puente | [Federación](docs/MULTI-DEVICE-FEDERATION.md) |
+
+---
 
 [![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/iglm/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/iglm/GemBridge/actions/workflows/ci.yml)
