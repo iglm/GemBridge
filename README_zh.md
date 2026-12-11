@@ -14,7 +14,7 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 
 无需购买域名，运行时只依赖 2 个 Python 包（`starlette`、`uvicorn`），自带零构建控制面板（默认仅限本机回环免密，无头 Linux 可通过 `--ui-lan` 启用私网 + Token 登录模式），用于管理工作区范围、权限档位、2 分钟一次性配对码、文件快照以及本地 `stdio` 与远程 Streamable HTTP MCP 聚合。
 
-![GemBridge 20 秒实机演示：uvx 启动、热切权限、本地 MCP 聚合、自动快照 Diff 与一键回滚](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
+![GemBridge 实机演示：6 语控制面板、2 分钟配对码、权限热切换、本地与在线 MCP 聚合及联邦、自动快照 Diff 与一键回滚](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
 
 ## 主要能力
 
