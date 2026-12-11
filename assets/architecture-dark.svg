@@ -1,153 +1,197 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 640" width="1040" height="640" data-generator="fireworks-tech-graph" data-schema-version="1" data-text-metrics="heuristic-v1" data-style-id="4" data-visual-theme="Notion Clean" data-diagram-type="architecture" data-motion-scene="" data-semantic-profile="generic" data-semantic-valid="true" data-quality-profile="showcase" data-max-bends-per-edge="2" data-max-total-bends="8" data-max-route-stretch="1.35" data-max-bridged-crossings="0" data-min-node-gap="40.0" data-min-container-gutter="20.0" data-min-label-clearance="4.0" data-min-segment-length="16.0">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 720" width="1240" height="720" data-generator="fireworks-tech-graph" data-schema-version="1" data-text-metrics="heuristic-v1" data-style-id="2" data-visual-theme="Dark Terminal" data-diagram-type="architecture" data-motion-scene="" data-semantic-profile="generic" data-semantic-valid="true" data-quality-profile="showcase" data-max-bends-per-edge="2" data-max-total-bends="8" data-max-route-stretch="1.35" data-max-bridged-crossings="0" data-min-node-gap="40.0" data-min-container-gutter="20.0" data-min-label-clearance="4.0" data-min-segment-length="16.0">
   <defs>
-    <marker id="arrowA" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#60a5fa"/>
+    <marker id="arrowA" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#a855f7"/>
     </marker>
-    <marker id="arrowB" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#60a5fa"/>
+    <marker id="arrowB" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#22c55e"/>
     </marker>
-    <marker id="arrowC" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#60a5fa"/>
+    <marker id="arrowC" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8"/>
     </marker>
-    <marker id="arrowE" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#60a5fa"/>
+    <marker id="arrowE" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#fb7185"/>
     </marker>
-    <marker id="arrowF" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#9ca3af"/>
+    <marker id="arrowF" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#f59e0b"/>
     </marker>
-    <marker id="arrowG" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#9ca3af"/>
+    <marker id="arrowG" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#f97316"/>
     </marker>
-    <marker id="arrowH" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#d1d5db"/>
+    <marker id="arrowH" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#94a3b8"/>
     </marker>
+    <linearGradient id="terminalGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f0f1a"/>
+      <stop offset="100%" stop-color="#1a1a2e"/>
+    </linearGradient>
+    <filter id="glowBlue" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#3b82f6" flood-opacity="0.65"/>
+    </filter>
+    <filter id="glowPurple" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#a855f7" flood-opacity="0.72"/>
+    </filter>
+    <filter id="glowGreen" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#22c55e" flood-opacity="0.62"/>
+    </filter>
+    <filter id="glowOrange" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#f97316" flood-opacity="0.62"/>
+    </filter>
     <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', 'Microsoft JhengHei', 'SimHei', sans-serif; }
-    .title { font-size: 18px; font-weight: 700; fill: #f4f4f5; }
-    .subtitle { font-size: 13px; font-weight: 500; fill: #9ca3af; }
-    .section { font-size: 13px; font-weight: 700; fill: #9ca3af; letter-spacing: 1.4px; }
-    .section-sub { font-size: 12px; font-weight: 500; fill: #9ca3af; }
-    .node-title { font-weight: 700; fill: #f4f4f5; }
-    .node-sub { font-weight: 500; fill: #d4d4d8; }
-    .node-type { font-size: 11px; font-weight: 700; fill: #9ca3af; letter-spacing: 0.08em; }
-    .arrow-label { font-size: 12px; font-weight: 600; fill: #9ca3af; }
-    .legend { font-size: 12px; font-weight: 500; fill: #9ca3af; }
-    .footnote { font-size: 12px; font-weight: 500; fill: #9ca3af; }
-    .metric-label { font-size: 8.5px; font-weight: 700; fill: #9ca3af; text-transform: uppercase; }
-    .metric-value { font-size: 9.5px; font-weight: 700; fill: #f4f4f5; }
+    text { font-family: 'SF Mono', 'Fira Code', Menlo, 'Noto Sans CJK SC', 'Microsoft YaHei', 'SimHei', monospace; }
+    .title { font-size: 30px; font-weight: 700; fill: #e2e8f0; }
+    .subtitle { font-size: 14px; font-weight: 500; fill: #94a3b8; }
+    .section { font-size: 13px; font-weight: 700; fill: #38bdf8; letter-spacing: 1.4px; }
+    .section-sub { font-size: 12px; font-weight: 500; fill: #94a3b8; }
+    .node-title { font-weight: 700; fill: #e2e8f0; }
+    .node-sub { font-weight: 500; fill: #94a3b8; }
+    .node-type { font-size: 12px; font-weight: 700; fill: #94a3b8; letter-spacing: 0.08em; }
+    .arrow-label { font-size: 12px; font-weight: 600; fill: #cbd5e1; }
+    .legend { font-size: 12px; font-weight: 500; fill: #94a3b8; }
+    .footnote { font-size: 12px; font-weight: 500; fill: #94a3b8; }
+    .metric-label { font-size: 8.5px; font-weight: 700; fill: #94a3b8; text-transform: uppercase; }
+    .metric-value { font-size: 9.5px; font-weight: 700; fill: #e2e8f0; }
     </style>
   </defs>
-  <rect data-graph-role="background" width="1040.0" height="640.0" fill="#111215"/>
-  <text x="48.0" y="48" text-anchor="start" class="title">GemBridge Architecture</text>
-  <text x="48.0" y="72" text-anchor="start" class="subtitle">Native /mcp (OAuth 2.1) + REST gateway, Loopback / Opt-in LAN /ui, Local stdio + Remote HTTP MCP &amp; Federation</text>
-  <line x1="48" y1="100" x2="992.0" y2="100" stroke="#272a33" stroke-width="1"/>
-  <g id="clients" data-graph-role="container" data-container-id="clients" data-semantic-role="boundary" data-graph-bounds="36,106,1004,222">
-  <rect data-graph-role="container" x="36.0" y="106.0" width="968.0" height="116.0" rx="4.0" fill="none" stroke="#2c303a" stroke-width="1.4"/>
-  <text x="54.0" y="130.0" class="section">CLIENTS</text>
-    <rect id="clients-header" data-graph-role="reserved" data-reserved-kind="container-header" x="44" y="112" width="79.4" height="30" fill="none" stroke="none"/>
+  <rect data-graph-role="background" width="1240.0" height="720.0" fill="url(#terminalGradient)"/>
+  <circle cx="20.0" cy="20" r="5.5" fill="#ef4444"/>
+  <circle cx="38.0" cy="20" r="5.5" fill="#f59e0b"/>
+  <circle cx="56.0" cy="20" r="5.5" fill="#10b981"/>
+  <text x="620.0" y="24" text-anchor="middle" font-size="11.0" font-weight="600" fill="#94a3b8">GEMBRIDGE · LOCAL MCP GATEWAY</text>
+  <text x="1212.0" y="24" text-anchor="end" font-size="11.0" font-weight="600" fill="#94a3b8">2 PYTHON DEPS · MIT</text>
+  <text x="620.0" y="56" text-anchor="middle" class="title">GemBridge Architecture</text>
+  <text x="620.0" y="82" text-anchor="middle" class="subtitle">OAuth 2.1 Remote MCP gateway, unified stdio / HTTP / federation hub, and zero-stall local runtime</text>
+  <g id="clients-layer" data-graph-role="container" data-container-id="clients-layer" data-semantic-role="boundary" data-graph-bounds="40,112,1200,228">
+  <rect data-graph-role="container" x="40.0" y="112.0" width="1160.0" height="116.0" rx="16.0" fill="rgba(15,23,42,0.28)" stroke="#334155" stroke-width="1.4" stroke-dasharray="7 6"/>
+  <text x="58.0" y="136.0" class="section">CLIENTS &amp; TRANSPORT</text>
+    <rect id="clients-layer-header" data-graph-role="reserved" data-reserved-kind="container-header" x="48" y="118" width="167.28" height="30" fill="none" stroke="none"/>
   </g>
-  <g id="control" data-graph-role="container" data-container-id="control" data-semantic-role="boundary" data-graph-bounds="36,266,1004,390">
-  <rect data-graph-role="container" x="36.0" y="266.0" width="968.0" height="124.0" rx="4.0" fill="none" stroke="#2c303a" stroke-width="1.4"/>
-  <text x="54.0" y="290.0" class="section">CONTROL PLANE</text>
-    <rect id="control-header" data-graph-role="reserved" data-reserved-kind="container-header" x="44" y="272" width="125.16" height="30" fill="none" stroke="none"/>
+  <g id="control-layer" data-graph-role="container" data-container-id="control-layer" data-semantic-role="boundary" data-graph-bounds="40,276,1200,400">
+  <rect data-graph-role="container" x="40.0" y="276.0" width="1160.0" height="124.0" rx="16.0" fill="rgba(15,23,42,0.28)" stroke="#334155" stroke-width="1.4" stroke-dasharray="7 6"/>
+  <text x="58.0" y="300.0" class="section">CONTROL PLANE (ZERO-STALL ASYNCIO · 2 PYTHON DEPS)</text>
+    <rect id="control-layer-header" data-graph-role="reserved" data-reserved-kind="container-header" x="48" y="282" width="383.6" height="30" fill="none" stroke="none"/>
   </g>
-  <g id="runtime" data-graph-role="container" data-container-id="runtime" data-semantic-role="boundary" data-graph-bounds="36,434,1004,558">
-  <rect data-graph-role="container" x="36.0" y="434.0" width="968.0" height="124.0" rx="4.0" fill="none" stroke="#2c303a" stroke-width="1.4"/>
-  <text x="54.0" y="458.0" class="section">LOCAL RUNTIME</text>
-    <rect id="runtime-header" data-graph-role="reserved" data-reserved-kind="container-header" x="44" y="440" width="124.9" height="30" fill="none" stroke="none"/>
+  <g id="runtime-layer" data-graph-role="container" data-container-id="runtime-layer" data-semantic-role="boundary" data-graph-bounds="40,462,1200,592">
+  <rect data-graph-role="container" x="40.0" y="462.0" width="1160.0" height="130.0" rx="16.0" fill="rgba(15,23,42,0.28)" stroke="#334155" stroke-width="1.4" stroke-dasharray="7 6"/>
+  <text x="58.0" y="486.0" class="section">RUNTIME</text>
+    <rect id="runtime-layer-header" data-graph-role="reserved" data-reserved-kind="container-header" x="48" y="468" width="82.52" height="30" fill="none" stroke="none"/>
   </g>
-  <path id="e1" data-graph-role="edge" data-edge-id="e1" data-source="cloud_ai" data-target="tunnel" data-edge-kind="flow" data-topic-id="" data-flow="control" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 316,173 L 405,173" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e2" data-graph-role="edge" data-edge-id="e2" data-source="tunnel" data-target="gateway" data-edge-kind="flow" data-topic-id="" data-flow="control" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 520,202 L 520,308" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e3" data-graph-role="edge" data-edge-id="e3" data-source="local_user" data-target="local_ui" data-edge-kind="flow" data-topic-id="" data-flow="read" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 839,202 L 839,308" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e4" data-graph-role="edge" data-edge-id="e4" data-source="local_ui" data-target="gateway" data-edge-kind="flow" data-topic-id="" data-flow="read" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 724,339 L 635,339" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e5" data-graph-role="edge" data-edge-id="e5" data-source="gateway" data-target="mcp_hub" data-edge-kind="flow" data-topic-id="" data-flow="data" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 405,339 L 316,339" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e6" data-graph-role="edge" data-edge-id="e6" data-source="mcp_hub" data-target="stdio_mcps" data-edge-kind="flow" data-topic-id="" data-flow="data" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 201,370 L 201,476" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e7" data-graph-role="edge" data-edge-id="e7" data-source="gateway" data-target="workspace" data-edge-kind="flow" data-topic-id="" data-flow="control" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 520,370 L 520,476" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e8" data-graph-role="edge" data-edge-id="e8" data-source="workspace" data-target="state_store" data-edge-kind="flow" data-topic-id="" data-flow="write" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 635,507 L 724,507" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <path id="e9" data-graph-role="edge" data-edge-id="e9" data-source="local_ui" data-target="state_store" data-edge-kind="flow" data-topic-id="" data-flow="read" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 839,370 L 839,476" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
-  <g id="node-cloud_ai" data-graph-role="node" data-node-id="cloud_ai" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="86,144,316,202">
-  <rect x="86.0" y="144.0" width="230.0" height="58.0" rx="4.0" fill="#17191e" stroke="#2c303a" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="Cloud AI Clients" data-text-max-width="206.0" x="201.0" y="173.0" text-anchor="middle" class="node-title" font-size="18">Cloud AI Clients</text>
-  <text data-text-role="subtitle" data-full-text="Gemini Web · Claude · Muse" data-text-max-width="206.0" x="201.0" y="195.0" text-anchor="middle" class="node-sub" font-size="12">Gemini Web · Claude · Muse</text>
+  <path id="hub-2-remote" data-graph-role="edge" data-edge-id="hub-2-remote" data-source="hub" data-target="remote" data-edge-kind="flow" data-topic-id="" data-flow="read" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="2" data-route-stretch="1.0" data-bridges="" d="M 201,378 L 201,431 L 450,431 L 450,502" fill="none" stroke="#38bdf8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowC)"/>
+  <path id="cloud-tunnel" data-graph-role="edge" data-edge-id="cloud-tunnel" data-source="cloud" data-target="tunnel" data-edge-kind="flow" data-topic-id="" data-flow="read" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 316,177 L 574,177" fill="none" stroke="#38bdf8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowC)"/>
+  <path id="tunnel-core" data-graph-role="edge" data-edge-id="tunnel-core" data-source="tunnel" data-target="core" data-edge-kind="flow" data-topic-id="" data-flow="control" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 714,206 L 714,314" fill="none" stroke="#a855f7" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
+  <path id="browser-ui" data-graph-role="edge" data-edge-id="browser-ui" data-source="browser" data-target="ui" data-edge-kind="flow" data-topic-id="" data-flow="read" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 1054,206 L 1054,314" fill="none" stroke="#38bdf8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowC)"/>
+  <path id="core-hub" data-graph-role="edge" data-edge-id="core-hub" data-source="core" data-target="hub" data-edge-kind="flow" data-topic-id="" data-flow="control" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 574,346 L 316,346" fill="none" stroke="#a855f7" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
+  <path id="ui-core" data-graph-role="edge" data-edge-id="ui-core" data-source="ui" data-target="core" data-edge-kind="flow" data-topic-id="" data-flow="feedback" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 936,346 L 854,346" fill="none" stroke="#f97316" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowG)"/>
+  <path id="hub-1-stdio" data-graph-role="edge" data-edge-id="hub-1-stdio" data-source="hub" data-target="stdio" data-edge-kind="flow" data-topic-id="" data-flow="data" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 183,378 L 183,502" fill="none" stroke="#fb7185" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowE)"/>
+  <path id="core-ws" data-graph-role="edge" data-edge-id="core-ws" data-source="core" data-target="workspace" data-edge-kind="flow" data-topic-id="" data-flow="control" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 714,378 L 714,502" fill="none" stroke="#a855f7" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowA)"/>
+  <path id="ws-state" data-graph-role="edge" data-edge-id="ws-state" data-source="workspace" data-target="state" data-edge-kind="flow" data-topic-id="" data-flow="write" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 826,536 L 936,536" fill="none" stroke="#22c55e" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowB)"/>
+  <path id="ui-state" data-graph-role="edge" data-edge-id="ui-state" data-source="ui" data-target="state" data-edge-kind="flow" data-topic-id="" data-flow="feedback" data-motion-role="" data-motion-stage="" data-motion-order="" data-protocol="" data-via="" data-critical-path-id="" data-critical-hop="" data-critical-hops="" data-critical="false" data-bends="0" data-route-stretch="1.0" data-bridges="" d="M 1054,378 L 1054,502" fill="none" stroke="#f97316" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowG)"/>
+  <g id="node-cloud" data-graph-role="node" data-node-id="cloud" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="68,148,316,206">
+  <rect x="68.0" y="148.0" width="248.0" height="58.0" rx="10.0" fill="#0f1e33" stroke="#38bdf8" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Cloud AI Clients" data-text-max-width="224.0" x="192.0" y="177.0" text-anchor="middle" class="node-title" font-size="18">Cloud AI Clients</text>
+  <text data-text-role="subtitle" data-full-text="Gemini Web · Claude · Cursor" data-text-max-width="224.0" x="192.0" y="199.0" text-anchor="middle" class="node-sub" font-size="12">Gemini Web · Claude · Cursor</text>
   </g>
-  <g id="node-tunnel" data-graph-role="node" data-node-id="tunnel" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="405,144,635,202">
-  <rect x="405.0" y="144.0" width="230.0" height="58.0" rx="4.0" fill="#17191e" stroke="#2c303a" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="HTTPS Tunnel" data-text-max-width="206.0" x="520.0" y="173.0" text-anchor="middle" class="node-title" font-size="18">HTTPS Tunnel</text>
-  <text data-text-role="subtitle" data-full-text="Funnel / Serve / cloudflared" data-text-max-width="206.0" x="520.0" y="195.0" text-anchor="middle" class="node-sub" font-size="12">Funnel / Serve / cloudflared</text>
+  <g id="node-tunnel" data-graph-role="node" data-node-id="tunnel" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="574,148,854,206">
+  <rect x="574.0" y="148.0" width="280.0" height="58.0" rx="10.0" fill="#141c2b" stroke="#64748b" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="HTTPS Tunnel" data-text-max-width="256.0" x="714.0" y="177.0" text-anchor="middle" class="node-title" font-size="18">HTTPS Tunnel</text>
+  <text data-text-role="subtitle" data-full-text="Tailscale Funnel / Serve · cloudflared" data-text-max-width="256.0" x="714.0" y="199.0" text-anchor="middle" class="node-sub" font-size="12">Tailscale Funnel / Serve · cloudflared</text>
   </g>
-  <g id="node-local_user" data-graph-role="node" data-node-id="local_user" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="724,144,954,202">
-  <rect x="724.0" y="144.0" width="230.0" height="58.0" rx="4.0" fill="#17191e" stroke="#2c303a" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="Local Browser &amp; CLI" data-text-max-width="206.0" x="839.0" y="173.0" text-anchor="middle" class="node-title" font-size="18">Local Browser &amp; CLI</text>
-  <text data-text-role="subtitle" data-full-text="/ui (loopback/LAN) · CLI" data-text-max-width="206.0" x="839.0" y="195.0" text-anchor="middle" class="node-sub" font-size="12">/ui (loopback/LAN) · CLI</text>
+  <g id="node-browser" data-graph-role="node" data-node-id="browser" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="936,148,1172,206">
+  <rect x="936.0" y="148.0" width="236.0" height="58.0" rx="10.0" fill="#0f1e33" stroke="#38bdf8" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Local &amp; LAN Browser" data-text-max-width="212.0" x="1054.0" y="177.0" text-anchor="middle" class="node-title" font-size="18">Local &amp; LAN Browser</text>
+  <text data-text-role="subtitle" data-full-text="6-lang /ui · CLI · pair" data-text-max-width="212.0" x="1054.0" y="199.0" text-anchor="middle" class="node-sub" font-size="12">6-lang /ui · CLI · pair</text>
   </g>
-  <g id="node-mcp_hub" data-graph-role="node" data-node-id="mcp_hub" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="86,308,316,370">
-  <rect x="86.0" y="308.0" width="230.0" height="62.0" rx="4.0" fill="#1b1e25" stroke="#2e323c" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="Unified MCP Hub" data-text-max-width="206.0" x="201.0" y="339.0" text-anchor="middle" class="node-title" font-size="18">Unified MCP Hub</text>
-  <text data-text-role="subtitle" data-full-text="direct / catalog · SWR · OAuth" data-text-max-width="206.0" x="201.0" y="361.0" text-anchor="middle" class="node-sub" font-size="12">direct / catalog · SWR · OAuth</text>
+  <g id="node-hub" data-graph-role="node" data-node-id="hub" data-semantic-role="double_rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="68,314,316,378">
+  <rect x="68.0" y="314.0" width="248.0" height="64.0" rx="10.0" fill="#0d2620" stroke="#22c55e" stroke-width="2.0" filter="url(#glowGreen)"/>
+  <rect x="74.0" y="320.0" width="236.0" height="52.0" rx="7.0" fill="none" stroke="#22c55e" stroke-width="1.2" opacity="0.65"/>
+  <text data-text-role="title" data-full-text="Unified MCP Hub" data-text-max-width="216.0" x="192.0" y="346.0" text-anchor="middle" class="node-title" font-size="18">Unified MCP Hub</text>
+  <text data-text-role="subtitle" data-full-text="direct / catalog · SWR · OAuth · 508" data-text-max-width="216.0" x="192.0" y="368.0" text-anchor="middle" class="node-sub" font-size="10.61">direct / catalog · SWR · OAuth · 508</text>
   </g>
-  <g id="node-gateway" data-graph-role="node" data-node-id="gateway" data-semantic-role="double_rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="405,308,635,370">
-  <rect x="405.0" y="308.0" width="230.0" height="62.0" rx="4.0" fill="#1b1e25" stroke="#f4f4f5" stroke-width="1.8"/>
-  <rect x="411.0" y="314.0" width="218.0" height="50.0" rx="4" fill="none" stroke="#e4e4e7" stroke-width="1.2" opacity="0.65"/>
-  <text data-text-role="title" data-full-text="GemBridge :8787" data-text-max-width="198.0" x="520.0" y="339.0" text-anchor="middle" class="node-title" font-size="18">GemBridge :8787</text>
-  <text data-text-role="subtitle" data-full-text="/mcp · /v1/* · /jobs · Power" data-text-max-width="198.0" x="520.0" y="361.0" text-anchor="middle" class="node-sub" font-size="12">/mcp · /v1/* · /jobs · Power</text>
+  <g id="node-core" data-graph-role="node" data-node-id="core" data-semantic-role="double_rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="574,314,854,378">
+  <rect x="574.0" y="314.0" width="280.0" height="64.0" rx="10.0" fill="#22180c" stroke="#f59e0b" stroke-width="2.0" filter="url(#glowOrange)"/>
+  <rect x="580.0" y="320.0" width="268.0" height="52.0" rx="7.0" fill="none" stroke="#f59e0b" stroke-width="1.2" opacity="0.65"/>
+  <text data-text-role="title" data-full-text="GemBridge Core (:8787)" data-text-max-width="248.0" x="714.0" y="346.0" text-anchor="middle" class="node-title" font-size="18">GemBridge Core (:8787)</text>
+  <text data-text-role="subtitle" data-full-text="/mcp · /mcp/ro · OAuth 2.1 · write gate" data-text-max-width="248.0" x="714.0" y="368.0" text-anchor="middle" class="node-sub" font-size="11.28">/mcp · /mcp/ro · OAuth 2.1 · write gate</text>
   </g>
-  <g id="node-local_ui" data-graph-role="node" data-node-id="local_ui" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="724,308,954,370">
-  <rect x="724.0" y="308.0" width="230.0" height="62.0" rx="4.0" fill="#1b1e25" stroke="#2e323c" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="Web Console /ui" data-text-max-width="206.0" x="839.0" y="339.0" text-anchor="middle" class="node-title" font-size="18">Web Console /ui</text>
-  <text data-text-role="subtitle" data-full-text="proxy 404 · --ui-lan · 6 langs" data-text-max-width="206.0" x="839.0" y="361.0" text-anchor="middle" class="node-sub" font-size="12">proxy 404 · --ui-lan · 6 langs</text>
+  <g id="node-ui" data-graph-role="node" data-node-id="ui" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="936,314,1172,378">
+  <rect x="936.0" y="314.0" width="236.0" height="64.0" rx="10.0" fill="#1c162e" stroke="#a855f7" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Web Console (/ui)" data-text-max-width="212.0" x="1054.0" y="346.0" text-anchor="middle" class="node-title" font-size="18">Web Console (/ui)</text>
+  <text data-text-role="subtitle" data-full-text="proxy 404 · --ui-lan · 6 langs" data-text-max-width="212.0" x="1054.0" y="368.0" text-anchor="middle" class="node-sub" font-size="12">proxy 404 · --ui-lan · 6 langs</text>
   </g>
-  <g id="node-stdio_mcps" data-graph-role="node" data-node-id="stdio_mcps" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="86,476,316,538">
-  <rect x="86.0" y="476.0" width="230.0" height="62.0" rx="4.0" fill="#17191e" stroke="#2c303a" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="Bridged MCP Servers" data-text-max-width="206.0" x="201.0" y="507.0" text-anchor="middle" class="node-title" font-size="16.87">Bridged MCP Servers</text>
-  <text data-text-role="subtitle" data-full-text="stdio · Remote HTTP · Federation" data-text-max-width="206.0" x="201.0" y="529.0" text-anchor="middle" class="node-sub" font-size="11.5">stdio · Remote HTTP · Federation</text>
+  <g id="node-stdio" data-graph-role="node" data-node-id="stdio" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="68,502,298,570">
+  <rect x="68.0" y="502.0" width="230.0" height="68.0" rx="10.0" fill="#0d2620" stroke="#22c55e" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Local stdio MCPs" data-text-max-width="206.0" x="183.0" y="536.0" text-anchor="middle" class="node-title" font-size="18">Local stdio MCPs</text>
+  <text data-text-role="subtitle" data-full-text="IDE &amp; desktop tools" data-text-max-width="206.0" x="183.0" y="558.0" text-anchor="middle" class="node-sub" font-size="12">IDE &amp; desktop tools</text>
   </g>
-  <g id="node-workspace" data-graph-role="node" data-node-id="workspace" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="405,476,635,538">
-  <rect x="405.0" y="476.0" width="230.0" height="62.0" rx="4.0" fill="#17191e" stroke="#e4e4e7" stroke-width="1.4"/>
-  <text data-text-role="title" data-full-text="Workspace &amp; @mounts" data-text-max-width="206.0" x="520.0" y="507.0" text-anchor="middle" class="node-title" font-size="16.87">Workspace &amp; @mounts</text>
-  <text data-text-role="subtitle" data-full-text="24+ native tools · shell · redact" data-text-max-width="206.0" x="520.0" y="529.0" text-anchor="middle" class="node-sub" font-size="11.5">24+ native tools · shell · redact</text>
+  <g id="node-remote" data-graph-role="node" data-node-id="remote" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="340,502,560,570">
+  <rect x="340.0" y="502.0" width="220.0" height="68.0" rx="10.0" fill="#0f1e33" stroke="#38bdf8" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Online &amp; Federated MCP" data-text-max-width="196.0" x="450.0" y="536.0" text-anchor="middle" class="node-title" font-size="15.04">Online &amp; Federated MCP</text>
+  <text data-text-role="subtitle" data-full-text="DNS SSRF · Peer /mcp/ro" data-text-max-width="196.0" x="450.0" y="558.0" text-anchor="middle" class="node-sub" font-size="12">DNS SSRF · Peer /mcp/ro</text>
   </g>
-  <g id="node-state_store" data-graph-role="node" data-node-id="state_store" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="724,476,954,538">
-  <rect x="724.0" y="476.0" width="230.0" height="62.0" rx="4.0" fill="#17191e" stroke="#2c303a" stroke-width="1.8"/>
-  <text data-text-role="title" data-full-text="Checkpoints &amp; Jobs" data-text-max-width="206.0" x="839.0" y="507.0" text-anchor="middle" class="node-title" font-size="18">Checkpoints &amp; Jobs</text>
-  <text data-text-role="subtitle" data-full-text="rollback · procs · SQLite WAL" data-text-max-width="206.0" x="839.0" y="529.0" text-anchor="middle" class="node-sub" font-size="12">rollback · procs · SQLite WAL</text>
+  <g id="node-workspace" data-graph-role="node" data-node-id="workspace" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="602,502,826,570">
+  <rect x="602.0" y="502.0" width="224.0" height="68.0" rx="10.0" fill="#22180c" stroke="#f59e0b" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Workspace &amp; Tools" data-text-max-width="200.0" x="714.0" y="536.0" text-anchor="middle" class="node-title" font-size="18">Workspace &amp; Tools</text>
+  <text data-text-role="subtitle" data-full-text="24+ tools · shell · redact" data-text-max-width="200.0" x="714.0" y="558.0" text-anchor="middle" class="node-sub" font-size="12">24+ tools · shell · redact</text>
   </g>
-  <g id="e1-label" data-graph-role="label" data-owner="e1" data-graph-bounds="336.1,142,384.9,162">
-  <rect x="336.1" y="142.0" width="48.8" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="360.5" y="156.0" text-anchor="middle" class="arrow-label">HTTPS</text>
+  <g id="node-state" data-graph-role="node" data-node-id="state" data-semantic-role="rect" data-motion-role="" data-motion-stage="" data-motion-order="" data-parent="" data-deployment-id="" data-topic-id="" data-span-id="" data-station-order="" data-status="" data-start-ms="" data-duration-ms="" data-parent-span="" data-graph-bounds="936,502,1172,570">
+  <rect x="936.0" y="502.0" width="236.0" height="68.0" rx="10.0" fill="#1c162e" stroke="#a855f7" stroke-width="1.8"/>
+  <text data-text-role="title" data-full-text="Memory &amp; Snapshots" data-text-max-width="212.0" x="1054.0" y="536.0" text-anchor="middle" class="node-title" font-size="18">Memory &amp; Snapshots</text>
+  <text data-text-role="subtitle" data-full-text="FTS5 · leases · rollback" data-text-max-width="212.0" x="1054.0" y="558.0" text-anchor="middle" class="node-sub" font-size="12">FTS5 · leases · rollback</text>
   </g>
-  <g id="e2-label" data-graph-role="label" data-owner="e2" data-graph-bounds="446.12,241,517,261">
-  <rect x="446.12" y="241.0" width="70.88" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="481.56" y="255.0" text-anchor="middle" class="arrow-label">OAuth 2.1</text>
+  <g id="cloud-tunnel-label" data-graph-role="label" data-owner="cloud-tunnel" data-graph-bounds="420.6,146,469.4,166">
+  <rect x="420.6" y="146.0" width="48.8" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="445.0" y="160.0" text-anchor="middle" class="arrow-label">HTTPS</text>
   </g>
-  <g id="e3-label" data-graph-role="label" data-owner="e3" data-graph-bounds="740,241,836,261">
-  <rect x="740.0" y="241.0" width="96.0" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="788.0" y="255.0" text-anchor="middle" class="arrow-label">loopback / LAN</text>
+  <g id="tunnel-core-label" data-graph-role="label" data-owner="tunnel-core" data-graph-bounds="640.12,246,711,266">
+  <rect x="640.12" y="246.0" width="70.88" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="675.56" y="260.0" text-anchor="middle" class="arrow-label">OAuth 2.1</text>
   </g>
-  <g id="e4-label" data-graph-role="label" data-owner="e4" data-graph-bounds="653.18,308,705.82,328">
-  <rect x="653.18" y="308.0" width="52.64" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="679.5" y="322.0" text-anchor="middle" class="arrow-label">config</text>
+  <g id="browser-ui-label" data-graph-role="label" data-owner="browser-ui" data-graph-bounds="947.96,246,1051,266">
+  <rect x="947.96" y="246.0" width="103.04" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="999.48" y="260.0" text-anchor="middle" class="arrow-label">loopback / LAN</text>
   </g>
-  <g id="e5-label" data-graph-role="label" data-owner="e5" data-graph-bounds="334.18,308,386.82,328">
-  <rect x="334.18" y="308.0" width="52.64" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="360.5" y="322.0" text-anchor="middle" class="arrow-label">bridge</text>
+  <g id="core-hub-label" data-graph-role="label" data-owner="core-hub" data-graph-bounds="396.6,319,493.4,339">
+  <rect x="396.6" y="319.0" width="96.80000000000001" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="445.0" y="333.0" text-anchor="middle" class="arrow-label">catalog / call</text>
   </g>
-  <g id="e6-label" data-graph-role="label" data-owner="e6" data-graph-bounds="116,409,198,429">
-  <rect x="116.0" y="409.0" width="82.0" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="157.0" y="423.0" text-anchor="middle" class="arrow-label">stdio / HTTP</text>
+  <g id="ui-core-label" data-graph-role="label" data-owner="ui-core" data-graph-bounds="868.68,315,921.32,335">
+  <rect x="868.68" y="315.0" width="52.64" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="895.0" y="329.0" text-anchor="middle" class="arrow-label">config</text>
   </g>
-  <g id="e7-label" data-graph-role="label" data-owner="e7" data-graph-bounds="407,409,517,429">
-  <rect x="407.0" y="409.0" width="110.0" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="462.0" y="423.0" text-anchor="middle" class="arrow-label">24+ native tools</text>
+  <g id="hub-1-stdio-label" data-graph-role="label" data-owner="hub-1-stdio" data-graph-bounds="134.32,426,180,446">
+  <rect x="134.32" y="426.0" width="45.67999999999999" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="157.16" y="440.0" text-anchor="middle" class="arrow-label">stdio</text>
   </g>
-  <g id="e8-label" data-graph-role="label" data-owner="e8" data-graph-bounds="644.66,476,714.34,496">
-  <rect x="644.66" y="476.0" width="69.67999999999999" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="679.5" y="490.0" text-anchor="middle" class="arrow-label">snapshot</text>
+  <g id="hub-2-remote-label" data-graph-role="label" data-owner="hub-2-remote" data-graph-bounds="279.38,400,371.62,420">
+  <rect x="279.38" y="400.0" width="92.24" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="325.5" y="414.0" text-anchor="middle" class="arrow-label">HTTP / OAuth</text>
   </g>
-  <g id="e9-label" data-graph-role="label" data-owner="e9" data-graph-bounds="772.56,409,836,429">
-  <rect x="772.56" y="409.0" width="63.44" height="20" rx="6" fill="#111215" opacity="0.96"/>
-  <text x="804.28" y="423.0" text-anchor="middle" class="arrow-label">rollback</text>
+  <g id="core-ws-label" data-graph-role="label" data-owner="core-ws" data-graph-bounds="640.12,426,711,446">
+  <rect x="640.12" y="426.0" width="70.88" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="675.56" y="440.0" text-anchor="middle" class="arrow-label">24+ tools</text>
   </g>
-  <g id="footer" data-graph-role="reserved" data-graph-bounds="48,594,760,610">
-  <text x="48.0" y="606.0" class="footnote">GemBridge · ~/.local-agent-gateway · 2 Python deps (starlette, uvicorn) · Loopback / Opt-in LAN /ui</text>
+  <g id="ws-state-label" data-graph-role="label" data-owner="ws-state" data-graph-bounds="846.16,505,915.84,525">
+  <rect x="846.16" y="505.0" width="69.67999999999999" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="881.0" y="519.0" text-anchor="middle" class="arrow-label">snapshot</text>
+  </g>
+  <g id="ui-state-label" data-graph-role="label" data-owner="ui-state" data-graph-bounds="987.56,426,1051,446">
+  <rect x="987.56" y="426.0" width="63.44" height="20" rx="6" fill="#0f172a" opacity="0.92"/>
+  <text x="1019.28" y="440.0" text-anchor="middle" class="arrow-label">rollback</text>
+  </g>
+  <g id="legend" data-graph-role="legend">
+    <rect id="legend-zone" data-graph-role="reserved" data-reserved-kind="legend" x="38" y="618" width="949.44" height="46" rx="10" fill="none" stroke="none"/>
+    <line data-graph-role="decoration" x1="48.0" y1="632.0" x2="78.0" y2="632.0" stroke="#a855f7" stroke-width="2.3" marker-end="url(#arrowA)"/>
+    <text data-graph-role="decoration" x="88.0" y="636.0" class="legend">MCP / OAuth control</text>
+    <line data-graph-role="decoration" x1="240.07999999999998" y1="632.0" x2="270.08" y2="632.0" stroke="#38bdf8" stroke-width="2.3" marker-end="url(#arrowC)"/>
+    <text data-graph-role="decoration" x="280.08" y="636.0" class="legend">HTTPS / remote MCP</text>
+    <line data-graph-role="decoration" x1="428.32" y1="632.0" x2="458.32" y2="632.0" stroke="#fb7185" stroke-width="2.3" marker-end="url(#arrowE)"/>
+    <text data-graph-role="decoration" x="468.32" y="636.0" class="legend">local stdio bridge</text>
+    <line data-graph-role="decoration" x1="603.84" y1="632.0" x2="633.84" y2="632.0" stroke="#22c55e" stroke-width="2.3" marker-end="url(#arrowB)"/>
+    <text data-graph-role="decoration" x="643.84" y="636.0" class="legend">snapshots / SQLite WAL</text>
+    <line data-graph-role="decoration" x1="816.8000000000001" y1="632.0" x2="846.8000000000001" y2="632.0" stroke="#f97316" stroke-width="2.3" marker-end="url(#arrowG)"/>
+    <text data-graph-role="decoration" x="856.8000000000001" y="636.0" class="legend">console / rollback</text>
+  </g>
+  <g id="footer" data-graph-role="reserved" data-graph-bounds="48,676,643,692">
+  <text x="48.0" y="688.0" class="footnote">GemBridge · ~/.local-agent-gateway · 2 Python deps (starlette, uvicorn) · MIT License</text>
   </g>
 </svg>
