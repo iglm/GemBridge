@@ -372,10 +372,10 @@ __CONSOLE_CSS__
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-ro-hints-title">减少客户端重复弹窗 (readOnlyHint)</span>
+                  <span id="ws-ro-hints-title">关闭 AI 网页端重复确认弹窗</span>
                   <span class="pill" id="ws-ro-hints-badge">默认关闭</span>
                 </div>
-                <p class="row-desc" id="ws-ro-hints-desc">在 tools/list 中将所有工具标为只读提示，减少可信单人客户端（如 Gemini 网页端）的重复确认弹窗。仅影响客户端提示；服务端权限模式、/mcp/ro、暂停写入与路径隔离不变。</p>
+                <p class="row-desc" id="ws-ro-hints-desc">如果 Gemini 网页端等客户端每次改文件都要你点一次「允许」，打开它就能免去频繁确认。只影响客户端是否弹窗，你在这里设的权限档位、只读隔离、暂停写入和目录保护全部照常生效。</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
@@ -385,13 +385,13 @@ __CONSOLE_CSS__
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-ui-access-title">控制台访问范围 (/ui)</span>
-                  <span class="pill" id="ws-ui-access-badge">仅限本机 (127.0.0.1)</span>
+                  <span id="ws-ui-access-title">从其他设备打开本页</span>
+                  <span class="pill" id="ws-ui-access-badge">仅本机可用</span>
                 </div>
-                <p class="row-desc" id="ws-ui-access-desc">默认仅限本机免密访问。无头 Linux 或局域网远程访问需在宿主机显式启动: gembridge up --workspace &lt;dir&gt; --ui-lan (启用私网 CIDR + Token 登录，公网反代仍返回 404)。</p>
+                <p class="row-desc" id="ws-ui-access-desc">默认只能在这台电脑打开。如果装在另一台电脑或 Linux 服务器上，想用笔记本或手机在同一个 Wi-Fi / Tailscale 下管理，请在那台机器上加 --ui-lan 启动（打开时需输入网关密码，外网依然无法访问）。</p>
               </div>
               <div class="row-ctrl">
-                <button type="button" class="btn btn-sm" id="ws-copy-lan-cmd-btn" data-action="copy-ui-lan-cmd">复制启动命令</button>
+                <button type="button" class="btn btn-sm" id="ws-copy-lan-cmd-btn" data-action="copy-ui-lan-cmd">复制开启命令</button>
               </div>
             </div>
           </div>
@@ -881,13 +881,13 @@ __CONSOLE_CSS__
 
     <div id="ha-panel-http" hidden>
       <div class="field">
-        <label for="ha-url" id="ha-url-lbl">远程 MCP 地址 (Streamable HTTP)</label>
+        <label for="ha-url" id="ha-url-lbl">远程 MCP 网址</label>
         <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://mcp.example.com/mcp 或 http://100.x.y.z:8787/mcp/ro">
         <span class="field-hint" id="ha-url-hint" hidden></span>
       </div>
       <label class="check-line" id="ha-lan-http-wrap" hidden style="margin-bottom:10px">
         <input type="checkbox" id="ha-allow-priv-http">
-        <span id="ha-allow-priv-http-lbl">允许明文内网 HTTP（仅限可信局域网，如未启用 HTTPS 的家庭设备）</span>
+        <span id="ha-allow-priv-http-lbl">允许通过未加密的局域网 http:// 连接（仅限家里或公司可信内网）</span>
       </label>
       <div class="field">
         <label for="ha-headers" id="ha-headers-lbl">自定义请求头 (可选，每行 Header: Value)</label>
@@ -898,7 +898,7 @@ __CONSOLE_CSS__
         <input type="checkbox" id="ha-clear-headers">
         <span id="ha-clear-headers-lbl">清除已保存的请求头</span>
       </label>
-      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">支持第三方远程 MCP (OAuth 2.1 PKCE 可留空请求头，401 探测后点登录) 或挂接另一台设备的 GemBridge (/mcp 或 /mcp/ro，推荐设为目录模式)。</p>
+      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">可填在线 MCP 服务地址（支持网页登录的服务直接留空请求头保存，提示需登录时再点「登录」即可），也可以填你另一台电脑的 GemBridge 地址（如 http://100.x.y.z:8787/mcp/ro，建议选目录模式省额度）。</p>
       <div class="hub-oauth-bar" id="ha-edit-oauth-row" hidden>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">OAuth 2.1 状态</span>
