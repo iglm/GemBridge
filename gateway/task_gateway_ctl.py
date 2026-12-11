@@ -156,6 +156,10 @@ def _build_context(home_arg: str = "") -> CtlContext:
     state_dir = home_dir / "state"
     log_dir = home_dir / "logs"
     bind_port = cfg.get_bind_port(home_dir)
+    try:
+        probe_host = cfg.get_probe_host(home_dir)
+    except ValueError:
+        probe_host = "127.0.0.1"
     return CtlContext(
         home_dir=home_dir,
         env_file=env_file,
@@ -164,7 +168,7 @@ def _build_context(home_arg: str = "") -> CtlContext:
         pid_file=state_dir / "task_gateway.pid",
         stderr_log=log_dir / "task_gateway_stderr.log",
         bind_port=bind_port,
-        local_health=f"http://127.0.0.1:{bind_port}/health",
+        local_health=f"http://{probe_host}:{bind_port}/health",
     )
 
 

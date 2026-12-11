@@ -13,6 +13,8 @@ let activeDiffCpId = "";
 let discoveredSources = [];
 let consecutiveFetchFailures = 0;
 let isGatewayOffline = false;
+const uiAccessMode = (typeof UI_ACCESS_MODE === "string" && UI_ACCESS_MODE === "lan") ? "lan" : "loopback";
+let uiLocked = (typeof UI_AUTH_REQUIRED === "boolean") ? UI_AUTH_REQUIRED : false;
 
 const MAX_OPEN_JOBS = 40;
 const MAX_OPEN_AUDIT = 60;
@@ -274,8 +276,17 @@ function applyStaticLabels() {
   document.querySelectorAll("[data-lang-btn]").forEach(b => {
     b.setAttribute("aria-pressed", String(b.dataset.langBtn === currentLang));
   });
-  setText("rail-lock-note", L.railLock);
+  setText("rail-lock-note", uiAccessMode === "lan" ? L.railLockLan : L.railLock);
   setText("rail-offline-badge", L.offlineBadge);
+  setText("btn-ui-logout", L.uiLogout);
+  setText("login-mode-pill", L.loginModePill);
+  setText("login-title", L.loginTitle);
+  setText("login-sub", L.loginSub);
+  setText("login-tok-lbl", L.loginTokLbl);
+  const loginTokIn = document.getElementById("ui-login-token");
+  if (loginTokIn) loginTokIn.placeholder = L.loginTokPh;
+  setText("login-submit-btn", L.loginSubmit);
+  setText("login-http-hint", L.loginHttpHint);
 
   // Onboarding
   setText("ob-title", L.obTitle);
@@ -610,6 +621,81 @@ function setDlgErr(id, msg) {
 
 let activeUiCsrf = UI_CSRF;
 
+function syncAuthGateUI() {
+  const gate = document.getElementById("ui-login-gate");
+  const shell = document.getElementById("app-shell");
+  const logoutBtn = document.getElementById("btn-ui-logout");
+  const httpHint = document.getElementById("login-http-hint");
+  if (gate) gate.hidden = !uiLocked;
+  if (shell) shell.hidden = uiLocked;
+  if (logoutBtn) logoutBtn.hidden = uiLocked || uiAccessMode !== "lan";
+  if (httpHint) httpHint.hidden = (window.location.protocol !== "http:");
+}
+
+function enterUiLoginGate(expired) {
+  uiLocked = true;
+  activeUiCsrf = "";
+  latestData = null;
+  stopJobLogPoll();
+  document.querySelectorAll("dialog[open]").forEach(d => {
+    try { d.close("cancel"); } catch (e) {}
+  });
+  syncAuthGateUI();
+  setDlgErr("login-err", expired ? tr().loginExpired : "");
+  const tokIn = document.getElementById("ui-login-token");
+  if (tokIn) {
+    tokIn.value = "";
+    try { tokIn.focus(); } catch (e) {}
+  }
+}
+
+async function submitUiLogin(ev) {
+  if (ev) ev.preventDefault();
+  const L = tr();
+  const tokIn = document.getElementById("ui-login-token");
+  const btn = document.getElementById("login-submit-btn");
+  const rawTok = tokIn ? tokIn.value.trim() : "";
+  if (!rawTok) {
+    setDlgErr("login-err", L.loginNeedTok);
+    return;
+  }
+  setDlgErr("login-err", "");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = L.loginSubmitting;
+  }
+  try {
+    const r = await fetch("/_local/api/auth/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: rawTok })
+    });
+    let data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + r.status));
+    }
+    if (tokIn) tokIn.value = "";
+    activeUiCsrf = String(data.csrf || "");
+    uiLocked = false;
+    consecutiveFetchFailures = 0;
+    pollSkipTicks = 0;
+    syncAuthGateUI();
+    showToast(L.toastLoggedIn);
+    await refresh(false);
+    if (currentView === "hub") loadHubPresets(false);
+    if (currentView === "memory") ensureMemoryViewLoaded();
+  } catch (e) {
+    setDlgErr("login-err", (e && e.message) ? e.message : "Login failed");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = tr().loginSubmit;
+    }
+  }
+}
+
 async function refreshUiCsrfToken() {
   try {
     const r = await fetch("/ui", { cache: "no-store", credentials: "same-origin" });
@@ -627,11 +713,16 @@ async function refreshUiCsrfToken() {
 async function apiPost(path, body, _retried) {
   const r = await fetch(path, {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-GemBridge-UI-CSRF": activeUiCsrf },
     body: JSON.stringify(body || {})
   });
   let data = {};
   try { data = await r.json(); } catch (e) {}
+  if (r.status === 401) {
+    enterUiLoginGate(true);
+    throw new Error(data.error || tr().loginExpired);
+  }
   if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
     const refreshed = await refreshUiCsrfToken();
     if (refreshed) {
@@ -647,10 +738,15 @@ async function apiPost(path, body, _retried) {
 async function apiDelete(path, _retried) {
   const r = await fetch(path, {
     method: "DELETE",
+    credentials: "same-origin",
     headers: { "X-GemBridge-UI-CSRF": activeUiCsrf }
   });
   let data = {};
   try { data = await r.json(); } catch (e) {}
+  if (r.status === 401) {
+    enterUiLoginGate(true);
+    throw new Error(data.error || tr().loginExpired);
+  }
   if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
     const refreshed = await refreshUiCsrfToken();
     if (refreshed) {
@@ -970,6 +1066,8 @@ function humanizeAuditEvent(a) {
     return zh ? "MCP 协议交互" : "MCP request";
   }
   if (p.startsWith("/oauth/")) return (zh ? "OAuth 授权操作 " : "OAuth ") + p.replace("/oauth/", "");
+  if (p === "/_local/api/auth/login") return zh ? "局域网控制台登录" : "LAN console sign-in";
+  if (p === "/_local/api/auth/logout") return zh ? "退出控制台会话" : "Console sign-out";
   if (p === "/_local/api/pause") return det.writes_paused ? (zh ? "开启紧急写入暂停" : "Enabled emergency write pause") : (zh ? "恢复工作区写入" : "Resumed workspace writes");
   if (p === "/_local/api/config") return zh ? "热更新网关配置" : "Updated live gateway config";
   if (p === "/_local/api/runtime-url") return zh ? "同步运行期隧道地址" : "Synced runtime tunnel URL";
@@ -1358,7 +1456,11 @@ async function loadHubPresets(manual) {
   lastSig.hubPresets = "";
   renderHubPresets();
   try {
-    const r = await fetch("/_local/api/hub/presets", { cache: "no-store" });
+    const r = await fetch("/_local/api/hub/presets", { cache: "no-store", credentials: "same-origin" });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
     let data = {};
     try { data = await r.json(); } catch (e) {}
     if (!r.ok || data.ok === false) {
@@ -1770,7 +1872,7 @@ function render(d) {
     verEl.textContent = shortVer;
     verEl.title = fullVer;
   }
-  setText("rail-port", "127.0.0.1:" + (d.port || ""));
+  setText("rail-port", (window.location.hostname || "127.0.0.1") + ":" + (d.port || ""));
   setText("rail-sync", fmtTime(Date.now() / 1000));
   syncVisibleView();
 
@@ -1794,10 +1896,15 @@ let refreshInFlight = false;
 let pollSkipTicks = 0;
 
 async function refresh(manual) {
+  if (uiLocked) return;
   if (!manual && refreshInFlight) return;
   refreshInFlight = true;
   try {
-    const r = await fetch("/_local/api/overview", { cache: "no-store" });
+    const r = await fetch("/_local/api/overview", { cache: "no-store", credentials: "same-origin" });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
     if (!r.ok) {
       throw new Error("HTTP " + r.status);
     }
@@ -2136,7 +2243,11 @@ async function fetchJobLogOnce(jid, initial) {
   const cmdEl = document.getElementById("job-log-cmd");
   const cancelBtn = document.getElementById("job-log-cancel");
   try {
-    const r = await fetch("/_local/api/jobs/" + encodeURIComponent(jid) + "/output", { cache: "no-store" });
+    const r = await fetch("/_local/api/jobs/" + encodeURIComponent(jid) + "/output", { cache: "no-store", credentials: "same-origin" });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
     let d = {};
     try { d = await r.json(); } catch (e) {}
     if (!r.ok || d.ok === false || !d.job) {
@@ -2425,7 +2536,11 @@ async function loadMemory(showErrToast) {
     if (pinned) params.set("pinned", "true");
     params.set("limit", "100");
 
-    const r = await fetch("/_local/api/memory?" + params.toString(), { cache: "no-store" });
+    const r = await fetch("/_local/api/memory?" + params.toString(), { cache: "no-store", credentials: "same-origin" });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
     let data = {};
     try { data = await r.json(); } catch (e) {}
     if (reqId !== memReqSeq) return;
@@ -2561,7 +2676,11 @@ async function loadCollab(showErrToast) {
     if (kind) params.set("kind", kind);
     params.set("limit", "80");
 
-    const r = await fetch("/_local/api/collab?" + params.toString(), { cache: "no-store" });
+    const r = await fetch("/_local/api/collab?" + params.toString(), { cache: "no-store", credentials: "same-origin" });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
     let data = {};
     try { data = await r.json(); } catch (e) {}
     if (reqId !== collabReqSeq) return;
@@ -2862,7 +2981,11 @@ async function exportMemoryMarkdown() {
   const scEl = document.getElementById("mem-filter-scope");
   const sc = scEl ? scEl.value.trim() : "";
   const qs = sc ? ("?scope=" + encodeURIComponent(sc)) : "";
-  const r = await fetch("/_local/api/memory/export" + qs, { cache: "no-store" });
+  const r = await fetch("/_local/api/memory/export" + qs, { cache: "no-store", credentials: "same-origin" });
+  if (r.status === 401) {
+    enterUiLoginGate(true);
+    return;
+  }
   let data = {};
   try { data = await r.json(); } catch (e) {}
   if (!r.ok || data.ok === false) {
@@ -3013,6 +3136,12 @@ document.addEventListener("click", async (ev) => {
   try {
     if (act === "hide-toast") { hideToast(); return; }
     if (act === "close-dialog") { closeModal(actEl.dataset.dialog); return; }
+    if (act === "ui-logout") {
+      try { await apiPost("/_local/api/auth/logout", {}); } catch (e) {}
+      enterUiLoginGate(false);
+      showToast(L.toastLoggedOut);
+      return;
+    }
     if (act === "manual-refresh") { await refresh(true); return; }
     if (act === "jump-view") { setView(actEl.dataset.view); return; }
     if (act === "open-revoke") { openModal("revoke-dialog"); return; }
@@ -3742,7 +3871,7 @@ window.addEventListener("storage", (ev) => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !document.querySelector("dialog[open]")) {
+  if (!uiLocked && !document.hidden && !document.querySelector("dialog[open]")) {
     refresh(false);
   }
 });
@@ -3771,20 +3900,33 @@ if (visionProvSelect) {
   visionProvSelect.addEventListener("change", syncVisionDialogFields);
 }
 
+const uiLoginForm = document.getElementById("ui-login-form");
+if (uiLoginForm) {
+  uiLoginForm.addEventListener("submit", submitUiLogin);
+}
+
 wireAllDialogs();
 applyTheme(document.documentElement.dataset.theme || "light", false);
 applyStaticLabels();
+syncAuthGateUI();
 syncVisibleView();
 syncMemorySubTabUI();
-refresh(false);
-if (currentView === "hub") {
-  loadHubPresets(false);
-}
-if (currentView === "memory") {
-  ensureMemoryViewLoaded();
+if (!uiLocked) {
+  refresh(false);
+  if (currentView === "hub") {
+    loadHubPresets(false);
+  }
+  if (currentView === "memory") {
+    ensureMemoryViewLoaded();
+  }
+} else {
+  const loginTokInit = document.getElementById("ui-login-token");
+  if (loginTokInit) {
+    try { loginTokInit.focus(); } catch (e) {}
+  }
 }
 setInterval(() => {
-  if (document.hidden || document.querySelector("dialog[open]")) return;
+  if (uiLocked || document.hidden || document.querySelector("dialog[open]")) return;
   tickLeaseCountdowns();
   if (pollSkipTicks > 0) {
     pollSkipTicks -= 1;

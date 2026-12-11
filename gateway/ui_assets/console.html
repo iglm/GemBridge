@@ -24,7 +24,42 @@ __CONSOLE_CSS__
 </style>
 </head>
 <body>
-<div class="shell">
+<section class="login-gate" id="ui-login-gate" hidden aria-labelledby="login-title">
+  <div class="login-card">
+    <div class="login-head">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 17V9a8 8 0 0 1 16 0v8"/>
+          <path d="M2 17h20"/>
+          <path d="M9 17v-4.5a3 3 0 0 1 6 0V17"/>
+        </svg>
+      </div>
+      <div class="login-head-text">
+        <div class="brand-head-line">
+          <span class="brand-name">GemBridge</span>
+          <span class="brand-ver">__SHORT_VERSION__</span>
+        </div>
+        <span class="pill" id="login-mode-pill">LAN</span>
+      </div>
+      <div class="seg" role="group" aria-label="语言">
+        <button type="button" data-lang-btn="zh" aria-pressed="true">中</button>
+        <button type="button" data-lang-btn="en" aria-pressed="false">EN</button>
+      </div>
+    </div>
+    <h1 class="login-title" id="login-title">局域网控制台登录</h1>
+    <p class="login-sub" id="login-sub">请输入宿主机 gateway.env 中的 TASK_GATEWAY_TOKEN 以解锁控制台。</p>
+    <div class="dlg-err" id="login-err"></div>
+    <form class="login-form" id="ui-login-form" autocomplete="off">
+      <div class="field">
+        <label for="ui-login-token" id="login-tok-lbl">访问令牌 (TASK_GATEWAY_TOKEN)</label>
+        <input type="password" class="input mono full" id="ui-login-token" name="token" autocomplete="current-password" placeholder="粘贴 64 位访问令牌...">
+      </div>
+      <button type="submit" class="btn btn-primary full" id="login-submit-btn">登录控制台</button>
+    </form>
+    <p class="login-hint" id="login-http-hint" hidden>提示: 当前为局域网明文 HTTP 连接，请仅在可信私有局域网或 Tailscale 网段 (100.x.y.z) 中使用。</p>
+  </div>
+</section>
+<div class="shell" id="app-shell">
   <aside class="rail" aria-label="主导航">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
@@ -96,6 +131,7 @@ __CONSOLE_CSS__
         <span id="rail-lock-note">本机回环</span>
         <span class="mono" id="rail-sync">--:--:--</span>
       </div>
+      <button type="button" class="btn btn-ghost btn-xs full" id="btn-ui-logout" data-action="ui-logout" hidden>退出登录</button>
     </div>
   </aside>
 
@@ -998,6 +1034,8 @@ __I18N_JS__
 <script nonce="__CSP_NONCE__">
 const UI_CSRF = __UI_CSRF_JSON__;
 const DEFAULT_VERSION = __DEFAULT_VERSION_JSON__;
+const UI_AUTH_REQUIRED = __UI_AUTH_REQUIRED_JSON__;
+const UI_ACCESS_MODE = __UI_ACCESS_MODE_JSON__;
 __APP_JS__
 </script>
 </body>

@@ -709,6 +709,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "ok": True,
         "version": mcp_server.MCP_SERVER_VERSION,
         "port": ctx.bind_port,
+        "ui_allow_lan": bool(ctx.ui_allow_lan),
         "mcp_url": mcp_url,
         "setup_required": bool(snap["setup_required"]),
         "security_profile": snap["security_profile"],
@@ -864,20 +865,35 @@ def _compute_live_mcp_url(ctx: GatewayContext) -> str:
     return f"http://127.0.0.1:{ctx.bind_port}/mcp"
 
 
-def _guard_local_control(
+def _guard_local_control_with_peer(
     ctx: GatewayContext,
     request: Request,
     *,
+    require_csrf: bool = True,
     allow_bearer: bool = True,
     allow_csrf: bool = True,
-) -> Response | None:
+) -> tuple[Response | None, str]:
+    guard = getattr(ctx, "ui_guard", None)
+    if guard is not None:
+        blocked, peer_str, _mode = guard.guard(
+            request,
+            require_csrf=require_csrf,
+            allow_loopback_bearer=allow_bearer,
+            allow_csrf=allow_csrf,
+        )
+        return blocked, (peer_str or "127.0.0.1")
+    # Fallback when _guard_local_control is invoked directly without build_ui_bridge
     if not local_ui.is_strict_local_request(request, ctx.bind_port):
-        return Response(status_code=404)
+        return Response(status_code=404), ""
+    peer_addr = local_ui._parse_peer_ip(request.client.host if request.client else "")
+    peer_str = str(peer_addr) if peer_addr is not None else "127.0.0.1"
+    if not require_csrf:
+        return None, peer_str
     if allow_bearer:
         tok = _extract_bearer_token(request.headers.get("authorization", ""))
         cur_tok = ctx.runtime.get_api_token()
         if tok and cur_tok and hmac.compare_digest(tok, cur_tok):
-            return None
+            return None, peer_str
     if allow_csrf and ctx.local_ui_csrf:
         if local_ui._is_valid_local_origin(request, ctx.bind_port):
             got = (
@@ -886,12 +902,32 @@ def _guard_local_control(
                 or ""
             ).strip()
             if got and hmac.compare_digest(got, ctx.local_ui_csrf):
-                return None
-    return JSONResponse(
-        {"ok": False, "error": "Unauthorized local control request (requires valid UI CSRF or Bearer token)"},
-        status_code=403,
-        headers=_LOCAL_NO_STORE,
+                return None, peer_str
+    return (
+        JSONResponse(
+            {"ok": False, "error": "Unauthorized local control request (requires valid UI CSRF or Bearer token)"},
+            status_code=403,
+            headers=_LOCAL_NO_STORE,
+        ),
+        peer_str,
     )
+
+
+def _guard_local_control(
+    ctx: GatewayContext,
+    request: Request,
+    *,
+    allow_bearer: bool = True,
+    allow_csrf: bool = True,
+) -> Response | None:
+    blocked, _peer = _guard_local_control_with_peer(
+        ctx,
+        request,
+        require_csrf=True,
+        allow_bearer=allow_bearer,
+        allow_csrf=allow_csrf,
+    )
+    return blocked
 
 
 def _extract_local_ui_csrf(ui_routes: list[Route]) -> str:
@@ -922,12 +958,13 @@ def _extract_local_ui_csrf(ui_routes: list[Route]) -> str:
 def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
     """Build `/ui` and `/_local/api/*` Starlette routes bound to `ctx`."""
 
+    guard_box: list[local_ui.UiAccessGuard] = []
     local_ui_routes = local_ui.build_local_ui_routes(
         bind_port=ctx.bind_port,
         api_token=ctx.runtime.get_api_token,
         get_overview=lambda: _build_local_ui_overview(ctx),
         set_writes_paused=ctx.set_writes_paused,
-        cancel_job=lambda jid: _cancel_job_by_id(ctx, jid, "127.0.0.1"),
+        cancel_job=lambda jid, peer_ip="127.0.0.1": _cancel_job_by_id(ctx, jid, peer_ip),
         get_job_output=lambda jid: _ui_get_job_output(ctx, jid),
         revoke_all_oauth=ctx.oauth_store.revoke_all_tokens,
         audit_event=lambda ip, method, path, status, detail=None: audit_event(ctx, ip, method, path, status, detail),
@@ -944,11 +981,17 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         hub_refresh=lambda name: _ui_hub_refresh(ctx, name),
         hub_delete=lambda name: _ui_hub_delete(ctx, name),
         hub_batch=lambda payload: _ui_hub_batch(ctx, payload),
+        ui_allow_lan=ctx.ui_allow_lan,
+        ui_allowed_cidrs=ctx.ui_allowed_cidrs,
+        ui_allowed_hosts=ctx.ui_allowed_hosts,
+        guard_out=guard_box,
     )
+    if guard_box:
+        ctx.ui_guard = guard_box[0]
     ctx.local_ui_csrf = _extract_local_ui_csrf(local_ui_routes)
 
     async def handle_local_runtime_url(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         try:
@@ -978,7 +1021,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
         mcp_url = _compute_live_mcp_url(ctx)
-        audit_event(ctx, "127.0.0.1", "POST", "/_local/api/runtime-url", 200, {"persist": persist, "has_url": bool(pub)})
+        audit_event(ctx, peer_str, "POST", "/_local/api/runtime-url", 200, {"persist": persist, "has_url": bool(pub)})
         return JSONResponse(
             {"ok": True, "public_url": pub, "mcp_url": mcp_url, "persisted": persist},
             status_code=200,
@@ -986,7 +1029,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         )
 
     async def handle_local_pairing_code(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         ttl_sec = 120
@@ -1027,7 +1070,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         mcp_url = _compute_live_mcp_url(ctx)
         audit_event(
             ctx,
-            "127.0.0.1",
+            peer_str,
             "POST",
             "/_local/api/oauth/pairing-code",
             200,
@@ -1048,8 +1091,9 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         )
 
     async def handle_local_hub_presets(request: Request) -> Response:
-        if not local_ui.is_strict_local_request(request, ctx.bind_port):
-            return Response(status_code=404)
+        blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
+        if blocked is not None:
+            return blocked
         try:
             presets = await asyncio.to_thread(ctx.mcp_hub.list_presets)
         except Exception as exc:
@@ -1057,7 +1101,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         return JSONResponse({"ok": True, "presets": presets}, status_code=200, headers=_LOCAL_NO_STORE)
 
     async def handle_local_hub_preset(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         try:
@@ -1081,7 +1125,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             srv_name = str((res.get("server") or {}).get("name") or cfg_obj.get("name") or "").strip()
             if srv_name:
                 asyncio.create_task(ctx.mcp_hub.probe_server(srv_name))
-        audit_event(ctx, "127.0.0.1", "POST", "/_local/api/hub/preset", 200, {"preset_id": preset_id[:64]})
+        audit_event(ctx, peer_str, "POST", "/_local/api/hub/preset", 200, {"preset_id": preset_id[:64]})
         return JSONResponse({"ok": True, "preset_id": preset_id, **res}, status_code=200, headers=_LOCAL_NO_STORE)
 
     def _parse_local_bool(raw: Any, default: bool = False) -> bool:
@@ -1106,8 +1150,9 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         return obj, None
 
     async def handle_local_memory_list(request: Request) -> Response:
-        if not local_ui.is_strict_local_request(request, ctx.bind_port):
-            return Response(status_code=404)
+        blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
+        if blocked is not None:
+            return blocked
         qp = request.query_params
         try:
             q = (qp.get("q") or "").strip()
@@ -1146,7 +1191,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
 
     async def handle_local_memory_save(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         body, err_resp = await _read_optional_local_json(request, max_bytes=256 * 1024)
@@ -1181,7 +1226,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 pinned=pinned_arg,
                 mem_id=mem_id,
             )
-            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/memory", 200, {"action": res.get("action"), "id": res.get("id"), "scope": scope})
+            audit_event(ctx, peer_str, "POST", "/_local/api/memory", 200, {"action": res.get("action"), "id": res.get("id"), "scope": scope})
             return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1191,7 +1236,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_memory_pin(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         mem_id = (request.path_params.get("mem_id") or "").strip()
@@ -1206,7 +1251,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         pinned = bool(body["pinned"])
         try:
             res = await asyncio.to_thread(ctx.memory.set_pinned, mem_id, pinned, trust_tier="human")
-            audit_event(ctx, "127.0.0.1", "POST", f"/_local/api/memory/{mem_id}/pin", 200, {"id": mem_id, "pinned": pinned})
+            audit_event(ctx, peer_str, "POST", f"/_local/api/memory/{mem_id}/pin", 200, {"id": mem_id, "pinned": pinned})
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1216,7 +1261,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_memory_promote(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         mem_id = (request.path_params.get("mem_id") or "").strip()
@@ -1229,7 +1274,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         pinned = bool(body.get("pinned", True))
         try:
             res = await asyncio.to_thread(ctx.memory.promote_to_human, mem_id, pinned=pinned)
-            audit_event(ctx, "127.0.0.1", "POST", f"/_local/api/memory/{mem_id}/promote", 200, {"id": mem_id, "pinned": pinned})
+            audit_event(ctx, peer_str, "POST", f"/_local/api/memory/{mem_id}/promote", 200, {"id": mem_id, "pinned": pinned})
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except KeyError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
@@ -1237,7 +1282,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_memory_delete(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         mem_id = (request.path_params.get("mem_id") or "").strip()
@@ -1252,7 +1297,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     status_code=404,
                     headers=_LOCAL_NO_STORE,
                 )
-            audit_event(ctx, "127.0.0.1", "DELETE", f"/_local/api/memory/{mem_id}", 200, {"id": mem_id, "hard": hard})
+            audit_event(ctx, peer_str, "DELETE", f"/_local/api/memory/{mem_id}", 200, {"id": mem_id, "hard": hard})
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1262,8 +1307,9 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_memory_export(request: Request) -> Response:
-        if not local_ui.is_strict_local_request(request, ctx.bind_port):
-            return Response(status_code=404)
+        blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
+        if blocked is not None:
+            return blocked
         qp = request.query_params
         try:
             scope = (qp.get("scope") or "").strip()
@@ -1276,8 +1322,9 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
 
     async def handle_local_collab_list(request: Request) -> Response:
-        if not local_ui.is_strict_local_request(request, ctx.bind_port):
-            return Response(status_code=404)
+        blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
+        if blocked is not None:
+            return blocked
         qp = request.query_params
         try:
             scope = (qp.get("scope") or "").strip()
@@ -1315,7 +1362,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
 
     async def handle_local_collab_post(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         body, err_resp = await _read_optional_local_json(request, max_bytes=128 * 1024)
@@ -1341,7 +1388,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 trust_tier="human",
                 to_author=to_author,
             )
-            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/collab/post", 200, {"seq": res.get("seq"), "kind": kind, "thread_id": thread_id})
+            audit_event(ctx, peer_str, "POST", "/_local/api/collab/post", 200, {"seq": res.get("seq"), "kind": kind, "thread_id": thread_id})
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1349,7 +1396,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_collab_promote(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         body, err_resp = await _read_optional_local_json(request, max_bytes=256 * 1024)
@@ -1383,7 +1430,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             )
             audit_event(
                 ctx,
-                "127.0.0.1",
+                peer_str,
                 "POST",
                 "/_local/api/collab/promote",
                 200,
@@ -1396,7 +1443,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_collab_lease_release(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         lease_id = (request.path_params.get("lease_id") or "").strip()
@@ -1411,7 +1458,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             )
             audit_event(
                 ctx,
-                "127.0.0.1",
+                peer_str,
                 "POST",
                 f"/_local/api/collab/leases/{lease_id}/release",
                 200,
@@ -1422,7 +1469,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_oauth_grant_alias(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         family_id = (request.path_params.get("family_id") or "").strip()
@@ -1437,7 +1484,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             grant = await asyncio.to_thread(ctx.oauth_store.set_grant_alias, family_id, alias)
             audit_event(
                 ctx,
-                "127.0.0.1",
+                peer_str,
                 "POST",
                 f"/_local/api/oauth/grants/{family_id}/alias",
                 200,
@@ -1450,7 +1497,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
     async def handle_local_oauth_grant_profile(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         family_id = (request.path_params.get("family_id") or "").strip()
@@ -1488,7 +1535,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         oauth_grants = await asyncio.to_thread(ctx.oauth_store.list_grants) if hasattr(ctx.oauth_store, "list_grants") else []
         audit_event(
             ctx,
-            "127.0.0.1",
+            peer_str,
             "POST",
             f"/_local/api/oauth/grants/{family_id}/profile",
             200,
@@ -1513,7 +1560,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         )
 
     async def handle_local_oauth_grant_revoke(request: Request) -> Response:
-        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
             return blocked
         family_id = (request.path_params.get("family_id") or "").strip()
@@ -1523,7 +1570,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             revoked = await asyncio.to_thread(ctx.oauth_store.revoke_grant, family_id)
             audit_event(
                 ctx,
-                "127.0.0.1",
+                peer_str,
                 "POST",
                 f"/_local/api/oauth/grants/{family_id}/revoke",
                 200,

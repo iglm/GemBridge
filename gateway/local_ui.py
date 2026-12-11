@@ -1,28 +1,38 @@
 #!/usr/bin/env python3
 """
-Loopback-only Local Control Center (`GET /ui` + `/_local/api/*`) for GemBridge.
+Local Control Center (`GET /ui` + `/_local/api/*`) for GemBridge.
 
 Security invariants:
 - Strictly refuses ANY request that arrived through a proxy/tunnel (X-Forwarded-*,
-  Forwarded, CF-Connecting-IP, Tailscale-*, Via) or non-loopback peer/Host -> 404.
+  Forwarded, CF-*, Tailscale-*, Via, X-Real-IP, True-Client-IP, CDN-Loop) -> 404.
+- Default mode is strictly loopback-only (`127.0.0.1` / `::1`, zero-login UX).
+- Opt-in LAN mode (`TASK_GATEWAY_UI_ALLOW_LAN=1`) restricts non-loopback peers to
+  validated private/Tailscale CIDRs + strict Host/Origin DNS-rebinding guards,
+  requires master `TASK_GATEWAY_TOKEN` login into a per-app HttpOnly SameSite=Strict
+  session cookie with per-session CSRF, dedicated login rate limiting, and instant
+  invalidation on token rotation or logout.
 - Never embeds raw TASK_GATEWAY_TOKEN in HTML or GET /_local/api/overview.
-- ALL mutating endpoints, on-demand token copy, folder browsing, checkpoint diffing,
-  and MCP hub discovery require BOTH a per-process CSRF header (`X-GemBridge-UI-CSRF`)
-  AND a strict loopback `Origin`/`Referer` header.
 - Zero external fonts, scripts, or CDNs (per-render nonce CSP for <script>).
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
+from dataclasses import dataclass
 import functools
+import hashlib
 import hmac
 import importlib.resources
 import inspect
+import ipaddress
 import json
+from pathlib import Path
 import re
 import secrets
-from pathlib import Path
+import socket
+import threading
+import time
 from typing import Any, Awaitable, Callable
 
 from starlette.requests import Request
@@ -31,11 +41,14 @@ from starlette.routing import Route
 
 try:
     from gateway import __version__ as _PKG_VERSION
+    from gateway import config as _cfg
 except Exception:
     try:
         from . import __version__ as _PKG_VERSION  # type: ignore[no-redef]
+        from . import config as _cfg  # type: ignore[no-redef]
     except Exception:
         _PKG_VERSION = "0.10.1"
+        _cfg = None  # type: ignore[assignment]
 
 UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.10.1")
 
@@ -47,9 +60,32 @@ _PROXY_HEADERS = (
     "cf-connecting-ip",
     "cf-ray",
     "tailscale-user-login",
+    "tailscale-funnel-request",
     "via",
     "x-real-ip",
+    "true-client-ip",
+    "cdn-loop",
 )
+_PROXY_HEADER_SET = frozenset(_PROXY_HEADERS)
+_PROXY_HEADER_PREFIXES = ("x-forwarded-", "cf-", "tailscale-")
+
+UI_SESSION_COOKIE_NAME = "gembridge_ui_sess"
+UI_SESSION_TTL_SEC = 12 * 3600
+UI_MAX_SESSIONS = 32
+UI_LOGIN_WINDOW_S = 300.0
+UI_LOGIN_MAX_FAILS = 8
+UI_LOGIN_MAX_TRACKED_IPS = 256
+_MAX_LOGIN_JSON_BYTES = 4096
+
+_LAN_HOST_IP_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+_BRACKET_HOST_RE = re.compile(r"^\[([^\]]+)\](?::([0-9]{1,5}))?$")
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _MAX_UI_JSON_BYTES = 1024 * 1024  # 1 MiB cap for local UI JSON POST bodies
@@ -61,14 +97,417 @@ def get_active_ui_csrf() -> str:
     return _ACTIVE_UI_CSRF
 
 
-def is_strict_local_request(request: Request, bind_port: int) -> bool:
-    """Return True ONLY for direct local browser connections (never via Funnel/Cloudflare/proxy)."""
-    peer = request.client.host if request.client else ""
-    if peer not in ("127.0.0.1", "::1"):
-        return False
-    for hdr in _PROXY_HEADERS:
-        if request.headers.get(hdr):
+def has_proxy_headers(request: Request) -> bool:
+    """Return True if ANY reverse-proxy, Funnel, or Cloudflare Tunnel header is present."""
+    for hk, _hv in request.headers.items():
+        low = hk.lower()
+        if low in _PROXY_HEADER_SET or low.startswith(_PROXY_HEADER_PREFIXES):
+            return True
+    return False
+
+
+def _parse_peer_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    s = (raw or "").strip()
+    if not s or len(s) > 64:
+        return None
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _parse_host_header(raw_host: str) -> tuple[str, int | None, bool] | None:
+    """Parse HTTP Host header into `(canonical_host, port_or_None, is_ip_literal)` safely."""
+    s = (raw_host or "").strip()
+    if not s or len(s) > 260:
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in (",", "/", "@", "\\", "*") for ch in s):
+        return None
+    low = s.lower()
+    if low.startswith("["):
+        m = _BRACKET_HOST_RE.fullmatch(low)
+        if not m:
+            return None
+        ip_raw, port_raw = m.group(1), m.group(2)
+        try:
+            addr = ipaddress.ip_address(ip_raw)
+        except ValueError:
+            return None
+        if not isinstance(addr, ipaddress.IPv6Address):
+            return None
+        port: int | None = None
+        if port_raw is not None:
+            port = int(port_raw)
+            if not (1 <= port <= 65535):
+                return None
+        return f"[{addr}]", port, True
+    if low.count(":") > 1:
+        return None
+    port = None
+    host_part = low
+    if ":" in low:
+        host_part, port_raw = low.split(":", 1)
+        if not port_raw.isdigit():
+            return None
+        port = int(port_raw)
+        if not (1 <= port <= 65535):
+            return None
+    host_part = host_part.rstrip(".")
+    if not host_part:
+        return None
+    try:
+        addr4 = ipaddress.ip_address(host_part)
+        if isinstance(addr4, ipaddress.IPv4Address):
+            return str(addr4), port, True
+        return None
+    except ValueError:
+        pass
+    if not _SAFE_HOSTNAME_RE.fullmatch(host_part):
+        return None
+    return host_part, port, False
+
+
+def _detect_local_hostnames() -> frozenset[str]:
+    names: set[str] = set()
+    try:
+        hn = (socket.gethostname() or "").strip().lower().rstrip(".")
+        if hn and _SAFE_HOSTNAME_RE.fullmatch(hn) and hn != "localhost":
+            names.add(hn)
+            short = hn.split(".", 1)[0]
+            if short and _SAFE_HOSTNAME_RE.fullmatch(short) and short != "localhost":
+                names.add(short)
+                names.add(f"{short}.local")
+    except OSError:
+        pass
+    return frozenset(names)
+
+
+def _extract_bearer_token(auth_header: str) -> str:
+    s = (auth_header or "").strip()
+    if len(s) >= 7 and s[:6].lower() == "bearer" and s[6].isspace():
+        return s[7:].strip()
+    return ""
+
+
+def _token_fingerprint(tok: str) -> bytes:
+    return hashlib.sha256(tok.encode("utf-8")).digest()
+
+
+@dataclass
+class _UiSession:
+    csrf: str
+    token_fp: bytes
+    peer_ip: str
+    created_at: float
+    expires_at: float
+
+
+class UiAccessGuard:
+    """
+    Unified per-instance access controller for `/ui` and ALL `/_local/api/*` routes.
+
+    Enforces:
+    1. Proxy/tunnel header kill-switch (-> 404 before peer classification).
+    2. Peer IP classification (loopback zero-login vs opt-in private/Tailscale LAN CIDR).
+    3. Strict Host & Origin/Referer/Sec-Fetch-Site DNS-rebinding & CSRF defenses.
+    4. Per-instance in-memory LAN session cookies with instant token-rotation invalidation.
+    5. Dedicated per-IP login failure rate-limit bucket isolated from API Bearer auth.
+    """
+
+    def __init__(
+        self,
+        *,
+        bind_port: int,
+        api_token: str | Callable[[], str],
+        process_csrf: str,
+        ui_allow_lan: bool = False,
+        ui_allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+        ui_allowed_hosts: tuple[str, ...] = (),
+        session_ttl_sec: int = UI_SESSION_TTL_SEC,
+        max_sessions: int = UI_MAX_SESSIONS,
+    ) -> None:
+        self.bind_port = int(bind_port)
+        self._api_token = api_token
+        self.process_csrf = process_csrf
+        self.ui_allow_lan = bool(ui_allow_lan)
+        if ui_allowed_cidrs:
+            self.ui_allowed_cidrs = tuple(ui_allowed_cidrs)
+        elif self.ui_allow_lan:
+            self.ui_allowed_cidrs = _LAN_HOST_IP_NETS
+        else:
+            self.ui_allowed_cidrs = ()
+        self.ui_allowed_hosts = frozenset(h.strip().lower().rstrip(".") for h in ui_allowed_hosts if h and h.strip())
+        self._local_hostnames = _detect_local_hostnames()
+        self.session_ttl_sec = max(60, int(session_ttl_sec))
+        self.max_sessions = max(1, int(max_sessions))
+        self._lock = threading.Lock()
+        self._sessions: collections.OrderedDict[bytes, _UiSession] = collections.OrderedDict()
+        self._login_fails: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
+
+    def get_api_token(self) -> str:
+        tok = self._api_token() if callable(self._api_token) else self._api_token
+        return str(tok or "").strip()
+
+    def _validate_lan_host(self, raw_host: str) -> str | None:
+        parsed = _parse_host_header(raw_host)
+        if parsed is None:
+            return None
+        host_canon, port, is_ip = parsed
+        if port is not None and port != self.bind_port:
+            return None
+        if is_ip:
+            ip_text = host_canon[1:-1] if host_canon.startswith("[") else host_canon
+            addr = _parse_peer_ip(ip_text)
+            if addr is None:
+                return None
+            # Reject loopback, wildcard (0.0.0.0/::), multicast, link-local, or public IPs for LAN peers.
+            if addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_link_local:
+                return None
+            if not any(addr.version == net.version and addr in net for net in _LAN_HOST_IP_NETS):
+                return None
+        else:
+            if host_canon == "localhost":
+                return None
+            if host_canon not in self._local_hostnames and host_canon not in self.ui_allowed_hosts:
+                return None
+        return f"{host_canon}:{port}" if port is not None else host_canon
+
+    def classify_request(self, request: Request) -> tuple[str, str, str] | None:
+        """
+        Return `(mode, peer_ip, validated_host)` or `None` (caller must return 404).
+        `mode` is `"loopback"` or `"lan"`.
+        """
+        if has_proxy_headers(request):
+            return None
+        peer_raw = request.client.host if request.client else ""
+        peer_addr = _parse_peer_ip(peer_raw)
+        if peer_addr is None:
+            return None
+        peer_str = str(peer_addr)
+        raw_host = (request.headers.get("host") or "").strip()
+
+        if peer_addr.is_loopback:
+            host_low = raw_host.lower()
+            allowed_hosts = {
+                "127.0.0.1",
+                f"127.0.0.1:{self.bind_port}",
+                "localhost",
+                f"localhost:{self.bind_port}",
+                "[::1]",
+                f"[::1]:{self.bind_port}",
+            }
+            if host_low not in allowed_hosts:
+                return None
+            return "loopback", peer_str, host_low
+
+        if not self.ui_allow_lan:
+            return None
+        if not any(peer_addr.version == net.version and peer_addr in net for net in self.ui_allowed_cidrs):
+            return None
+        validated_host = self._validate_lan_host(raw_host)
+        if validated_host is None:
+            return None
+        return "lan", peer_str, validated_host
+
+    def validate_origin(self, request: Request, mode: str, validated_host: str) -> bool:
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch == "cross-site":
             return False
+        if mode == "loopback":
+            return _is_valid_local_origin(request, self.bind_port)
+        scheme = request.url.scheme if request.url.scheme in ("http", "https") else "http"
+        expected = f"{scheme}://{validated_host}"
+        origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+        if origin:
+            return origin == expected
+        referer = (request.headers.get("referer") or "").strip().lower()
+        return referer == expected or referer.startswith(expected + "/")
+
+    def get_valid_session(self, request: Request) -> _UiSession | None:
+        raw_sid = (request.cookies.get(UI_SESSION_COOKIE_NAME) or "").strip()
+        if not raw_sid or len(raw_sid) > 256:
+            return None
+        cur_tok = self.get_api_token()
+        if not cur_tok:
+            return None
+        cur_fp = _token_fingerprint(cur_tok)
+        sid_key = hashlib.sha256(raw_sid.encode("utf-8")).digest()
+        now = time.monotonic()
+        with self._lock:
+            sess = self._sessions.get(sid_key)
+            if sess is None:
+                return None
+            if now >= sess.expires_at or not hmac.compare_digest(sess.token_fp, cur_fp):
+                self._sessions.pop(sid_key, None)
+                return None
+            self._sessions.move_to_end(sid_key)
+            return sess
+
+    def create_session(self, peer_ip: str, api_token_val: str) -> tuple[str, _UiSession]:
+        raw_sid = secrets.token_urlsafe(32)
+        sid_key = hashlib.sha256(raw_sid.encode("utf-8")).digest()
+        now = time.monotonic()
+        sess = _UiSession(
+            csrf=secrets.token_urlsafe(32),
+            token_fp=_token_fingerprint(api_token_val),
+            peer_ip=peer_ip,
+            created_at=now,
+            expires_at=now + self.session_ttl_sec,
+        )
+        with self._lock:
+            expired = [k for k, v in self._sessions.items() if now >= v.expires_at]
+            for k in expired:
+                self._sessions.pop(k, None)
+            while len(self._sessions) >= self.max_sessions:
+                self._sessions.popitem(last=False)
+            self._sessions[sid_key] = sess
+        return raw_sid, sess
+
+    def revoke_session(self, request: Request) -> bool:
+        raw_sid = (request.cookies.get(UI_SESSION_COOKIE_NAME) or "").strip()
+        if not raw_sid or len(raw_sid) > 256:
+            return False
+        sid_key = hashlib.sha256(raw_sid.encode("utf-8")).digest()
+        with self._lock:
+            return self._sessions.pop(sid_key, None) is not None
+
+    def set_session_cookie(self, response: Response, request: Request, raw_sid: str) -> None:
+        is_https = (request.url.scheme or "").lower() == "https"
+        response.set_cookie(
+            key=UI_SESSION_COOKIE_NAME,
+            value=raw_sid,
+            max_age=self.session_ttl_sec,
+            path="/",
+            httponly=True,
+            samesite="strict",
+            secure=is_https,
+        )
+
+    def clear_session_cookie(self, response: Response, request: Request) -> None:
+        is_https = (request.url.scheme or "").lower() == "https"
+        response.set_cookie(
+            key=UI_SESSION_COOKIE_NAME,
+            value="",
+            max_age=0,
+            path="/",
+            httponly=True,
+            samesite="strict",
+            secure=is_https,
+        )
+
+    def _prune_login_fails_locked(self, now: float, peer_ip: str) -> collections.deque[float] | None:
+        dq = self._login_fails.get(peer_ip)
+        if dq is not None:
+            while dq and (now - dq[0]) > UI_LOGIN_WINDOW_S:
+                dq.popleft()
+            if not dq:
+                self._login_fails.pop(peer_ip, None)
+                dq = None
+            else:
+                self._login_fails.move_to_end(peer_ip)
+        while len(self._login_fails) > UI_LOGIN_MAX_TRACKED_IPS:
+            self._login_fails.popitem(last=False)
+        return dq
+
+    def is_login_rate_limited(self, peer_ip: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._prune_login_fails_locked(now, peer_ip)
+            if dq is not None and len(dq) >= UI_LOGIN_MAX_FAILS:
+                retry_after = max(1, int(UI_LOGIN_WINDOW_S - (now - dq[0])) + 1)
+                return True, retry_after
+            return False, 0
+
+    def record_login_failure(self, peer_ip: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._login_fails.get(peer_ip)
+            if dq is None:
+                dq = collections.deque()
+                self._login_fails[peer_ip] = dq
+            dq.append(now)
+            self._login_fails.move_to_end(peer_ip)
+            self._prune_login_fails_locked(now, peer_ip)
+
+    def clear_login_failures(self, peer_ip: str) -> None:
+        with self._lock:
+            self._login_fails.pop(peer_ip, None)
+
+    def guard(
+        self,
+        request: Request,
+        *,
+        require_csrf: bool = False,
+        allow_loopback_bearer: bool = False,
+        allow_csrf: bool = True,
+    ) -> tuple[Response | None, str, str]:
+        """
+        Enforce unified access policy for `/_local/api/*` endpoints.
+        Returns `(blocked_response_or_None, peer_ip, mode)`.
+        """
+        cls = self.classify_request(request)
+        if cls is None:
+            return Response(status_code=404), "", ""
+        mode, peer_str, validated_host = cls
+
+        if mode == "loopback":
+            if not require_csrf:
+                return None, peer_str, mode
+            if allow_loopback_bearer:
+                tok = _extract_bearer_token(request.headers.get("authorization", ""))
+                cur_tok = self.get_api_token()
+                if tok and cur_tok and hmac.compare_digest(tok, cur_tok):
+                    return None, peer_str, mode
+            if allow_csrf:
+                if not self.validate_origin(request, mode, validated_host):
+                    return JSONResponse({"ok": False, "error": "Invalid local origin"}, status_code=403, headers=_NO_STORE), peer_str, mode
+                got = (
+                    request.headers.get("x-gembridge-ui-csrf")
+                    or request.headers.get("x-gembridge-csrf")
+                    or ""
+                ).strip()
+                if got and hmac.compare_digest(got, self.process_csrf):
+                    return None, peer_str, mode
+            return JSONResponse({"ok": False, "error": "Invalid UI CSRF token"}, status_code=403, headers=_NO_STORE), peer_str, mode
+
+        # Non-loopback LAN peer: authenticate session FIRST (401), then Origin + per-session CSRF (403).
+        sess = self.get_valid_session(request)
+        if sess is None:
+            resp = JSONResponse(
+                {"ok": False, "error": "Authentication required", "auth_required": True},
+                status_code=401,
+                headers=_NO_STORE,
+            )
+            if request.cookies.get(UI_SESSION_COOKIE_NAME):
+                self.clear_session_cookie(resp, request)
+            return resp, peer_str, mode
+        if not require_csrf:
+            return None, peer_str, mode
+        if allow_csrf:
+            if not self.validate_origin(request, mode, validated_host):
+                return JSONResponse({"ok": False, "error": "Invalid UI origin"}, status_code=403, headers=_NO_STORE), peer_str, mode
+            got = (
+                request.headers.get("x-gembridge-ui-csrf")
+                or request.headers.get("x-gembridge-csrf")
+                or ""
+            ).strip()
+            if got and hmac.compare_digest(got, sess.csrf):
+                return None, peer_str, mode
+        return JSONResponse({"ok": False, "error": "Invalid UI CSRF token"}, status_code=403, headers=_NO_STORE), peer_str, mode
+
+
+def is_strict_local_request(request: Request, bind_port: int) -> bool:
+    """Return True ONLY for direct local loopback browser connections (never via Funnel/Cloudflare/proxy)."""
+    if has_proxy_headers(request):
+        return False
+    peer_addr = _parse_peer_ip(request.client.host if request.client else "")
+    if peer_addr is None or not peer_addr.is_loopback:
+        return False
     host = (request.headers.get("host") or "").strip().lower()
     allowed_hosts = {
         "127.0.0.1",
@@ -82,6 +521,8 @@ def is_strict_local_request(request: Request, bind_port: int) -> bool:
 
 
 def _is_valid_local_origin(request: Request, bind_port: int) -> bool:
+    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        return False
     allowed_origins = {
         f"http://127.0.0.1:{bind_port}",
         f"http://localhost:{bind_port}",
@@ -124,12 +565,20 @@ def _get_assembled_template() -> str:
     )
 
 
-def _render_dashboard_html(ui_csrf: str, *, csp_nonce: str | None = None) -> str:
-    """Render single-HTML console with active CSRF token and per-render script CSP nonce."""
+def _render_dashboard_html(
+    ui_csrf: str,
+    *,
+    csp_nonce: str | None = None,
+    auth_required: bool = False,
+    access_mode: str = "loopback",
+) -> str:
+    """Render single-HTML console with active CSRF token, auth boot state, and per-render script CSP nonce."""
     nonce = csp_nonce if csp_nonce is not None else secrets.token_urlsafe(16)
     return (
         _get_assembled_template()
         .replace("__UI_CSRF_JSON__", json.dumps(ui_csrf))
+        .replace("__UI_AUTH_REQUIRED_JSON__", json.dumps(bool(auth_required)))
+        .replace("__UI_ACCESS_MODE_JSON__", json.dumps("lan" if access_mode == "lan" else "loopback"))
         .replace("__CSP_NONCE__", nonce)
     )
 
@@ -270,24 +719,33 @@ def build_local_ui_routes(
     hub_refresh: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     hub_delete: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     hub_batch: Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+    ui_allow_lan: bool = False,
+    ui_allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+    ui_allowed_hosts: tuple[str, ...] = (),
+    guard_out: list[UiAccessGuard] | None = None,
 ) -> list[Route]:
-    """Build loopback-only Local Control Center & local control API routes."""
+    """Build Local Control Center & local/LAN control API routes."""
     global _ACTIVE_UI_CSRF
     ui_csrf = secrets.token_urlsafe(32)
     _ACTIVE_UI_CSRF = ui_csrf
     # Eagerly warm asset assembly cache so missing/corrupt assets fail fast at startup.
     _get_assembled_template()
 
-    def _guard_local(request: Request, *, require_csrf: bool = False) -> Response | None:
-        if not is_strict_local_request(request, bind_port):
-            return Response(status_code=404)
-        if require_csrf:
-            if not _is_valid_local_origin(request, bind_port):
-                return JSONResponse({"ok": False, "error": "Invalid local origin"}, status_code=403, headers=_NO_STORE)
-            got = (request.headers.get("x-gembridge-ui-csrf") or "").strip()
-            if not got or not hmac.compare_digest(got, ui_csrf):
-                return JSONResponse({"ok": False, "error": "Invalid UI CSRF token"}, status_code=403, headers=_NO_STORE)
-        return None
+    ui_guard = UiAccessGuard(
+        bind_port=bind_port,
+        api_token=api_token,
+        process_csrf=ui_csrf,
+        ui_allow_lan=ui_allow_lan,
+        ui_allowed_cidrs=ui_allowed_cidrs,
+        ui_allowed_hosts=ui_allowed_hosts,
+    )
+    if guard_out is not None:
+        guard_out.clear()
+        guard_out.append(ui_guard)
+
+    def _guard_local(request: Request, *, require_csrf: bool = False) -> tuple[Response | None, str, str]:
+        _ = ui_csrf  # keep closure variable visible for _extract_local_ui_csrf multi-app isolation
+        return ui_guard.guard(request, require_csrf=require_csrf, allow_loopback_bearer=False)
 
     def _not_configured(feature: str) -> JSONResponse:
         return JSONResponse(
@@ -297,16 +755,36 @@ def build_local_ui_routes(
         )
 
     async def handle_ui(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=False)
-        if blocked is not None:
-            return blocked
+        cls = ui_guard.classify_request(request)
+        if cls is None:
+            return Response(status_code=404)
+        mode, _peer_str, _validated_host = cls
         csp_nonce = secrets.token_urlsafe(16)
-        rendered_html = _render_dashboard_html(ui_csrf, csp_nonce=csp_nonce)
-        return HTMLResponse(
+        clear_stale_cookie = False
+        if mode == "loopback":
+            rendered_csrf = ui_csrf
+            auth_required = False
+        else:
+            sess = ui_guard.get_valid_session(request)
+            if sess is not None:
+                rendered_csrf = sess.csrf
+                auth_required = False
+            else:
+                rendered_csrf = ""
+                auth_required = True
+                clear_stale_cookie = bool(request.cookies.get(UI_SESSION_COOKIE_NAME))
+        rendered_html = _render_dashboard_html(
+            rendered_csrf,
+            csp_nonce=csp_nonce,
+            auth_required=auth_required,
+            access_mode=mode,
+        )
+        resp = HTMLResponse(
             rendered_html,
             status_code=200,
             headers={
                 "Cache-Control": "no-store",
+                "Vary": "Cookie",
                 "X-Frame-Options": "DENY",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": (
@@ -314,21 +792,91 @@ def build_local_ui_routes(
                     f"script-src 'self' 'nonce-{csp_nonce}'; "
                     f"style-src 'self' 'unsafe-inline'; "
                     f"img-src 'self' data:; "
+                    f"form-action 'self'; "
                     f"frame-ancestors 'none'; "
                     f"base-uri 'none'"
                 ),
             },
         )
+        if clear_stale_cookie:
+            ui_guard.clear_session_cookie(resp, request)
+        return resp
+
+    async def handle_auth_login(request: Request) -> Response:
+        cls = ui_guard.classify_request(request)
+        if cls is None:
+            return Response(status_code=404)
+        mode, peer_str, validated_host = cls
+        if not ui_guard.validate_origin(request, mode, validated_host):
+            return JSONResponse({"ok": False, "error": "Invalid UI origin"}, status_code=403, headers=_NO_STORE)
+        body, err = await _read_json_object(request, max_bytes=_MAX_LOGIN_JSON_BYTES)
+        if err is not None:
+            return err
+        if mode == "loopback":
+            return JSONResponse({"ok": True, "mode": "loopback", "csrf": ui_csrf}, headers=_NO_STORE)
+
+        limited, retry_after = ui_guard.is_login_rate_limited(peer_str)
+        if limited:
+            audit_event(peer_str, "POST", "/_local/api/auth/login", 429, {"reason": "ui_auth_rate_limited"})
+            return JSONResponse(
+                {"ok": False, "error": "Too many failed login attempts. Try again later."},
+                status_code=429,
+                headers={**_NO_STORE, "Retry-After": str(retry_after)},
+            )
+
+        cur_tok = ui_guard.get_api_token()
+        if not cur_tok:
+            audit_event(peer_str, "POST", "/_local/api/auth/login", 503, {"reason": "token_not_configured"})
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "LAN UI login unavailable until TASK_GATEWAY_TOKEN is configured on the host.",
+                },
+                status_code=503,
+                headers=_NO_STORE,
+            )
+
+        raw_tok = (body or {}).get("token")
+        cand_tok = raw_tok.strip() if isinstance(raw_tok, str) else ""
+        if not cand_tok or not hmac.compare_digest(cand_tok, cur_tok):
+            ui_guard.record_login_failure(peer_str)
+            audit_event(peer_str, "POST", "/_local/api/auth/login", 401, {"reason": "invalid_token"})
+            return JSONResponse(
+                {"ok": False, "error": "Invalid access token"},
+                status_code=401,
+                headers=_NO_STORE,
+            )
+
+        ui_guard.clear_login_failures(peer_str)
+        raw_sid, sess = ui_guard.create_session(peer_str, cur_tok)
+        audit_event(peer_str, "POST", "/_local/api/auth/login", 200, {"mode": "lan"})
+        resp = JSONResponse(
+            {"ok": True, "mode": "lan", "csrf": sess.csrf, "expires_in": ui_guard.session_ttl_sec},
+            status_code=200,
+            headers=_NO_STORE,
+        )
+        ui_guard.set_session_cookie(resp, request, raw_sid)
+        return resp
+
+    async def handle_auth_logout(request: Request) -> Response:
+        blocked, peer_str, mode = _guard_local(request, require_csrf=True)
+        if blocked is not None:
+            return blocked
+        revoked = ui_guard.revoke_session(request) if mode == "lan" else False
+        audit_event(peer_str, "POST", "/_local/api/auth/logout", 200, {"mode": mode, "revoked": revoked})
+        resp = JSONResponse({"ok": True}, status_code=200, headers=_NO_STORE)
+        ui_guard.clear_session_cookie(resp, request)
+        return resp
 
     async def handle_overview(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=False)
+        blocked, _peer_str, _mode = _guard_local(request, require_csrf=False)
         if blocked is not None:
             return blocked
         data = await _invoke_cb(get_overview)
         return JSONResponse(data, headers=_NO_STORE)
 
     async def handle_pause(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         body, err = await _read_json_object(request)
@@ -336,19 +884,19 @@ def build_local_ui_routes(
             return err
         paused = bool((body or {}).get("paused", False))
         cur = await _invoke_cb(set_writes_paused, paused)
-        audit_event("127.0.0.1", "POST", "/_local/api/pause", 200, {"writes_paused": bool(cur)})
+        audit_event(peer_str, "POST", "/_local/api/pause", 200, {"writes_paused": bool(cur)})
         return JSONResponse({"ok": True, "writes_paused": bool(cur)}, headers=_NO_STORE)
 
     async def handle_token(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         tok = api_token() if callable(api_token) else api_token
-        audit_event("127.0.0.1", "POST", "/_local/api/token", 200, {"action": "copied_local"})
+        audit_event(peer_str, "POST", "/_local/api/token", 200, {"action": "copied_local", "mode": mode})
         return JSONResponse({"ok": True, "token": tok}, headers=_NO_STORE)
 
     async def handle_job_output(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=False)
+        blocked, _peer_str, _mode = _guard_local(request, require_csrf=False)
         if blocked is not None:
             return blocked
         if get_job_output is None:
@@ -360,25 +908,36 @@ def build_local_ui_routes(
         return _result_response(res, default_error_status=404)
 
     async def handle_cancel_job(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         jid = (request.path_params.get("job_id") or "").strip()
         if not jid:
             return JSONResponse({"ok": False, "error": "Missing job_id"}, status_code=400, headers=_NO_STORE)
-        res = await _invoke_cb(cancel_job, jid)
+        try:
+            sig = inspect.signature(cancel_job)
+            accepts_peer = (
+                len(sig.parameters) >= 2
+                and any(
+                    p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.POSITIONAL_ONLY)
+                    for p in list(sig.parameters.values())[1:2]
+                )
+            )
+        except (TypeError, ValueError):
+            accepts_peer = False
+        res = await (_invoke_cb(cancel_job, jid, peer_str) if accepts_peer else _invoke_cb(cancel_job, jid))
         return _result_response(res, default_error_status=404)
 
     async def handle_revoke_oauth(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         revoked = await _invoke_cb(revoke_all_oauth)
-        audit_event("127.0.0.1", "POST", "/_local/api/oauth/revoke", 200, {"revoked_tokens": revoked})
+        audit_event(peer_str, "POST", "/_local/api/oauth/revoke", 200, {"revoked_tokens": revoked})
         return JSONResponse({"ok": True, "revoked_tokens": revoked}, headers=_NO_STORE)
 
     async def handle_update_config(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if update_config is None:
@@ -390,20 +949,20 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(update_config, payload)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", "/_local/api/config", 400, {"keys": sorted(payload.keys()), "error": str(exc)})
+            audit_event(peer_str, "POST", "/_local/api/config", 400, {"keys": sorted(payload.keys()), "error": str(exc)})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         except OSError as exc:
-            audit_event("127.0.0.1", "POST", "/_local/api/config", 500, {"keys": sorted(payload.keys()), "error": str(exc)})
+            audit_event(peer_str, "POST", "/_local/api/config", 500, {"keys": sorted(payload.keys()), "error": str(exc)})
             return JSONResponse({"ok": False, "error": f"Filesystem error while saving config: {exc}"}, status_code=500, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         audit_meta: dict[str, Any] = {"keys": sorted(payload.keys())}
         if "security_profile" in payload:
             audit_meta["security_profile"] = str(payload["security_profile"])
-        audit_event("127.0.0.1", "POST", "/_local/api/config", resp.status_code, audit_meta)
+        audit_event(peer_str, "POST", "/_local/api/config", resp.status_code, audit_meta)
         return resp
 
     async def handle_browse_fs(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, _peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if browse_fs is None:
@@ -419,7 +978,7 @@ def build_local_ui_routes(
         return _result_response(res, default_error_status=400)
 
     async def handle_write_proc(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if write_proc is None:
@@ -438,11 +997,11 @@ def build_local_ui_routes(
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
-        audit_event("127.0.0.1", "POST", f"/_local/api/procs/{proc_id}/write", resp.status_code, {"proc_id": proc_id, "ctrl_c": send_ctrl_c})
+        audit_event(peer_str, "POST", f"/_local/api/procs/{proc_id}/write", resp.status_code, {"proc_id": proc_id, "ctrl_c": send_ctrl_c})
         return resp
 
     async def handle_stop_proc(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if stop_proc is None:
@@ -452,11 +1011,11 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": "Missing proc_id"}, status_code=400, headers=_NO_STORE)
         res = await _invoke_cb(stop_proc, proc_id)
         resp = _result_response(res, default_error_status=404)
-        audit_event("127.0.0.1", "POST", f"/_local/api/procs/{proc_id}/stop", resp.status_code, {"proc_id": proc_id})
+        audit_event(peer_str, "POST", f"/_local/api/procs/{proc_id}/stop", resp.status_code, {"proc_id": proc_id})
         return resp
 
     async def handle_diff_checkpoint(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, _peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if diff_checkpoint is None:
@@ -468,7 +1027,7 @@ def build_local_ui_routes(
         return _result_response(res, default_error_status=404)
 
     async def handle_restore_checkpoint(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if restore_checkpoint is None:
@@ -479,14 +1038,14 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(restore_checkpoint, cp_id)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/checkpoints/{cp_id}/restore", 400, {"cp_id": cp_id, "error": str(exc)})
+            audit_event(peer_str, "POST", f"/_local/api/checkpoints/{cp_id}/restore", 400, {"cp_id": cp_id, "error": str(exc)})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
-        audit_event("127.0.0.1", "POST", f"/_local/api/checkpoints/{cp_id}/restore", resp.status_code, {"cp_id": cp_id})
+        audit_event(peer_str, "POST", f"/_local/api/checkpoints/{cp_id}/restore", resp.status_code, {"cp_id": cp_id})
         return resp
 
     async def handle_hub_discover(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, _peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_discover is None:
@@ -497,7 +1056,7 @@ def build_local_ui_routes(
         return _result_response(res, default_error_status=400)
 
     async def handle_hub_import(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_import is None:
@@ -512,11 +1071,11 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         names = payload.get("names") if isinstance(payload.get("names"), list) else []
-        audit_event("127.0.0.1", "POST", "/_local/api/hub/import", resp.status_code, {"names": [str(x) for x in names[:20]]})
+        audit_event(peer_str, "POST", "/_local/api/hub/import", resp.status_code, {"names": [str(x) for x in names[:20]]})
         return resp
 
     async def handle_hub_upsert(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_upsert is None:
@@ -573,11 +1132,11 @@ def build_local_ui_routes(
                 audit_name = ",".join(
                     str(s.get("name") or "") for s in res["servers"][:5] if isinstance(s, dict)
                 )
-        audit_event("127.0.0.1", "POST", "/_local/api/hub/upsert", resp.status_code, {"name": audit_name, "mode": req_mode})
+        audit_event(peer_str, "POST", "/_local/api/hub/upsert", resp.status_code, {"name": audit_name, "mode": req_mode})
         return resp
 
     async def handle_hub_toggle(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_toggle is None:
@@ -594,11 +1153,11 @@ def build_local_ui_routes(
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
-        audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/toggle", resp.status_code, {"name": name, "keys": sorted(payload.keys())})
+        audit_event(peer_str, "POST", f"/_local/api/hub/{name}/toggle", resp.status_code, {"name": name, "keys": sorted(payload.keys())})
         return resp
 
     async def handle_hub_refresh(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_refresh is None:
@@ -609,14 +1168,14 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_refresh, name)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/refresh", 400, {"name": name, "error": str(exc)})
+            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/refresh", 400, {"name": name, "error": str(exc)})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
-        audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/refresh", resp.status_code, {"name": name})
+        audit_event(peer_str, "POST", f"/_local/api/hub/{name}/refresh", resp.status_code, {"name": name})
         return resp
 
     async def handle_hub_delete(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_delete is None:
@@ -627,14 +1186,14 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_delete, name)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/delete", 400, {"name": name, "error": str(exc)})
+            audit_event(peer_str, "POST", f"/_local/api/hub/{name}/delete", 400, {"name": name, "error": str(exc)})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
-        audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/delete", resp.status_code, {"name": name})
+        audit_event(peer_str, "POST", f"/_local/api/hub/{name}/delete", resp.status_code, {"name": name})
         return resp
 
     async def handle_hub_batch(request: Request) -> Response:
-        blocked = _guard_local(request, require_csrf=True)
+        blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
         if blocked is not None:
             return blocked
         if hub_batch is None:
@@ -646,14 +1205,16 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_batch, payload)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", "/_local/api/hub/batch", 400, {"action": str(payload.get("action", ""))[:40], "error": str(exc)})
+            audit_event(peer_str, "POST", "/_local/api/hub/batch", 400, {"action": str(payload.get("action", ""))[:40], "error": str(exc)})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
-        audit_event("127.0.0.1", "POST", "/_local/api/hub/batch", resp.status_code, {"action": str(payload.get("action", ""))[:40]})
+        audit_event(peer_str, "POST", "/_local/api/hub/batch", resp.status_code, {"action": str(payload.get("action", ""))[:40]})
         return resp
 
     return [
         Route("/ui", handle_ui, methods=["GET"]),
+        Route("/_local/api/auth/login", handle_auth_login, methods=["POST"]),
+        Route("/_local/api/auth/logout", handle_auth_logout, methods=["POST"]),
         Route("/_local/api/overview", handle_overview, methods=["GET"]),
         Route("/_local/api/pause", handle_pause, methods=["POST"]),
         Route("/_local/api/token", handle_token, methods=["POST"]),

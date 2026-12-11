@@ -437,6 +437,9 @@ class GatewayContext:
     limit_concurrency: int = DEFAULT_LIMIT_CONCURRENCY
     protect_subdir_governance: bool = False
     allow_setup_ui: bool = False
+    ui_allow_lan: bool = False
+    ui_allowed_cidrs: tuple[Any, ...] = ()
+    ui_allowed_hosts: tuple[str, ...] = ()
     search_engine_pref: str = "auto"
     env_passthrough_keys: set[str] = field(default_factory=set)
     extra_path_dirs: tuple[str, ...] = ()
@@ -491,6 +494,7 @@ class GatewayContext:
 
     ui_config_lock: threading.Lock = field(default_factory=threading.Lock)
     local_ui_csrf: str = ""
+    ui_guard: Any = None
     _logger_names: tuple[str, str] = field(default=("", ""), repr=False)
     mcp_metrics_lock: threading.Lock = field(default_factory=threading.Lock)
     mcp_tool_calls: int = 0
@@ -1185,6 +1189,16 @@ def init_context(
     )
     protect_subdir_governance = _get_bool("TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE", False)
     allow_setup_ui = _get_bool("TASK_GATEWAY_ALLOW_SETUP_UI", False)
+    ui_allow_lan = _get_bool("TASK_GATEWAY_UI_ALLOW_LAN", False)
+    raw_bind_host = get_setting("TASK_GATEWAY_BIND_HOST", "")
+    if raw_bind_host:
+        bind_host = cfg.validate_bind_host(raw_bind_host)
+    else:
+        bind_host = "0.0.0.0" if ui_allow_lan else BIND_HOST
+    raw_ui_cidrs = get_setting("TASK_GATEWAY_UI_ALLOWED_CIDRS", "")
+    ui_allowed_cidrs = cfg.parse_ui_allowed_cidrs(raw_ui_cidrs) if (ui_allow_lan or raw_ui_cidrs) else ()
+    raw_ui_hosts = get_setting("TASK_GATEWAY_UI_ALLOWED_HOSTS", "")
+    ui_allowed_hosts = cfg.parse_ui_allowed_hosts(raw_ui_hosts) if (ui_allow_lan or raw_ui_hosts) else ()
 
     search_engine_pref = get_setting("TASK_GATEWAY_SEARCH_ENGINE", "auto").strip().lower()
     if search_engine_pref not in ("auto", "rg", "python"):
@@ -1307,7 +1321,7 @@ def init_context(
         memory_db=memory_db,
         collab_db=collab_db,
         audit_log=audit_log,
-        bind_host=BIND_HOST,
+        bind_host=bind_host,
         bind_port=bind_port,
         runtime=runtime,
         log=main_log,
@@ -1327,6 +1341,9 @@ def init_context(
         limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,
         allow_setup_ui=allow_setup_ui,
+        ui_allow_lan=ui_allow_lan,
+        ui_allowed_cidrs=ui_allowed_cidrs,
+        ui_allowed_hosts=ui_allowed_hosts,
         search_engine_pref=search_engine_pref,
         env_passthrough_keys=env_passthrough_keys,
         extra_path_dirs=extra_path_dirs,

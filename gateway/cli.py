@@ -96,11 +96,26 @@ def _kill_tree(proc: subprocess.Popen | None) -> None:
                     pass
 
 
-def _probe_port_state(port: int) -> str:
-    """Return 'free', 'gembridge', or 'other' for 127.0.0.1:<port>."""
+def _detect_primary_lan_ip() -> str:
+    """Best-effort detection of the host's primary non-loopback IPv4 address without sending packets."""
+    for target in (("192.0.0.8", 80), ("10.255.255.255", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(target)
+                ip_s = sock.getsockname()[0]
+                if ip_s and not ip_s.startswith("127.") and ip_s != "0.0.0.0":
+                    return ip_s
+        except OSError:
+            continue
+    return ""
+
+
+def _probe_port_state(port: int, host: str = "127.0.0.1") -> str:
+    """Return 'free', 'gembridge', or 'other' for <host>:<port>."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
     try:
-        with opener.open(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+        with opener.open(f"http://{url_host}:{port}/health", timeout=1.0) as resp:
             if resp.status == 200:
                 body = resp.read(512).decode("utf-8", errors="replace")
                 if "task-gateway" in body or "gembridge" in body.lower():
@@ -108,9 +123,11 @@ def _probe_port_state(port: int) -> str:
                 return "other"
     except Exception:
         pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+    fam = socket.AF_INET6 if ":" in sock_host else socket.AF_INET
+    with socket.socket(fam, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.5)
-        if sock.connect_ex(("127.0.0.1", port)) == 0:
+        if sock.connect_ex((sock_host, port)) == 0:
             return "other"
     return "free"
 
@@ -217,10 +234,11 @@ def _print_no_tunnel_hint() -> None:
     print("      Permanent HTTPS URL     : https://tailscale.com/download (then run: tailscale funnel --bg 8787)")
 
 
-def _wait_health(port: int, timeout_s: float = 15.0) -> bool:
+def _wait_health(port: int, timeout_s: float = 15.0, host: str = "127.0.0.1") -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + timeout_s
-    url = f"http://127.0.0.1:{port}/health"
+    url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    url = f"http://{url_host}:{port}/health"
     while time.monotonic() < deadline:
         try:
             with opener.open(url, timeout=1.5) as resp:
@@ -462,12 +480,45 @@ def _run_up(args: argparse.Namespace) -> int:
             sys.stderr.write(f"[ERROR] {exc}\n")
             return 2
 
+    raw_host_arg = str(getattr(args, "host", "") or "").strip()
+    validated_host_arg = ""
+    if raw_host_arg:
+        try:
+            validated_host_arg = cfg.validate_bind_host(raw_host_arg)
+        except ValueError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
+
+    raw_cidrs_arg = str(getattr(args, "ui_cidrs", "") or "").strip()
+    validated_cidrs_str = ""
+    if raw_cidrs_arg:
+        try:
+            parsed_cidrs = cfg.parse_ui_allowed_cidrs(raw_cidrs_arg)
+            validated_cidrs_str = ",".join(str(n) for n in parsed_cidrs)
+        except ValueError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
+
+    req_ui_lan: bool | None = getattr(args, "ui_lan", None)
+    if validated_cidrs_str and req_ui_lan is False:
+        sys.stderr.write("[ERROR] Conflicting flags: --ui-cidrs cannot be combined with --no-ui-lan.\n")
+        return 2
+
     env_file = home_dir / "gateway.env"
     req_profile = _resolve_requested_profile(args)
 
     enter_setup = bool(getattr(args, "setup", False)) or (not env_file.is_file() and not args.workspace)
 
     if enter_setup:
+        env_map_pre = cfg.parse_env_file(env_file) if env_file.is_file() else {}
+        want_lan_setup = (req_ui_lan is True) or (req_ui_lan is None and cfg.get_ui_allow_lan(env_map=env_map_pre))
+        tok_pre = env_map_pre.get("TASK_GATEWAY_TOKEN", "").strip()
+        if want_lan_setup and not cfg.validate_gateway_token(tok_pre)[0]:
+            sys.stderr.write(
+                "[ERROR] --ui-lan requires an initialized gateway.env with a valid TASK_GATEWAY_TOKEN.\n"
+                "        Initialize and start in one command: gembridge up --workspace <path-to-code> --ui-lan\n"
+            )
+            return 2
         home_dir.mkdir(parents=True, exist_ok=True)
         for sub in ("state", "logs"):
             (home_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -687,15 +738,30 @@ def _run_up(args: argparse.Namespace) -> int:
         updates["TASK_GATEWAY_READ_ONLY"] = "0"
     if args.extra_roots:
         updates["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
+    if req_ui_lan is not None:
+        updates["TASK_GATEWAY_UI_ALLOW_LAN"] = "1" if req_ui_lan else "0"
+    if validated_host_arg:
+        updates["TASK_GATEWAY_BIND_HOST"] = validated_host_arg
+    if validated_cidrs_str:
+        updates["TASK_GATEWAY_UI_ALLOWED_CIDRS"] = validated_cidrs_str
     if updates:
         cfg.upsert_env_values(env_file, updates)
         env_map = cfg.parse_env_file(env_file)
 
     try:
         port = _resolve_port(args.port, env_map)
+        eff_ui_lan = req_ui_lan if req_ui_lan is not None else cfg.get_ui_allow_lan(env_map=env_map)
+        eff_bind_host = validated_host_arg or (
+            cfg.validate_bind_host(env_map["TASK_GATEWAY_BIND_HOST"])
+            if env_map.get("TASK_GATEWAY_BIND_HOST", "").strip()
+            else ("0.0.0.0" if eff_ui_lan else "127.0.0.1")
+        )
+        if eff_ui_lan:
+            cfg.parse_ui_allowed_cidrs(validated_cidrs_str or env_map.get("TASK_GATEWAY_UI_ALLOWED_CIDRS", ""))
     except ValueError as exc:
         sys.stderr.write(f"[ERROR] {exc}\n")
         return 2
+    probe_host = cfg.get_probe_host(env_map=env_map, bind_host=eff_bind_host)
     ws_str = env_map.get("TASK_GATEWAY_WORKSPACE_ROOT", "")
     token = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
     ok_tok, tok_err = cfg.validate_gateway_token(token)
@@ -707,24 +773,35 @@ def _run_up(args: argparse.Namespace) -> int:
         copied = _copy_clipboard(token)
         print("[CLIPBOARD] TASK_GATEWAY_TOKEN copied to clipboard." if copied else "[WARN] Clipboard utility not available.")
 
-    port_state = _probe_port_state(port)
+    port_state = _probe_port_state(port, host=probe_host)
     if port_state == "gembridge":
-        print(f"[INFO] GemBridge is already running on http://127.0.0.1:{port}/ui")
+        print(f"[INFO] GemBridge is already running on http://{probe_host}:{port}/ui")
         print("       Run 'gembridge ui' to open it, 'gembridge status' to inspect, 'gembridge stop' to stop, or pass '--port <other>'.")
         if getattr(args, "open_browser", False):
-            webbrowser.open(f"http://127.0.0.1:{port}/ui")
+            webbrowser.open(f"http://{probe_host}:{port}/ui")
         return 2
     if port_state == "other":
-        sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+        sys.stderr.write(f"[ERROR] Port {port} on {probe_host} is already in use by another process. Try --port {port + 1}.\n")
         return 2
 
     # Resolve tunnel mode: prefer stable Tailscale Funnel over ephemeral cloudflared when Funnel is available
     tunnel_mode = _resolve_tunnel_mode(args.tunnel)
+    if probe_host != "127.0.0.1" and tunnel_mode in ("funnel", "quick"):
+        print(
+            f"[WARN] Binding to specific interface {eff_bind_host} disables 127.0.0.1:{port}, which "
+            f"'{tunnel_mode}' tunnels connect to. Use --ui-lan without --host (binds 0.0.0.0) when combining LAN UI and tunnels."
+        )
 
     sub_env = os.environ.copy()
     sub_env["LAGK_HOME"] = str(home_dir)
     sub_env["LAGK_ENV_FILE"] = str(env_file)
     sub_env["TASK_GATEWAY_PORT"] = str(port)
+    if req_ui_lan is not None:
+        sub_env["TASK_GATEWAY_UI_ALLOW_LAN"] = "1" if req_ui_lan else "0"
+    if validated_host_arg:
+        sub_env["TASK_GATEWAY_BIND_HOST"] = validated_host_arg
+    if validated_cidrs_str:
+        sub_env["TASK_GATEWAY_UI_ALLOWED_CIDRS"] = validated_cidrs_str
     if req_profile is not None:
         sub_env["TASK_GATEWAY_SECURITY_PROFILE"] = req_profile
         sub_env["TASK_GATEWAY_ALLOW_SHELL"] = "1" if req_profile == "power" else "0"
@@ -759,8 +836,8 @@ def _run_up(args: argparse.Namespace) -> int:
     try:
         gw_proc = subprocess.Popen([sys.executable, str(GATEWAY_DIR / "task_gateway.py")], **gw_kwargs)
         pid_file = _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port)
-        if not _wait_health(port, timeout_s=15.0):
-            sys.stderr.write(f"[ERROR] GemBridge failed to become healthy on http://127.0.0.1:{port}/health\n")
+        if not _wait_health(port, timeout_s=15.0, host=probe_host):
+            sys.stderr.write(f"[ERROR] GemBridge failed to become healthy on http://{probe_host}:{port}/health\n")
             return 1
 
         public_url, cf_proc = _start_tunnel(tunnel_mode, port)
@@ -814,7 +891,18 @@ def _run_up(args: argparse.Namespace) -> int:
         print(f"  GemBridge v{_PKG_VERSION} is LIVE")
         print("-" * 64)
         print(f"  MCP Endpoint   : {mcp_endpoint}")
-        print(f"  Local Console  : http://127.0.0.1:{port}/ui")
+        if eff_ui_lan:
+            if probe_host == "127.0.0.1":
+                print(f"  Local Console  : http://127.0.0.1:{port}/ui (zero-login loopback)")
+            lan_disp = (
+                eff_bind_host
+                if eff_bind_host not in ("0.0.0.0", "::", "127.0.0.1", "::1")
+                else (_detect_primary_lan_ip() or "<lan-ip>")
+            )
+            lan_url_host = f"[{lan_disp}]" if (":" in lan_disp and not lan_disp.startswith("[")) else lan_disp
+            print(f"  LAN Console    : http://{lan_url_host}:{port}/ui (token login; private LAN/Tailscale CIDRs only)")
+        else:
+            print(f"  Local Console  : http://127.0.0.1:{port}/ui")
         print(f"  Workspace      : {ws_str}")
         if env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
             print(f"  Extra Mounts   : {env_map['TASK_GATEWAY_EXTRA_ROOTS']}")
@@ -920,7 +1008,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up = sub.add_parser("up", help="Start GemBridge (+ optional HTTPS tunnel) in one terminal")
     p_up.add_argument("--workspace", default="", help="Code workspace folder to expose (omit on first run to open /ui Setup Wizard)")
     p_up.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
-    p_up.add_argument("--port", type=int, default=0, help="Local loopback port (default: from gateway.env or 8787)")
+    p_up.add_argument("--port", type=int, default=0, help="Local port (default: from gateway.env or 8787)")
+    p_up.add_argument("--host", default="", help="Bind host override (default: 127.0.0.1, or 0.0.0.0 with --ui-lan)")
+    p_up.add_argument(
+        "--ui-lan",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow token-authenticated /ui access from private LAN/Tailscale CIDRs (default: off)",
+    )
+    p_up.add_argument("--ui-cidrs", default="", help="Comma-separated private LAN/Tailscale CIDRs allowed for /ui (used with --ui-lan)")
     p_up.add_argument("--tunnel", choices=("auto", "quick", "funnel", "none"), default="auto", help="HTTPS tunnel mode (auto prefers Tailscale Funnel > cloudflared)")
     p_up.add_argument("--setup", action="store_true", help="Open loopback-only First-Run Setup Wizard at /ui (disables public tunnels)")
     p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default)")
