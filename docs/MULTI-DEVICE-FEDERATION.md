@@ -20,7 +20,7 @@ Primary GemBridge (Device A, e.g. Workstation)
 Key properties:
 
 - **Zero extra runtime dependencies**: uses GemBridge's built-in Python 3.11+ stdlib Streamable HTTP MCP client (`gateway/hub/http_transport.py`) and OAuth 2.1 PKCE client (`gateway/hub/oauth_client.py`).
-- **Token-budget friendly**: setting federated peers to `catalog` exposure mode folds all remote tools behind `hub_search_tools` and `hub_call_tool` (~200 tokens/turn total regardless of how many devices are mounted).
+- **Token-budget friendly**: setting federated peers to `catalog` exposure mode folds all remote tools behind `mcp_hub_search` and `mcp_hub_call` (~200 tokens/turn total regardless of how many devices are mounted).
 - **Single-hop safety & loop detection**: every outgoing Hub HTTP request stamps `X-GemBridge-Via: <instance_id>` and increments `X-GemBridge-Hop`. If a misconfigured peer creates a cycle (`A -> B -> A`) or exceeds 2 hops, the receiving GemBridge rejects it with `HTTP 508 Loop Detected`.
 
 ## 2. Quick Setup in `/ui`
@@ -41,7 +41,7 @@ Key properties:
 2. The initial probe returns `401 Unauthorized` and displays a **Sign in** button on the server card.
 3. On Device B's `/ui`, click **Generate 2-min Pairing Code** (optionally cap that grant's `max_profile` to `readonly` or `standard`).
 4. On Device A's `/ui`, click **Sign in**. Your browser opens Device B's `/oauth/authorize` page.
-5. Enter the one-time pairing code and approve. Device B redirects back to Device A's local callback (`http://127.0.0.1:<port>/_local/oauth/callback`), Device A exchanges the PKCE code for rotating tokens, stores them locally in `state/mcp_hub_oauth.json` with owner-only file permissions, and refreshes Device B's tool list automatically.
+5. Enter the one-time pairing code and approve. Device B redirects back to Device A's local callback (`http://127.0.0.1:<port>/_local/oauth/callback`), Device A exchanges the PKCE code for rotating tokens, stores them locally in `mcp_hub_oauth.json` (under `TASK_GATEWAY_HOME`, owner-only file permissions), and refreshes Device B's tool list automatically.
 
 > Note for LAN `/ui` sessions: the OAuth redirect URI is intentionally pinned to loopback (`http://127.0.0.1:<port>/_local/oauth/callback`) to prevent credential redirection over untrusted networks. If your browser is on a different machine than Device A, either forward the port (`ssh -L 8787:127.0.0.1:8787 user@device-a`) or use Option B (static Bearer header).
 
