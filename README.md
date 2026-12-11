@@ -1,12 +1,14 @@
 # GemBridge
 
-[![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
-[![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](https://github.com/mingzi206-gh/GemBridge/blob/main/pyproject.toml)
+> **Fork de Lucas Mateo Tabares Franco (`iglm/GemBridge`).** Proyecto original: [mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge). Los enlaces de este README apuntan a este fork; la rama `casa` lleva la integración de la casa.
 
-**English** | [简体中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh.md) | [Security Policy](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [Changelog](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
+[![CI](https://github.com/iglm/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/iglm/GemBridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/iglm/GemBridge)](https://github.com/iglm/GemBridge/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/iglm/GemBridge/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](https://github.com/iglm/GemBridge/blob/main/pyproject.toml)
+
+**English** | [简体中文](https://github.com/iglm/GemBridge/blob/main/README_zh.md) | [Security Policy](https://github.com/iglm/GemBridge/blob/main/SECURITY.md) | [Changelog](https://github.com/iglm/GemBridge/blob/main/CHANGELOG.md)
 
 GemBridge is a local MCP server (`/mcp`, OAuth 2.1 + Bearer) and async task gateway (`/v1/*`, `/jobs`) that lets cloud AI web clients like **Gemini Web**, **Claude Web**, and **Meta Muse** work directly on your local repositories over HTTPS.
 
@@ -14,7 +16,7 @@ Even when a cloud client has no native Windows/desktop app and runs inside an is
 
 It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a local web control console (loopback-only by default, with opt-in token-authenticated LAN/Tailscale mode for headless Linux) for managing workspaces, permissions, checkpoints, one-time pairing codes, and both local `stdio` and remote Streamable HTTP MCP servers.
 
-![GemBridge 20s Demo: uvx launch, live mode switch, MCP Hub, automatic checkpoint diff and rollback](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
+![GemBridge 20s Demo: uvx launch, live mode switch, MCP Hub, automatic checkpoint diff and rollback](https://raw.githubusercontent.com/iglm/GemBridge/main/assets/demo.gif)
 
 ## What it does
 
@@ -50,7 +52,7 @@ gembridge up --workspace /path/to/your/code --ui-lan    # Headless Linux / LAN /
 
 `gembridge up` initializes `~/.local-agent-gateway` on first launch, generates a 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs, starts the local gateway plus HTTPS tunnel (`--tunnel auto` prefers Tailscale Funnel over `cloudflared`), hot-syncs the live tunnel URL to `/ui` (without polluting `gateway.env` with ephemeral `trycloudflare.com` URLs), and prints both your `/mcp` URL and `http://127.0.0.1:8787/ui`.
 
-To run the latest commit directly from GitHub before a PyPI release, use `uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code`.
+To run the latest commit directly from GitHub before a PyPI release, use `uvx --from git+https://github.com/iglm/GemBridge.git gembridge up --workspace /path/to/your/code`.
 
 ### CLI command reference
 
@@ -71,7 +73,7 @@ Run `gembridge --version` (`-V`) to inspect the installed version, or use any of
 
 ### Or ask your coding agent
 
-Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and ask it to install and verify `GemBridge`. The included [`AGENTS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/AGENTS.md) contract requires the agent to ask which workspace folder and security profile you want before configuring anything.
+Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and ask it to install and verify `GemBridge`. The included [`AGENTS.md`](https://github.com/iglm/GemBridge/blob/main/AGENTS.md) contract requires the agent to ask which workspace folder and security profile you want before configuring anything.
 
 ## Connecting clients
 
@@ -87,16 +89,16 @@ For the **Gemini macOS app** with a **Local MCP** connector, follow the [local s
 > `@Gembridge call workspace_spec and files_list to inspect my local workspace`
 > Check Developer Mode's **Event log** tab and `http://127.0.0.1:8787/ui` activity logs to confirm tool calls reach your machine. If reads work while writes fail, verify in `/ui` that your profile is **Power** or **Standard** (not **Read-Only**) and **Pause writes** is OFF. If a trusted single-user client prompts for confirmation on every non-readonly tool call, you can opt into **Reduce client confirmation prompts (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1`)** under `/ui` -> **Workspace** (server-side capability gates remain strictly enforced).
 
-**Plain-HTTP Gemini Scheduled Tasks (`local-architect` skill)**: Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow via `python init.py --workspace /path/to/your/code` (PyPI wheel `gembridge up` does not write `generated/local-architect-skill.md`; you can also copy [`templates/local-architect-skill.tmpl.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/templates/local-architect-skill.tmpl.md) directly). Import it as a skill named `local-architect` and provide your token privately in chat (never inside the skill body).
+**Plain-HTTP Gemini Scheduled Tasks (`local-architect` skill)**: Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow via `python init.py --workspace /path/to/your/code` (PyPI wheel `gembridge up` does not write `generated/local-architect-skill.md`; you can also copy [`templates/local-architect-skill.tmpl.md`](https://github.com/iglm/GemBridge/blob/main/templates/local-architect-skill.tmpl.md) directly). Import it as a skill named `local-architect` and provide your token privately in chat (never inside the skill body).
 
 ## Permission profiles & scope
 
 Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway.env` without restarting:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-light.png">
-  <img alt="GemBridge Local Control Center" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-overview-light.png">
+  <img alt="GemBridge Local Control Center" src="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-overview-light.png">
 </picture>
 
 | Profile | Native MCP tools | Capabilities |
@@ -122,9 +124,9 @@ GemBridge aggregates both local `stdio` MCP servers and remote **Streamable HTTP
 - **Routing & cache freshness**: Keep small frequent servers in `Direct` mode and route large toolkits into `Catalog` mode (`mcp_hub_search` + `mcp_hub_call`) with 48 KB output caps and zero-config SWR cached-tool refresh ([`docs/CACHED-TOOLS-REFRESH.md`](docs/CACHED-TOOLS-REFRESH.md)).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light.png">
-  <img alt="GemBridge Local MCP Hub" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-hub-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-hub-light.png">
+  <img alt="GemBridge Local MCP Hub" src="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-hub-light.png">
 </picture>
 
 ### Gemini Web multimodal image note & built-in vision fallback
@@ -141,9 +143,9 @@ GemBridge aggregates both local `stdio` MCP servers and remote **Streamable HTTP
 ## Architecture
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture.svg">
-  <img alt="GemBridge Architecture" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/architecture.svg">
+  <img alt="GemBridge Architecture" src="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/architecture.svg">
 </picture>
 
 | Path | Role |
@@ -158,11 +160,11 @@ GemBridge aggregates both local `stdio` MCP servers and remote **Streamable HTTP
 | `gateway/session_sync.py` & `wt.py` | SQLite WAL cross-agent session handoff (`ACTIVE_SESSIONS.md`) and Git worktree manager |
 | `native/rg_shim.c` | Optional Windows C shim capping `rg --json` lines to prevent 64 KiB pipe stalls on minified files |
 
-For the full submodule layout, CI-enforced import boundaries, and contributor workflow, see [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md).
+For the full submodule layout, CI-enforced import boundaries, and contributor workflow, see [`CONTRIBUTING.md`](https://github.com/iglm/GemBridge/blob/main/CONTRIBUTING.md).
 
 ## Security model
 
-See [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) for the full threat model, supported versions, and private vulnerability disclosure policy.
+See [`SECURITY.md`](https://github.com/iglm/GemBridge/blob/main/SECURITY.md) for the full threat model, supported versions, and private vulnerability disclosure policy.
 
 - **Trust boundary**: Treat `TASK_GATEWAY_TOKEN` as local developer shell access within your selected profile. Never commit `gateway.env` or paste the token into reusable prompt/skill files. Rotate immediately with `gembridge rotate-token` and click **Revoke Sessions** in `/ui` if exposed.
 - **Guardrails, not a multi-tenant VM**: Path boundaries, sensitive-file exclusions, output redaction, and automatic checkpoints protect against accidental agent drift for your own trusted sessions. For untrusted repositories or untrusted token holders, run inside a container, VM, or dedicated low-privilege OS user.
@@ -187,12 +189,12 @@ python verify.py --spawn-temp
 To probe a live public HTTPS endpoint:
 
 ```bash
-python verify.py --public-url https://YOUR-PUBLIC-URL
+python verify.py --public-url https://gembridge.example.com
 ```
 
 ## License
 
-[MIT](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)
+[MIT](https://github.com/iglm/GemBridge/blob/main/LICENSE)
 
 ---
 
