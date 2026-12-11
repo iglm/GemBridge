@@ -1518,6 +1518,27 @@ dialog h2 {
 .field-hint { font-size: 0.75rem; color: var(--muted); }
 .field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .check-line { display: inline-flex; align-items: center; gap: 7px; font-size: 0.83rem; color: var(--text-2); cursor: pointer; }
+.check-line[hidden] { display: none; }
+.hub-oauth-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--subtle-bg);
+}
+.hub-oauth-bar[hidden] { display: none; }
+.hub-oauth-bar-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+a.btn { text-decoration: none; }
 
 /* Discover List */
 .disc-list {
@@ -1686,6 +1707,68 @@ dialog h2 {
 /* Muted Dependent Setting Row */
 .panel-row.is-muted-row {
   opacity: 0.6;
+}
+
+/* MCP Hub 3-way capability guide & Add modal contextual tips */
+.hub-cap-panel {
+  background: var(--card-bg);
+}
+.hub-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-right: -1px;
+  margin-bottom: -1px;
+}
+.hub-cap-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 14px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+.hub-cap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hub-cap-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.hub-cap-tag {
+  font-size: 0.69rem;
+  color: var(--muted);
+  background: var(--subtle-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.hub-cap-desc {
+  margin: 0;
+  font-size: 0.77rem;
+  line-height: 1.52;
+  color: var(--text-2);
+}
+.hub-mode-tip {
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--subtle-bg);
+  font-size: 0.77rem;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+@media (max-width: 780px) {
+  .hub-cap-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* MCP Hub Quick Desktop & Browser Presets */
@@ -2267,4 +2350,67 @@ details.mem-details summary:hover { color: var(--text); }
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
+}
+
+/* LAN Console Login Gate */
+.login-gate[hidden], .shell[hidden] { display: none !important; }
+.login-gate {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background: var(--canvas-bg);
+}
+.login-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.login-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.login-head-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.login-title {
+  margin: 4px 0 0;
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+.login-sub {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.login-hint {
+  margin: 2px 0 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 0.8rem;
+  line-height: 1.45;
 }

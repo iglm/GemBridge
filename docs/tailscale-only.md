@@ -32,3 +32,18 @@ tailscale serve status
 ## 为什么不用 auto
 
 auto 在 Funnel 失效时会悄悄改走 cloudflared 公网隧道，启动时不会报错。只想走内网的话，显式传 `--tunnel none`，再用 serve 发布，公网入口就不存在了。
+
+## 远程访问无头 Linux 的 `/ui` 控制台
+
+`tailscale serve` 会附加反代头，GemBridge 会对带反代头的 `/ui` 请求返回 `404`（防止管理台经公网代理暴露）。如果你需要从笔记本访问无头 Linux 上的 `/ui`，有两种推荐做法：
+
+1. **最轻量零改配置（SSH 端口转发）**：在笔记本终端运行（注意本地端口须与网关端口一致）：
+   ```bash
+   ssh -L 8787:127.0.0.1:8787 user@<linux-ip>
+   ```
+   随后直接打开 `http://127.0.0.1:8787/ui` 即可。
+2. **直连 Tailscale / 局域网鉴权模式（`--ui-lan`）**：在 Linux 上用 `--ui-lan`（或在 `gateway.env` 设置 `TASK_GATEWAY_UI_ALLOW_LAN=1`）启动：
+   ```bash
+   gembridge up --workspace ~/muse --tunnel none --ui-lan
+   ```
+   该模式会监听 `0.0.0.0` 并仅放行私有局域网与 Tailscale `100.64.0.0/10` 网段，在笔记本浏览器打开 `http://<tailscale-ip-or-lan-ip>:8787/ui` 并输入主 `TASK_GATEWAY_TOKEN` 即可登录管理台（公网代理/隧道头依然返回 `404`）。

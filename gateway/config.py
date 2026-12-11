@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import csv
 import io
+import ipaddress
 import locale
 import os
 from pathlib import Path
@@ -131,6 +132,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_BUILTIN_MEMORY",
         "TASK_GATEWAY_DISABLED_TOOLSETS",
         "TASK_GATEWAY_AUTO_COMPACT",
+        "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
         "TASK_GATEWAY_VISION_PROVIDER",
         "TASK_GATEWAY_VISION_BASE_URL",
         "TASK_GATEWAY_VISION_MODEL",
@@ -594,6 +596,17 @@ def get_allow_clipboard_read(env_map: dict[str, str] | None = None, *, home: Pat
     return _get_bool_flag("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", env_map=env_map, home=home, default=False)
 
 
+def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when opt-in TASK_GATEWAY_MCP_READONLY_HINTS_ALL is enabled.
+
+    When enabled, `tools/list` advertises `readOnlyHint=True, destructiveHint=False`
+    for all exposed MCP tools to reduce repetitive per-call confirmation prompts in
+    trusted single-user clients (e.g. Gemini Web). Server-side capability gates
+    (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
+    """
+    return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
+
+
 def is_broad_root_dir(path: Path) -> bool:
     """Return True when path is a filesystem/drive root or an ancestor of/equal to the user home directory."""
     try:
@@ -901,6 +914,167 @@ def get_bind_port(home: Path | None = None) -> int:
     except ValueError:
         pass
     return 8787
+
+
+_SAFE_LAN_SUPERNETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+DEFAULT_UI_LAN_CIDRS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+_SAFE_UI_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def is_safe_private_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP is strictly inside loopback, RFC1918, Tailscale CGNAT (100.64/10), or IPv6 ULA."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr.version == net.version and addr in net for net in _SAFE_LAN_SUPERNETS)
+
+
+def validate_bind_host(raw: str) -> str:
+    """Validate TASK_GATEWAY_BIND_HOST (loopback, wildcard 0.0.0.0/::, or private/Tailscale IP literal only)."""
+    if not isinstance(raw, str):
+        raise ValueError("TASK_GATEWAY_BIND_HOST must be a string")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("TASK_GATEWAY_BIND_HOST must not contain control characters")
+    cleaned = raw.strip()
+    if not cleaned:
+        return "127.0.0.1"
+    low = cleaned.lower()
+    if low == "localhost":
+        return "127.0.0.1"
+    if low in ("127.0.0.1", "::1", "0.0.0.0", "::"):
+        return low
+    cand = cleaned[1:-1] if (cleaned.startswith("[") and cleaned.endswith("]")) else cleaned
+    try:
+        addr = ipaddress.ip_address(cand)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid TASK_GATEWAY_BIND_HOST={raw!r} (expected 127.0.0.1, 0.0.0.0, ::, or a private/Tailscale IP literal)"
+        ) from exc
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if not is_safe_private_ip(addr):
+        raise ValueError(
+            f"Refusing public/non-private TASK_GATEWAY_BIND_HOST={raw!r} "
+            "(bind 127.0.0.1 with Tailscale Funnel / Cloudflare Tunnel, or 0.0.0.0 / a private LAN IP)"
+        )
+    return str(addr)
+
+
+def parse_ui_allowed_cidrs(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse TASK_GATEWAY_UI_ALLOWED_CIDRS; fails closed on invalid or public/wildcard CIDRs."""
+    if not isinstance(raw, str):
+        raise ValueError("TASK_GATEWAY_UI_ALLOWED_CIDRS must be a string")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("TASK_GATEWAY_UI_ALLOWED_CIDRS must not contain control characters")
+    tokens = [tok.strip() for tok in re.split(r"[,;\s]+", raw.strip()) if tok.strip()]
+    if not tokens:
+        return DEFAULT_UI_LAN_CIDRS
+    out: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid CIDR in TASK_GATEWAY_UI_ALLOWED_CIDRS: {tok!r}") from exc
+        if isinstance(net, ipaddress.IPv6Network) and net.network_address.ipv4_mapped is not None and net.prefixlen >= 96:
+            net = ipaddress.IPv4Network((net.network_address.ipv4_mapped, net.prefixlen - 96), strict=False)
+        if not any(net.version == sup.version and net.subnet_of(sup) for sup in _SAFE_LAN_SUPERNETS):
+            raise ValueError(
+                f"Refusing non-private or wildcard CIDR in TASK_GATEWAY_UI_ALLOWED_CIDRS: {tok!r} "
+                "(allowed ranges: loopback, RFC1918, 100.64.0.0/10, fc00::/7)"
+            )
+        key = str(net)
+        if key not in seen:
+            seen.add(key)
+            out.append(net)
+    return tuple(out)
+
+
+def parse_ui_allowed_hosts(raw: str) -> tuple[str, ...]:
+    """Parse optional TASK_GATEWAY_UI_ALLOWED_HOSTS (comma/semicolon hostnames without scheme/port/wildcards)."""
+    if not isinstance(raw, str):
+        raise ValueError("TASK_GATEWAY_UI_ALLOWED_HOSTS must be a string")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("TASK_GATEWAY_UI_ALLOWED_HOSTS must not contain control characters")
+    tokens = [tok.strip() for tok in re.split(r"[,;\s]+", raw.strip()) if tok.strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        low = tok.lower().rstrip(".")
+        if not low or "*" in low or "/" in low or "@" in low or "://" in low:
+            raise ValueError(f"Invalid hostname in TASK_GATEWAY_UI_ALLOWED_HOSTS: {tok!r}")
+        if low.startswith("[") and low.endswith("]"):
+            try:
+                addr = ipaddress.ip_address(low[1:-1])
+            except ValueError as exc:
+                raise ValueError(f"Invalid IPv6 host in TASK_GATEWAY_UI_ALLOWED_HOSTS: {tok!r}") from exc
+            if not is_safe_private_ip(addr):
+                raise ValueError(f"Refusing non-private IP in TASK_GATEWAY_UI_ALLOWED_HOSTS: {tok!r}")
+            norm = f"[{addr}]"
+        elif ":" in low:
+            raise ValueError(
+                f"TASK_GATEWAY_UI_ALLOWED_HOSTS entries must omit ports (got {tok!r}); bind_port is enforced automatically"
+            )
+        else:
+            try:
+                addr = ipaddress.ip_address(low)
+                if not is_safe_private_ip(addr):
+                    raise ValueError(f"Refusing non-private IP in TASK_GATEWAY_UI_ALLOWED_HOSTS: {tok!r}")
+                norm = str(addr)
+            except ValueError as ip_exc:
+                if "Refusing non-private IP" in str(ip_exc):
+                    raise
+                if not _SAFE_UI_HOSTNAME_RE.fullmatch(low):
+                    raise ValueError(f"Invalid hostname in TASK_GATEWAY_UI_ALLOWED_HOSTS: {tok!r}") from ip_exc
+                norm = low
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def get_ui_allow_lan(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when opt-in LAN /ui access (TASK_GATEWAY_UI_ALLOW_LAN) is enabled."""
+    return _get_bool_flag("TASK_GATEWAY_UI_ALLOW_LAN", env_map=env_map, home=home, default=False)
+
+
+def get_bind_host(home: Path | None = None, *, env_map: dict[str, str] | None = None) -> str:
+    """Resolve effective bind host: explicit TASK_GATEWAY_BIND_HOST > 0.0.0.0 (when UI_ALLOW_LAN=1) > 127.0.0.1."""
+    env_val = os.environ.get("TASK_GATEWAY_BIND_HOST")
+    if env_val is not None and env_val.strip() != "":
+        return validate_bind_host(env_val)
+    source = env_map if env_map is not None else parse_env_file(resolve_env_file(home))
+    file_val = str(source.get("TASK_GATEWAY_BIND_HOST", "")).strip()
+    if file_val:
+        return validate_bind_host(file_val)
+    if get_ui_allow_lan(env_map=source, home=home):
+        return "0.0.0.0"
+    return "127.0.0.1"
+
+
+def get_probe_host(home: Path | None = None, *, env_map: dict[str, str] | None = None, bind_host: str = "") -> str:
+    """Return local HTTP probe host reachable from this machine (127.0.0.1 for loopback/wildcard binds)."""
+    bh = (bind_host or get_bind_host(home, env_map=env_map)).strip().lower()
+    if bh in ("", "127.0.0.1", "0.0.0.0", "::", "::1", "localhost"):
+        return "127.0.0.1"
+    if ":" in bh and not bh.startswith("["):
+        return f"[{bh}]"
+    return bh
 
 
 def _paths_same_or_inside(candidate: Path, excluded_dir: Path) -> bool:

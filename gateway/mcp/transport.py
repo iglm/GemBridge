@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import logging
 import os
@@ -44,6 +45,53 @@ _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 MAX_SESSION_CLIENT_NAMES = 256
 DEFAULT_MAX_CONCURRENT_WRITES = 2
 DEFAULT_WRITE_QUEUE_TIMEOUT_SEC = 30.0
+MAX_FEDERATION_HOPS = 2
+
+
+def _check_federation_loop(
+    rt: MCPServerRuntime,
+    request: Request,
+    *,
+    ep_path: str,
+) -> tuple[JSONResponse | None, list[str], int]:
+    """Reject federated GemBridge-to-GemBridge cycles (own instance_id in X-GemBridge-Via or hop > 2)."""
+    raw_via = (request.headers.get("x-gembridge-via") or "").strip()
+    via_ids = [tok.strip() for tok in raw_via.split(",") if tok.strip()][:16]
+    raw_hop = (request.headers.get("x-gembridge-hop") or "").strip()
+    hop = 0
+    if raw_hop:
+        try:
+            hop = int(raw_hop)
+        except ValueError:
+            hop = MAX_FEDERATION_HOPS + 1
+    own_id = str(getattr(rt, "instance_id", "") or "").strip()
+    if hop < 0 or hop > MAX_FEDERATION_HOPS or (own_id and own_id in via_ids):
+        ip = rt.client_ip(request)
+        rt.audit_event(
+            ip,
+            "POST",
+            ep_path,
+            508,
+            {"reason": "federation_loop_detected", "hop": hop, "via_count": len(via_ids)},
+        )
+        return (
+            _no_store_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32000,
+                        "message": f"Federation loop detected (hop={hop}, max={MAX_FEDERATION_HOPS})",
+                    },
+                },
+                status_code=508,
+                request=request,
+                allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
+            ),
+            via_ids,
+            hop,
+        )
+    return None, via_ids, hop
 
 
 def _max_concurrent_writes() -> int:
@@ -534,6 +582,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
     if res_err is not None:
         return res_err
+    loop_err, fed_via, fed_hop = _check_federation_loop(rt, request, ep_path=ep_path)
+    if loop_err is not None:
+        return loop_err
     if rt.capability_state().get("setup_required"):
         rt.audit_event(rt.client_ip(request), "POST", ep_path, 503, {"reason": "setup_required"})
         return _no_store_json(
@@ -571,6 +622,13 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     raw_sid = request.headers.get("mcp-session-id", "").strip()
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
 
+    fed_scope_fn = getattr(rt.mcp_hub, "federation_scope", None) if rt.mcp_hub is not None else None
+
+    def _fed_ctx() -> Any:
+        if callable(fed_scope_fn) and (fed_via or fed_hop > 0):
+            return fed_scope_fn(fed_via, fed_hop)
+        return contextlib.nullcontext()
+
     if isinstance(payload, list):
         if not payload or len(payload) > 20:
             rt.audit_event(ip, "POST", ep_path, 400, {"reason": "invalid_batch_size"})
@@ -583,16 +641,17 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         responses: list[dict[str, Any]] = []
         neg_ver_batch: str | None = None
         try:
-            for item in payload:
-                resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
-                    rt, request, item, ip=ip, ep_path=ep_path
-                )
-                if new_sid:
-                    out_headers["Mcp-Session-Id"] = new_sid
-                if neg_ver:
-                    neg_ver_batch = neg_ver
-                if resp_obj is not None:
-                    responses.append(resp_obj)
+            with _fed_ctx():
+                for item in payload:
+                    resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
+                        rt, request, item, ip=ip, ep_path=ep_path
+                    )
+                    if new_sid:
+                        out_headers["Mcp-Session-Id"] = new_sid
+                    if neg_ver:
+                        neg_ver_batch = neg_ver
+                    if resp_obj is not None:
+                        responses.append(resp_obj)
         except Exception as exc:
             log.exception("Unhandled error in MCP batch request")
             rt.audit_event(ip, "POST", ep_path, 500, {"batch": len(payload), "error": type(exc).__name__})
@@ -653,9 +712,10 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         shutdown_event = rt.shutdown_event
 
         async def _sse_progress_stream():
-            task = asyncio.create_task(
-                _call_jsonrpc_with_write_gate(rt, request, payload, ip=ip, ep_path=ep_path)
-            )
+            with _fed_ctx():
+                task = asyncio.create_task(
+                    _call_jsonrpc_with_write_gate(rt, request, payload, ip=ip, ep_path=ep_path)
+                )
             step = 0
             try:
                 while not task.done():
@@ -724,9 +784,10 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         )
 
     try:
-        resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
-            rt, request, payload, ip=ip, ep_path=ep_path
-        )
+        with _fed_ctx():
+            resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
+                rt, request, payload, ip=ip, ep_path=ep_path
+            )
     except Exception as exc:
         log.exception("Unhandled error in MCP request method=%s", method_name)
         rt.audit_event(ip, "POST", ep_path, 500, {"method": str(method_name)[:64], "error": type(exc).__name__})
@@ -762,6 +823,9 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
     res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
     if res_err is not None:
         return res_err
+    loop_err, fed_via, fed_hop = _check_federation_loop(rt, request, ep_path=ep_path)
+    if loop_err is not None:
+        return loop_err
 
     cors = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
     if request.method == "HEAD":
@@ -906,6 +970,9 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
     res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
     if res_err is not None:
         return res_err
+    loop_err, fed_via, fed_hop = _check_federation_loop(rt, request, ep_path=ep_path)
+    if loop_err is not None:
+        return loop_err
     raw_sid = request.headers.get("mcp-session-id", "").strip()
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
     if existing_sid:

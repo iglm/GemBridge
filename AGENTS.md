@@ -10,9 +10,9 @@ Before initializing or launching GemBridge, **always ask the user**:
 
 | Profile | CLI Flag / Env | Scope & Capabilities |
 | :--- | :--- | :--- |
-| **`power`** *(default since v0.6.0)* | *(default)* / `TASK_GATEWAY_SECURITY_PROFILE=power` | Full workspace file operations, 10 allowlisted dev tools, workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletion blocked), automatic pre-mutation file checkpoints (`checkpoints_manage`), root `AGENTS.md` editable (22 native MCP tools). |
-| **`standard`** | `--standard` / `TASK_GATEWAY_ALLOW_SHELL=0` | Workspace file edits and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), no arbitrary shell, `git push` disabled, root governance files write-protected (20 native MCP tools, incl. `checkpoints_manage`). |
-| **`readonly`** | `--read-only` / `TASK_GATEWAY_READ_ONLY=1` | Read, list, glob, search, batch search, outline, image read, `workspace_spec`, read-only `git`, and loopback `GET` probes only; zero file writes and zero shell (13 native MCP tools). |
+| **`power`** *(default since v0.6.0)* | *(default)* / `TASK_GATEWAY_SECURITY_PROFILE=power` | Full workspace file operations, 10 allowlisted dev tools, workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletion blocked), automatic pre-mutation file checkpoints (`checkpoints_manage`), root `AGENTS.md` editable (24 native MCP tools; 26 with `[office]`). |
+| **`standard`** | `--standard` / `TASK_GATEWAY_ALLOW_SHELL=0` | Workspace file edits and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), no arbitrary shell, `git push` disabled, root governance files write-protected (22 native MCP tools; 24 with `[office]`). |
+| **`readonly`** | `--read-only` / `TASK_GATEWAY_READ_ONLY=1` | Read, list, glob, search, batch search, outline, image read, `workspace_spec`, read-only `git`, and loopback `GET` probes only; zero file writes and zero shell (15 native MCP tools; 16 with `[office]`). |
 
 Present the two folder choices concisely:
 - **Single project folder (strictest isolation)**: e.g. `D:\Projects\my-app` or `~/code/my-app`; the gateway only accesses this one repository (`wt.py` places worktrees under `.worktrees/`).
@@ -24,7 +24,9 @@ State clearly to the user that the following capabilities are **disabled by defa
 - **Local Desktop Handoff** (`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`): opt-in `desktop_handoff` tool for opening safe `http(s)` URLs or non-executable workspace files, rate-limited notifications, and clipboard writes.
 - **Clipboard Read** (`TASK_GATEWAY_ALLOW_CLIPBOARD_READ=0`): separate opt-in second flag required for secret-redacted clipboard reads (16 KiB cap).
 - **Broad / Whole-Drive Roots** (`TASK_GATEWAY_ALLOW_BROAD_ROOTS=0` / `allow_broad_roots`): opt-in whole-drive or home-directory selection in `/ui` (control dir, secret globs, and OS core folders remain silently isolated).
-- **Local MCP Hub (`stdio` bridging)**: opt-in only via local `/ui` discovery/import or 1-click presets (`chrome-devtools`, `playwright`, `context7`, `memory`, `sequential-thinking`); GemBridge never bridges local browser or desktop MCP servers on its own.
+- **MCP Hub (`stdio` & Remote Streamable HTTP / OAuth 2.1)**: opt-in only via local `/ui` discovery/import, manual Remote URL setup (online MCPs or another computer's GemBridge), or 1-click presets (`chrome-devtools`, `playwright`, `context7`, `memory`, `sequential-thinking`); GemBridge never bridges local or remote MCP servers on its own.
+- **LAN `/ui` Console (`--ui-lan` / `TASK_GATEWAY_UI_ALLOW_LAN=0`)**: default loopback-only (`127.0.0.1`); opt in explicitly on headless Linux or remote hosts to enable private LAN/Tailscale CIDR access with gateway token login (public proxies still return `404`).
+- **Client Confirmation Hint Override (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=0`)**: default OFF; opt in via `/ui -> Workspace` if a web AI client prompts on every write call (never weakens server-side security profiles, `/mcp/ro`, or Pause Writes).
 
 ## 2. PyPI-First Install, Launch & Verify Sequence
 
@@ -68,7 +70,7 @@ python init.py --non-interactive --workspace "<USER_WORKSPACE>"
 python verify.py --spawn-temp
 ```
 
-If contributing code changes to GemBridge itself, see [`CONTRIBUTING.md`](CONTRIBUTING.md): edit canonical submodules under `gateway/routes/` and `gateway/mcp/` rather than compatibility facades (`gateway/rest_routes.py`, `gateway/mcp_server.py`), and keep imports within the CI-enforced layer boundaries.
+If contributing code changes to GemBridge itself, see [`CONTRIBUTING.md`](CONTRIBUTING.md): edit canonical submodules under `gateway/routes/`, `gateway/mcp/`, and `gateway/hub/` rather than compatibility facades (`gateway/rest_routes.py`, `gateway/mcp_server.py`, `gateway/mcp_hub.py`), and keep imports within the CI-enforced layer boundaries.
 
 ## 3. Secret Hygiene (Hard Line)
 

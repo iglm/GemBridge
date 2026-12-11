@@ -24,7 +24,42 @@ __CONSOLE_CSS__
 </style>
 </head>
 <body>
-<div class="shell">
+<section class="login-gate" id="ui-login-gate" hidden aria-labelledby="login-title">
+  <div class="login-card">
+    <div class="login-head">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 17V9a8 8 0 0 1 16 0v8"/>
+          <path d="M2 17h20"/>
+          <path d="M9 17v-4.5a3 3 0 0 1 6 0V17"/>
+        </svg>
+      </div>
+      <div class="login-head-text">
+        <div class="brand-head-line">
+          <span class="brand-name">GemBridge</span>
+          <span class="brand-ver">__SHORT_VERSION__</span>
+        </div>
+        <span class="pill" id="login-mode-pill">LAN</span>
+      </div>
+      <div class="seg" role="group" aria-label="语言">
+        <button type="button" data-lang-btn="zh" aria-pressed="true">中</button>
+        <button type="button" data-lang-btn="en" aria-pressed="false">EN</button>
+      </div>
+    </div>
+    <h1 class="login-title" id="login-title">登录 GemBridge 管理页</h1>
+    <p class="login-sub" id="login-sub">请输入运行 GemBridge 这台电脑上的网关密码（可在启动终端或 gateway.env 中找到）。</p>
+    <div class="dlg-err" id="login-err"></div>
+    <form class="login-form" id="ui-login-form" autocomplete="off">
+      <div class="field">
+        <label for="ui-login-token" id="login-tok-lbl">网关密码</label>
+        <input type="password" class="input mono full" id="ui-login-token" name="token" autocomplete="current-password" placeholder="粘贴网关密码...">
+      </div>
+      <button type="submit" class="btn btn-primary full" id="login-submit-btn">登录</button>
+    </form>
+    <p class="login-hint" id="login-http-hint" hidden>提示：当前通过局域网 HTTP 访问，请仅在家里、公司等可信 Wi-Fi 或 Tailscale 内网中使用。</p>
+  </div>
+</section>
+<div class="shell" id="app-shell">
   <aside class="rail" aria-label="主导航">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
@@ -96,6 +131,7 @@ __CONSOLE_CSS__
         <span id="rail-lock-note">本机回环</span>
         <span class="mono" id="rail-sync">--:--:--</span>
       </div>
+      <button type="button" class="btn btn-ghost btn-xs full" id="btn-ui-logout" data-action="ui-logout" hidden>退出登录</button>
     </div>
   </aside>
 
@@ -304,7 +340,7 @@ __CONSOLE_CSS__
         <div class="sec-group">
           <div class="sec-head">
             <h2 class="sec-title" id="ws-desktop-sec">桌面协作与安全控制</h2>
-            <span class="sec-sub" id="ws-desktop-sub">两项默认关闭，按需授权</span>
+            <span class="sec-sub" id="ws-desktop-sub">默认关闭，按需授权</span>
           </div>
           <div class="panel">
             <div class="panel-row">
@@ -330,6 +366,32 @@ __CONSOLE_CSS__
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-clip-read-switch" role="switch" aria-checked="false" aria-labelledby="ws-clip-title" data-action="toggle-clipboard-read" disabled></button>
+              </div>
+            </div>
+
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">
+                  <span id="ws-ro-hints-title">关闭 AI 网页端重复确认弹窗</span>
+                  <span class="pill" id="ws-ro-hints-badge">默认关闭</span>
+                </div>
+                <p class="row-desc" id="ws-ro-hints-desc">如果 Gemini 网页端等客户端每次改文件都要你点一次「允许」，打开它就能免去频繁确认。只影响客户端是否弹窗，你在这里设的权限档位、只读隔离、暂停写入和目录保护全部照常生效。</p>
+              </div>
+              <div class="row-ctrl">
+                <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
+              </div>
+            </div>
+
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">
+                  <span id="ws-ui-access-title">从其他设备打开本页</span>
+                  <span class="pill" id="ws-ui-access-badge">仅本机可用</span>
+                </div>
+                <p class="row-desc" id="ws-ui-access-desc">默认只能在这台电脑打开。如果装在另一台电脑或 Linux 服务器上，想用笔记本或手机在同一个 Wi-Fi / Tailscale 下管理，请在那台机器上加 --ui-lan 启动（打开时需输入网关密码，外网依然无法访问）。</p>
+              </div>
+              <div class="row-ctrl">
+                <button type="button" class="btn btn-sm" id="ws-copy-lan-cmd-btn" data-action="copy-ui-lan-cmd">复制开启命令</button>
               </div>
             </div>
           </div>
@@ -417,25 +479,54 @@ __CONSOLE_CSS__
       <!-- View 3: Local MCP Hub -->
       <section class="view-section stack" id="view-hub" hidden aria-labelledby="hub-title">
         <div class="view-head">
-          <div class="hub-title-row">
-            <h1 class="view-title" id="hub-title">MCP 聚合</h1>
-            <details class="hub-help-pop" id="hub-mode-guide">
-              <summary class="hub-help-btn" id="hub-help-btn" title="直出与目录模式说明" aria-label="直出与目录模式说明">?</summary>
-              <div class="hub-help-card" role="note">
-                <div class="hub-mode-guide-item">
-                  <span class="hub-mode-badge" id="hub-guide-direct-lbl">直出</span>
-                  <span id="hub-guide-direct-desc">全量加载，1 轮直达但每轮占额度（建议 1~5 个高频小工具）。</span>
+          <div>
+            <div class="hub-title-row">
+              <h1 class="view-title" id="hub-title">MCP 聚合</h1>
+              <details class="hub-help-pop" id="hub-mode-guide">
+                <summary class="hub-help-btn" id="hub-help-btn" title="直出与目录模式说明" aria-label="直出与目录模式说明">?</summary>
+                <div class="hub-help-card" role="note">
+                  <div class="hub-mode-guide-item">
+                    <span class="hub-mode-badge" id="hub-guide-direct-lbl">直出</span>
+                    <span id="hub-guide-direct-desc">全部工具直接显示给 AI，调用最快但更占对话额度（适合 1~5 个小工具）。</span>
+                  </div>
+                  <div class="hub-mode-guide-item">
+                    <span class="hub-mode-badge catalog" id="hub-guide-catalog-lbl">目录</span>
+                    <span id="hub-guide-catalog-desc">先收起来、用到时自动搜，所有工具照常可用，统一只占极少额度（工具多时推荐）。</span>
+                  </div>
                 </div>
-                <div class="hub-mode-guide-item">
-                  <span class="hub-mode-badge catalog" id="hub-guide-catalog-lbl">目录</span>
-                  <span id="hub-guide-catalog-desc">折叠按需搜索，所有工具全保留，统一仅占 ~200 tok/轮（≥6 工具推荐）。</span>
-                </div>
-              </div>
-            </details>
+              </details>
+            </div>
+            <p class="view-sub" id="hub-sub">把本机工具、在线 MCP 服务和另一台电脑统一接进 GemBridge，让云端 AI 在一个对话里跨端联动，并自动省额度。</p>
           </div>
           <div class="view-actions">
-            <button type="button" class="btn btn-sm" id="hub-add-btn" data-action="open-hub-add">+ 手动添加</button>
-            <button type="button" class="btn btn-primary btn-sm" id="hub-discover-btn" data-action="open-hub-discover">扫描本机 MCP</button>
+            <button type="button" class="btn btn-sm" id="hub-add-btn" data-action="open-hub-add" title="手动接入本机程序、在线 MCP 网址或另一台电脑的 GemBridge">+ 手动添加</button>
+            <button type="button" class="btn btn-primary btn-sm" id="hub-discover-btn" data-action="open-hub-discover" title="自动扫描本机 Cursor / Claude 等已安装的 MCP 服务一键导入">扫描本机 MCP</button>
+          </div>
+        </div>
+
+        <div class="panel hub-cap-panel" id="hub-cap-panel">
+          <div class="hub-cap-grid">
+            <div class="hub-cap-item">
+              <div class="hub-cap-head">
+                <span class="hub-cap-title" id="hub-cap1-title">接本机工具</span>
+                <span class="hub-cap-tag" id="hub-cap1-tag">扫描导入 / 本机程序</span>
+              </div>
+              <p class="hub-cap-desc" id="hub-cap1-desc">把本机装好的浏览器、数据库、Blender、桌面工具接给网页端 AI 直接指挥，连一次总网关全用上，不用在每个客户端重复配。</p>
+            </div>
+            <div class="hub-cap-item">
+              <div class="hub-cap-head">
+                <span class="hub-cap-title" id="hub-cap2-title">连在线 MCP 服务</span>
+                <span class="hub-cap-tag" id="hub-cap2-tag">手动添加 · 远程网址</span>
+              </div>
+              <p class="hub-cap-desc" id="hub-cap2-desc">直连 Notion、Linear、GitHub、Figma 等在线 MCP（支持网页登录或密钥）。AI 可按对方开放的能力读写，并与你本机代码在同一对话里联动。</p>
+            </div>
+            <div class="hub-cap-item">
+              <div class="hub-cap-head">
+                <span class="hub-cap-title" id="hub-cap3-title">串联另一台电脑</span>
+                <span class="hub-cap-tag" id="hub-cap3-tag">手动添加 · 远程网址</span>
+              </div>
+              <p class="hub-cap-desc" id="hub-cap3-desc">填入另一台 Linux / GPU 主机或 Mac 的 GemBridge 地址，只连主力机一个入口就能跨机查日志、改代码、跑任务（加 /mcp/ro 可只看不改）。</p>
+            </div>
           </div>
         </div>
 
@@ -443,7 +534,7 @@ __CONSOLE_CSS__
           <div class="presets-head">
             <div class="presets-head-meta">
               <span class="presets-title" id="hub-presets-title">快捷桌面与浏览器预设</span>
-              <span class="presets-sub" id="hub-presets-sub">一键添加常用本机 stdio MCP 服务</span>
+              <span class="presets-sub" id="hub-presets-sub">一键启用常用本机工具，免手动配置</span>
             </div>
             <button type="button" class="btn btn-ghost btn-xs" id="hub-presets-refresh-btn" data-action="hub-refresh-presets">检测环境</button>
           </div>
@@ -744,15 +835,15 @@ __CONSOLE_CSS__
 
 <!-- Dialog 5: Hub Discover & Import -->
 <dialog id="hub-discover-dialog" class="dlg-wide" closedby="any" aria-labelledby="hd-title">
-  <h2 id="hd-title">扫描本机已安装的 stdio MCP</h2>
-  <p class="dlg-sub" id="hd-sub">仅展示服务端名称、命令与环境变量键名，敏感密钥值不会返回到浏览器。</p>
+  <h2 id="hd-title">扫描本机已安装的 MCP 服务</h2>
+  <p class="dlg-sub" id="hd-sub">已自动隐藏所有密码和密钥，仅展示名称和地址，安全导入不泄露。</p>
   <div class="dlg-err" id="hd-err"></div>
   <div class="disc-list" id="hd-list"></div>
   <div class="dlg-actions" style="justify-content:space-between">
     <div class="seg" role="group" id="hd-mode-seg" aria-label="导入模式">
-      <button type="button" data-hd-mode="auto" aria-pressed="true">智能分流 (推荐)</button>
-      <button type="button" data-hd-mode="direct" aria-pressed="false">直出 (direct)</button>
-      <button type="button" data-hd-mode="catalog" aria-pressed="false">目录 (catalog)</button>
+      <button type="button" data-hd-mode="auto" aria-pressed="true">自动分配 (推荐)</button>
+      <button type="button" data-hd-mode="direct" aria-pressed="false">全部直接显示</button>
+      <button type="button" data-hd-mode="catalog" aria-pressed="false">全部按需加载</button>
     </div>
     <div style="display:flex;gap:8px">
       <button type="button" class="btn" id="hd-cancel" data-action="close-dialog" data-dialog="hub-discover-dialog" autofocus>取消</button>
@@ -761,70 +852,136 @@ __CONSOLE_CSS__
   </div>
 </dialog>
 
-<!-- Dialog 6: Hub Manual Add / JSON Paste -->
+<!-- Dialog 6: Hub Manual Add / Edit / JSON Paste -->
 <dialog id="hub-add-dialog" class="dlg-wide" closedby="any" aria-labelledby="ha-title">
-  <h2 id="ha-title">手动添加本地 MCP 服务</h2>
-  <p class="dlg-sub" id="ha-sub">填写单个 stdio 服务配置，或直接粘贴 mcpServers / 单服务 JSON (支持 JSONC 注释与尾逗号)。</p>
+  <h2 id="ha-title">添加 MCP 服务</h2>
+  <p class="dlg-sub" id="ha-sub">接入本机工具、在线 MCP 网址，或另一台电脑的 GemBridge；也可以直接粘贴 JSON 配置。</p>
   <div class="dlg-err" id="ha-err"></div>
   <div style="margin-bottom:12px">
     <div class="seg" role="group" id="ha-tab-seg" aria-label="添加方式">
-      <button type="button" data-ha-tab="form" aria-pressed="true" id="ha-tab-form">表单填写</button>
-      <button type="button" data-ha-tab="json" aria-pressed="false" id="ha-tab-json">粘贴 JSON / JSONC</button>
+      <button type="button" data-ha-tab="form" aria-pressed="true" id="ha-tab-form">填表添加</button>
+      <button type="button" data-ha-tab="json" aria-pressed="false" id="ha-tab-json">粘贴 JSON</button>
     </div>
   </div>
 
   <div id="ha-panel-form">
     <div class="field-row">
       <div class="field">
-        <label for="ha-name" id="ha-name-lbl">服务名称 (字母/数字/下划线)</label>
-        <input type="text" class="input mono full" id="ha-name" placeholder="例如 filesystem">
+        <label for="ha-name" id="ha-name-lbl">服务名称</label>
+        <input type="text" class="input mono full" id="ha-name" placeholder="起个名字，如 notion 或 office_pc">
       </div>
       <div class="field">
-        <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
-        <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+        <label id="ha-trans-lbl">服务类型</label>
+        <div class="seg" role="group" id="ha-trans-seg" aria-labelledby="ha-trans-lbl">
+          <button type="button" data-ha-transport="stdio" aria-pressed="true" id="ha-trans-stdio">本机程序</button>
+          <button type="button" data-ha-transport="http" aria-pressed="false" id="ha-trans-http">远程网址</button>
+        </div>
       </div>
     </div>
-    <div class="field">
-      <label for="ha-args" id="ha-args-lbl">启动参数 (每行一个或空格分隔)</label>
-      <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
-    </div>
-    <div class="field">
-      <label for="ha-cwd" id="ha-cwd-lbl">工作目录 (可选)</label>
-      <div style="display:flex;gap:8px">
-        <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
-        <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+
+    <div id="ha-panel-stdio">
+      <p class="hub-mode-tip" id="ha-stdio-tip">适用场景：把本机已装软件（如浏览器、数据库、Blender、本地笔记）接给云端 AI。接进来后，在 Gemini / Claude 网页端也能直接指挥这些本机工具，连一次总网关全用上。</p>
+      <div class="field-row">
+        <div class="field">
+          <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
+          <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+        </div>
+        <div class="field">
+          <label for="ha-args" id="ha-args-lbl">启动参数（空格或换行分隔）</label>
+          <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
+        </div>
       </div>
+      <div class="field">
+        <label for="ha-cwd" id="ha-cwd-lbl">工作目录（可选）</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
+          <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="ha-env" id="ha-env-lbl">环境变量（可选，每行 名称=值）</label>
+        <textarea class="textarea full" id="ha-env" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="API_KEY=your_value"></textarea>
+        <span class="field-hint" id="ha-env-hint" hidden></span>
+      </div>
+      <label class="check-line" id="ha-clear-env-wrap" hidden style="margin-bottom:10px">
+        <input type="checkbox" id="ha-clear-env">
+        <span id="ha-clear-env-lbl">清除已保存的环境变量</span>
+      </label>
     </div>
-    <div class="field">
-      <label for="ha-env" id="ha-env-lbl">环境变量 (可选，每行 KEY=VALUE)</label>
-      <textarea class="textarea full" id="ha-env" style="min-height:74px" placeholder="API_KEY=your_value"></textarea>
+
+    <div id="ha-panel-http" hidden>
+      <p class="hub-mode-tip" id="ha-http-tip">能干到什么程度：1）连 Notion、Linear、GitHub、Figma 等在线 MCP，支持网页登录或静态密钥，AI 可按对方开放的能力直接读写，并与你本机代码在同一对话里联动；2）连另一台电脑的 GemBridge（填 http://100.x.y.z:8787/mcp，只看不改用 /mcp/ro），实现单入口跨机查日志、改代码、跑任务。统一享按需加载省额度与暂停写入保护。</p>
+      <div class="field">
+        <label for="ha-url" id="ha-url-lbl">远程网址</label>
+        <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://... 或另一台电脑地址 http://100.x.y.z:8787/mcp">
+        <span class="field-hint" id="ha-url-hint" hidden></span>
+      </div>
+      <label class="check-line" id="ha-lan-http-wrap" hidden style="margin-bottom:10px">
+        <input type="checkbox" id="ha-allow-priv-http">
+        <span id="ha-allow-priv-http-lbl">允许连接未加密的局域网 http:// 地址（仅限家里或公司可信内网）</span>
+      </label>
+      <div class="field">
+        <label for="ha-headers" id="ha-headers-lbl">访问密钥 / 请求头（可选，支持网页登录可留空）</label>
+        <textarea class="textarea full" id="ha-headers" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="有静态密钥时填，如 Authorization: Bearer 你的密钥（每行一条）"></textarea>
+        <span class="field-hint" id="ha-headers-hint" hidden></span>
+      </div>
+      <label class="check-line" id="ha-clear-headers-wrap" hidden style="margin-bottom:10px">
+        <input type="checkbox" id="ha-clear-headers">
+        <span id="ha-clear-headers-lbl">清除已保存的访问密钥</span>
+      </label>
+      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">填写方法：支持网页登录的服务直接留空上面这栏，点「保存并连接」后再点「去登录」；连另一台电脑的 GemBridge 时，填对方地址并填入它的网关密码。</p>
+      <div class="hub-oauth-bar" id="ha-edit-oauth-row" hidden>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">账号登录状态</span>
+          <span class="pill" id="ha-edit-oauth-status">未登录</span>
+        </div>
+        <div class="hub-oauth-bar-acts">
+          <button type="button" class="btn btn-sm" id="ha-edit-oauth-btn" data-action="hub-oauth-start">去登录</button>
+          <button type="button" class="btn btn-danger btn-sm" id="ha-edit-oauth-clear-btn" data-action="hub-oauth-clear" hidden>退出登录</button>
+        </div>
+      </div>
     </div>
   </div>
 
   <div id="ha-panel-json" hidden>
     <div class="field">
-      <label for="ha-json" id="ha-json-lbl">粘贴 mcpServers、servers 或单服务 JSON/JSONC</label>
-      <textarea class="textarea full" id="ha-json" placeholder='{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}'></textarea>
+      <label for="ha-json" id="ha-json-lbl">直接粘贴从 Claude / Cursor / 官方文档复制的 JSON 配置</label>
+      <textarea class="textarea full" id="ha-json" autocomplete="off" spellcheck="false" placeholder='{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}'></textarea>
     </div>
   </div>
 
   <div class="field-row" style="align-items:center;margin-top:4px">
     <div class="field" style="margin-bottom:0">
-      <label for="ha-mode" id="ha-mode-lbl">暴露模式</label>
+      <label for="ha-mode" id="ha-mode-lbl">工具加载方式</label>
       <select class="select" id="ha-mode">
-        <option value="catalog" id="ha-opt-catalog">目录 (catalog)：按需搜索省 95% 额度（≥6 工具推荐）</option>
-        <option value="direct" id="ha-opt-direct">直出 (direct)：全量加载 1 轮直达（仅限 ≤5 工具小服务）</option>
+        <option value="catalog" id="ha-opt-catalog">按需加载（推荐，省对话额度）</option>
+        <option value="direct" id="ha-opt-direct">全部直接显示（适合少于 5 个工具）</option>
       </select>
     </div>
     <label class="check-line" style="margin-top:18px">
       <input type="checkbox" id="ha-ro">
-      <span id="ha-ro-lbl">标记为仅只读服务 (暂停写入时仍放行)</span>
+      <span id="ha-ro-lbl">这是只读工具（暂停写入时也允许使用）</span>
     </label>
   </div>
 
   <div class="dlg-actions">
     <button type="button" class="btn" id="ha-cancel" data-action="close-dialog" data-dialog="hub-add-dialog" autofocus>取消</button>
-    <button type="button" class="btn btn-primary" id="ha-save" data-action="hub-do-upsert">保存并探测工具</button>
+    <button type="button" class="btn btn-primary" id="ha-save" data-action="hub-do-upsert">保存并连接</button>
+  </div>
+</dialog>
+
+<!-- Dialog 6b: Hub OAuth Popup-Blocked Fallback -->
+<dialog id="hub-oauth-link-dialog" closedby="any" aria-labelledby="hol-title">
+  <h2 id="hol-title">在浏览器中完成登录</h2>
+  <p class="dlg-sub" id="hol-sub">浏览器拦截了自动弹出的登录窗口。点击下方按钮去登录，完成后回到这里会自动刷新工具。</p>
+  <div class="field">
+    <input type="text" class="input mono full" id="hol-url-input" readonly>
+  </div>
+  <p class="field-hint" id="hol-lan-note" hidden style="margin:0 0 8px"></p>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="hol-close" data-action="close-dialog" data-dialog="hub-oauth-link-dialog" autofocus>关闭</button>
+    <button type="button" class="btn" id="hol-copy-btn" data-action="hub-oauth-copy-url">复制登录链接</button>
+    <a class="btn btn-primary" id="hol-open-link" href="#" target="_blank" rel="noopener noreferrer">去登录</a>
   </div>
 </dialog>
 
@@ -985,6 +1142,8 @@ __I18N_JS__
 <script nonce="__CSP_NONCE__">
 const UI_CSRF = __UI_CSRF_JSON__;
 const DEFAULT_VERSION = __DEFAULT_VERSION_JSON__;
+const UI_AUTH_REQUIRED = __UI_AUTH_REQUIRED_JSON__;
+const UI_ACCESS_MODE = __UI_ACCESS_MODE_JSON__;
 __APP_JS__
 </script>
 </body>

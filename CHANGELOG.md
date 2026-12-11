@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+### Added
+- **Remote Streamable HTTP MCP, OAuth 2.1 PKCE & Lightweight Multi-Device Federation (`gateway/hub/`, `gateway/mcp/transport.py`, `docs/MULTI-DEVICE-FEDERATION.md`, supersedes [#29](https://github.com/mingzi206-gh/GemBridge/pull/29), lightweight federation path for [#13](https://github.com/mingzi206-gh/GemBridge/issues/13))**:
+  - Added full Remote Streamable HTTP MCP support (`transport: "http"`) inside MCP Hub alongside local `stdio`, supporting both static Bearer/custom headers and browser-based OAuth 2.1 Authorization Code + PKCE (with RFC 9728 Protected Resource Metadata, RFC 8414/OIDC discovery, RFC 7591 Dynamic Client Registration, single-use state, and `GET /_local/oauth/callback`).
+  - Built DNS-pinned two-tier SSRF protection (`gateway/hub/net_guard.py`) that blocks link-local/cloud IMDS (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`), raw fake-IP literals, mixed-record DNS rebinding, and self-loop port/origin targets, while cleanly allowing public `https://` FQDNs (including Clash/Mihomo/Sing-box TUN fake-IP `198.18.0.2+`), WireGuard-encrypted Tailscale (`100.64.0.0/10`, `*.ts.net`), and opt-in trusted LAN `http://` (`allow_private_http=true`).
+  - Added federated loop protection (`X-GemBridge-Via` / `X-GemBridge-Hop <= 2`, HTTP `508 Loop Detected`) so a primary GemBridge can federate another machine's `/mcp` or read-only `/mcp/ro` directly inside MCP Hub Catalog mode without a separate mesh daemon.
+  - Preserved v0.10.1 SWR cached-tools diagnostics on HTTP servers, bounded streaming/SSE response parsing (`>64 KiB` safe), non-retryable mutating call semantics, and zero-clutter `/ui` Remote URL / Edit / OAuth management with plain-language 3-way capability cards.
+- **Opt-In Token-Authenticated LAN `/ui` Console (`--ui-lan`, `--host`, `--ui-cidrs`, `TASK_GATEWAY_UI_ALLOW_LAN`, closes [#32](https://github.com/mingzi206-gh/GemBridge/issues/32))**:
+  - Unified all `/ui` and `/_local/api/*` routes under per-instance `UiAccessGuard` (`gateway/local_ui.py`): loopback (`127.0.0.1` / `::1`) remains zero-login by default, while `--ui-lan` unlocks private LAN / Tailscale CIDR access behind gateway token login (`POST /_local/api/auth/login`, `HttpOnly; SameSite=Strict` session cookie with `Secure` strictly on `https`, instant token-rotation invalidation, dedicated `8/300s` rate limiter, DNS-rebinding `Host`/`Origin`/`Sec-Fetch-Site` enforcement, and proxy-header `404` kill-switch first).
+  - Updated CLI LAN IP detection (`_detect_primary_lan_ip`) to skip RFC 2544 TUN fake-IP adapters (`198.18.0.0/15`) and link-local interfaces so startup banners show the real reachable LAN IP.
+- **Hardened Opt-In Client Confirmation Prompt Override (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL`, `/ui -> Workspace`, supersedes [#31](https://github.com/mingzi206-gh/GemBridge/pull/31))**:
+  - Added a live hot-reloadable toggle (default OFF) to emit `readOnlyHint: true` on MCP `tools/list` annotations for web AI clients that prompt on every write call, strictly preserving all server-side enforcement (security profiles, `/mcp/ro`, Pause Writes, workspace jails, and checkpoints) and fixing strict boolean env parsing (`_parse_config_bool`).
+
+### Architecture & UX
+- **Modular `gateway/hub/` Decomposition (`gateway/hub/{__init__,net_guard,oauth_client,transport,stdio_transport,http_transport,jobs,manager}.py`)**: Split the 3,590-line `gateway/mcp_hub.py` into focused transport, security, OAuth, job, and control-plane modules with a thin backward-compatible facade and CI-enforced AST import-boundary guards.
+- **Plain-Language `/ui` & Discoverability Overhaul**: Rewrote new Workspace, MCP Hub, Add/Edit modal, OAuth login, and LAN login copy into clear human-first Chinese and English, added a 3-way capability guide strip on MCP Hub and contextual usage tips inside the Add modal, and updated `README.md`, `README_zh.md`, `SECURITY.md`, `docs/tailscale-only.md`, and `docs/MULTI-DEVICE-FEDERATION.md`.
+
 ## [0.10.1] - 2026-12-11
 
 ### Added

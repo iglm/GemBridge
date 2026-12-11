@@ -131,6 +131,7 @@ class RuntimeConfig:
         builtin_memory_enabled: bool = True,
         disabled_toolsets: tuple[str, ...] = (),
         auto_compact_large_outputs: bool = False,
+        mcp_readonly_hints_all: bool = False,
         vision_provider: str = "off",
         vision_base_url: str = "",
         vision_model: str = "",
@@ -159,6 +160,7 @@ class RuntimeConfig:
         elif "memory" in self._disabled_toolsets:
             self._builtin_memory_enabled = False
         self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+        self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
         self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider)
         self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url)
         self._vision_model = vision_bridge.validate_vision_model(vision_model)
@@ -190,6 +192,7 @@ class RuntimeConfig:
                 "builtin_memory_enabled": self._builtin_memory_enabled,
                 "disabled_toolsets": self._disabled_toolsets,
                 "auto_compact_large_outputs": self._auto_compact_large_outputs,
+                "mcp_readonly_hints_all": self._mcp_readonly_hints_all,
                 "vision_provider": self._vision_provider,
                 "vision_base_url": self._vision_base_url,
                 "vision_model": self._vision_model,
@@ -269,6 +272,10 @@ class RuntimeConfig:
         with self._lock:
             return self._auto_compact_large_outputs
 
+    def is_mcp_readonly_hints_all(self) -> bool:
+        with self._lock:
+            return self._mcp_readonly_hints_all
+
     def get_vision_api_key(self) -> str:
         with self._lock:
             return self._vision_api_key
@@ -295,6 +302,7 @@ class RuntimeConfig:
         builtin_memory_enabled: bool | None = None,
         disabled_toolsets: tuple[str, ...] | list[str] | None = None,
         auto_compact_large_outputs: bool | None = None,
+        mcp_readonly_hints_all: bool | None = None,
         vision_provider: str | None = None,
         vision_base_url: str | None = None,
         vision_model: str | None = None,
@@ -311,6 +319,7 @@ class RuntimeConfig:
             prev_desktop = self._allow_desktop_handoff
             prev_builtin_memory = self._builtin_memory_enabled
             prev_disabled_toolsets = self._disabled_toolsets
+            prev_mcp_readonly_hints_all = self._mcp_readonly_hints_all
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -344,6 +353,8 @@ class RuntimeConfig:
                     self._disabled_toolsets = tuple(ts for ts in self._disabled_toolsets if ts != "memory")
             if auto_compact_large_outputs is not None:
                 self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+            if mcp_readonly_hints_all is not None:
+                self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
             if vision_provider is not None:
                 self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider, strict=True)
             if vision_base_url is not None:
@@ -366,6 +377,7 @@ class RuntimeConfig:
                 or (self._allow_desktop_handoff != prev_desktop)
                 or (self._builtin_memory_enabled != prev_builtin_memory)
                 or (self._disabled_toolsets != prev_disabled_toolsets)
+                or (self._mcp_readonly_hints_all != prev_mcp_readonly_hints_all)
             )
             self._generation += 1
             snap = self.snapshot()
@@ -404,6 +416,7 @@ class GatewayContext:
     memory: Any
     collab: Any
 
+    instance_id: str = field(default_factory=lambda: f"gb_{secrets.token_hex(8)}")
     max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES
     max_read_lines: int = MAX_READ_LINES
     max_read_file_bytes: int = MAX_READ_FILE_BYTES
@@ -425,6 +438,9 @@ class GatewayContext:
     limit_concurrency: int = DEFAULT_LIMIT_CONCURRENCY
     protect_subdir_governance: bool = False
     allow_setup_ui: bool = False
+    ui_allow_lan: bool = False
+    ui_allowed_cidrs: tuple[Any, ...] = ()
+    ui_allowed_hosts: tuple[str, ...] = ()
     search_engine_pref: str = "auto"
     env_passthrough_keys: set[str] = field(default_factory=set)
     extra_path_dirs: tuple[str, ...] = ()
@@ -479,6 +495,7 @@ class GatewayContext:
 
     ui_config_lock: threading.Lock = field(default_factory=threading.Lock)
     local_ui_csrf: str = ""
+    ui_guard: Any = None
     _logger_names: tuple[str, str] = field(default=("", ""), repr=False)
     mcp_metrics_lock: threading.Lock = field(default_factory=threading.Lock)
     mcp_tool_calls: int = 0
@@ -1173,6 +1190,16 @@ def init_context(
     )
     protect_subdir_governance = _get_bool("TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE", False)
     allow_setup_ui = _get_bool("TASK_GATEWAY_ALLOW_SETUP_UI", False)
+    ui_allow_lan = _get_bool("TASK_GATEWAY_UI_ALLOW_LAN", False)
+    raw_bind_host = get_setting("TASK_GATEWAY_BIND_HOST", "")
+    if raw_bind_host:
+        bind_host = cfg.validate_bind_host(raw_bind_host)
+    else:
+        bind_host = "0.0.0.0" if ui_allow_lan else BIND_HOST
+    raw_ui_cidrs = get_setting("TASK_GATEWAY_UI_ALLOWED_CIDRS", "")
+    ui_allowed_cidrs = cfg.parse_ui_allowed_cidrs(raw_ui_cidrs) if (ui_allow_lan or raw_ui_cidrs) else ()
+    raw_ui_hosts = get_setting("TASK_GATEWAY_UI_ALLOWED_HOSTS", "")
+    ui_allowed_hosts = cfg.parse_ui_allowed_hosts(raw_ui_hosts) if (ui_allow_lan or raw_ui_hosts) else ()
 
     search_engine_pref = get_setting("TASK_GATEWAY_SEARCH_ENGINE", "auto").strip().lower()
     if search_engine_pref not in ("auto", "rg", "python"):
@@ -1207,6 +1234,7 @@ def init_context(
     elif "memory" in init_disabled_toolsets:
         init_builtin_memory_enabled = False
     init_auto_compact = _get_bool("TASK_GATEWAY_AUTO_COMPACT", False)
+    init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
     init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
@@ -1250,6 +1278,7 @@ def init_context(
         builtin_memory_enabled=init_builtin_memory_enabled,
         disabled_toolsets=init_disabled_toolsets,
         auto_compact_large_outputs=init_auto_compact,
+        mcp_readonly_hints_all=init_mcp_readonly_hints_all,
         vision_provider=init_vision_provider,
         vision_base_url=init_vision_base_url,
         vision_model=init_vision_model,
@@ -1293,7 +1322,7 @@ def init_context(
         memory_db=memory_db,
         collab_db=collab_db,
         audit_log=audit_log,
-        bind_host=BIND_HOST,
+        bind_host=bind_host,
         bind_port=bind_port,
         runtime=runtime,
         log=main_log,
@@ -1313,6 +1342,9 @@ def init_context(
         limit_concurrency=limit_concurrency,
         protect_subdir_governance=protect_subdir_governance,
         allow_setup_ui=allow_setup_ui,
+        ui_allow_lan=ui_allow_lan,
+        ui_allowed_cidrs=ui_allowed_cidrs,
+        ui_allowed_hosts=ui_allowed_hosts,
         search_engine_pref=search_engine_pref,
         env_passthrough_keys=env_passthrough_keys,
         extra_path_dirs=extra_path_dirs,
@@ -1342,6 +1374,10 @@ def init_context(
         redact_fn=ctx.redact,
         kill_tree_fn=exec_policy._kill_proc_tree,
         on_tools_changed=ctx.notify_hub.notify_tools_changed,
+        self_bind_port=ctx.bind_port,
+        self_public_url=ctx.runtime.get_public_url,
+        instance_id=ctx.instance_id,
+        oauth_callback_base_url=f"http://127.0.0.1:{ctx.bind_port}",
     )
 
     def _extra_secrets_fn() -> list[str]:

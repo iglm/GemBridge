@@ -35,7 +35,7 @@ except ImportError:
     try:
         from gateway import __version__ as _PKG_VERSION
     except ImportError:
-        _PKG_VERSION = "0.10.1"
+        _PKG_VERSION = "0.11.0"
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -115,38 +115,43 @@ def _check_owner_only_acl(path: Path) -> tuple[bool, str]:
         return False, f"stat failed: {exc}"
 
 
-def _probe_port_and_local_api(port: int) -> tuple[str, dict[str, Any]]:
-    meta: dict[str, Any] = {"port": port, "state": "free"}
+def _probe_port_and_local_api(port: int, host: str = "127.0.0.1") -> tuple[str, dict[str, Any]]:
+    meta: dict[str, Any] = {"host": host, "port": port, "state": "free"}
+    url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
     try:
-        with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
+        with _LOOPBACK_OPENER.open(f"http://{url_host}:{port}/health", timeout=1.5) as resp:
             body = resp.read(1024).decode("utf-8", errors="replace")
             meta["health_http"] = resp.status
             if resp.status == 200 and ("task-gateway" in body.lower() or "gembridge" in body.lower()):
                 meta["state"] = "gembridge"
-                try:
-                    with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/_local/api/overview", timeout=1.5) as ov_r:
-                        if ov_r.status == 200:
-                            ov = json.loads(ov_r.read().decode("utf-8", errors="replace"))
-                            if isinstance(ov, dict):
-                                meta["overview"] = {
-                                    "ok": bool(ov.get("ok")),
-                                    "setup_required": bool(ov.get("setup_required")),
-                                    "security_profile": ov.get("security_profile"),
-                                    "mcp_tools_count": ov.get("mcp_tools_count"),
-                                    "mcp_url": ov.get("mcp_url"),
-                                    "public_url": ov.get("public_url"),
-                                }
-                except Exception:
-                    pass
+                if host in ("127.0.0.1", "::1", "localhost"):
+                    try:
+                        with _LOOPBACK_OPENER.open(f"http://{url_host}:{port}/_local/api/overview", timeout=1.5) as ov_r:
+                            if ov_r.status == 200:
+                                ov = json.loads(ov_r.read().decode("utf-8", errors="replace"))
+                                if isinstance(ov, dict):
+                                    meta["overview"] = {
+                                        "ok": bool(ov.get("ok")),
+                                        "setup_required": bool(ov.get("setup_required")),
+                                        "security_profile": ov.get("security_profile"),
+                                        "mcp_tools_count": ov.get("mcp_tools_count"),
+                                        "mcp_url": ov.get("mcp_url"),
+                                        "public_url": ov.get("public_url"),
+                                        "ui_allow_lan": bool(ov.get("ui_allow_lan", False)),
+                                    }
+                    except Exception:
+                        pass
                 return "gembridge", meta
             meta["state"] = "other"
             return "other", meta
     except Exception:
         pass
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+        fam = socket.AF_INET6 if ":" in sock_host else socket.AF_INET
+        with socket.socket(fam, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.5)
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
+            if sock.connect_ex((sock_host, port)) == 0:
                 meta["state"] = "other"
                 return "other", meta
     except OSError:
@@ -524,7 +529,61 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 )
             )
 
-    # 6. Bind port & live local API
+    # 6. Bind host, LAN /ui policy & live local API
+    ui_allow_lan = _setting("TASK_GATEWAY_UI_ALLOW_LAN", "0").lower() in ("1", "true", "yes", "on")
+    raw_bind_host = _setting("TASK_GATEWAY_BIND_HOST", "")
+    raw_ui_cidrs = _setting("TASK_GATEWAY_UI_ALLOWED_CIDRS", "")
+    raw_ui_hosts = _setting("TASK_GATEWAY_UI_ALLOWED_HOSTS", "")
+    eff_bind_host = "127.0.0.1"
+    probe_host = "127.0.0.1"
+    ui_net_issues: list[str] = []
+    try:
+        eff_bind_host = cfg.validate_bind_host(raw_bind_host) if raw_bind_host else ("0.0.0.0" if ui_allow_lan else "127.0.0.1")
+        probe_host = cfg.get_probe_host(home, env_map=env_map, bind_host=eff_bind_host)
+    except ValueError as exc:
+        ui_net_issues.append(str(exc))
+    parsed_cidrs: tuple[Any, ...] = ()
+    if ui_allow_lan or raw_ui_cidrs:
+        try:
+            parsed_cidrs = cfg.parse_ui_allowed_cidrs(raw_ui_cidrs)
+        except ValueError as exc:
+            ui_net_issues.append(str(exc))
+    if ui_allow_lan or raw_ui_hosts:
+        try:
+            cfg.parse_ui_allowed_hosts(raw_ui_hosts)
+        except ValueError as exc:
+            ui_net_issues.append(str(exc))
+    if ui_net_issues:
+        checks.append(
+            _mk_check(
+                "network.ui_access",
+                "fail",
+                f"Invalid LAN /ui network configuration: {'; '.join(ui_net_issues)}",
+                hint="Check TASK_GATEWAY_BIND_HOST, TASK_GATEWAY_UI_ALLOWED_CIDRS, and TASK_GATEWAY_UI_ALLOWED_HOSTS in gateway.env.",
+            )
+        )
+    elif ui_allow_lan:
+        cidr_list = ", ".join(str(n) for n in parsed_cidrs)
+        if eff_bind_host in ("127.0.0.1", "::1"):
+            checks.append(
+                _mk_check(
+                    "network.ui_access",
+                    "warn",
+                    f"TASK_GATEWAY_UI_ALLOW_LAN=1 but TASK_GATEWAY_BIND_HOST={eff_bind_host} (LAN peers cannot connect)",
+                    hint="Unset TASK_GATEWAY_BIND_HOST (auto-binds 0.0.0.0) or set a private LAN IP.",
+                    meta={"ui_allow_lan": True, "bind_host": eff_bind_host, "cidrs": [str(n) for n in parsed_cidrs]},
+                )
+            )
+        else:
+            checks.append(
+                _mk_check(
+                    "network.ui_access",
+                    "pass",
+                    f"LAN /ui enabled on {eff_bind_host} (token login + proxy-header 404 isolation; CIDRs: {cidr_list})",
+                    meta={"ui_allow_lan": True, "bind_host": eff_bind_host, "cidrs": [str(n) for n in parsed_cidrs]},
+                )
+            )
+
     port_raw = _setting("TASK_GATEWAY_PORT", "8787")
     port_val: int | None = None
     try:
@@ -539,7 +598,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
             )
         )
     if port_val is not None:
-        p_state, p_meta = _probe_port_and_local_api(port_val)
+        p_state, p_meta = _probe_port_and_local_api(port_val, host=probe_host)
         if p_state == "gembridge":
             ov = p_meta.get("overview") or {}
             prof = str(ov.get("security_profile") or "unknown").upper()
@@ -549,7 +608,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 _mk_check(
                     "network.port_and_local_api",
                     "pass",
-                    f"GemBridge running on 127.0.0.1:{port_val} (/health 200{extra_s})",
+                    f"GemBridge running on {probe_host}:{port_val} (/health 200{extra_s})",
                     meta=p_meta,
                 )
             )
@@ -558,7 +617,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 _mk_check(
                     "network.port_and_local_api",
                     "fail",
-                    f"Port 127.0.0.1:{port_val} is occupied by another process",
+                    f"Port {probe_host}:{port_val} is occupied by another process",
                     hint=f"Run with '--port {port_val + 1 if port_val < 65535 else 8788}' or stop the conflicting process.",
                     meta=p_meta,
                 )
@@ -568,7 +627,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 _mk_check(
                     "network.port_and_local_api",
                     "warn",
-                    f"Port 127.0.0.1:{port_val} is free (GemBridge is not currently running)",
+                    f"Port {probe_host}:{port_val} is free (GemBridge is not currently running)",
                     hint="Start with 'gembridge up' or 'gembridge service install'.",
                     meta=p_meta,
                 )
