@@ -78,6 +78,13 @@ _SENSITIVE_QUERY_KEYS = frozenset(
 _ZERO_V4_NET = ipaddress.ip_network("0.0.0.0/8")
 _TAILSCALE_V4_NET = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_V6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_TUN_FAKEIP_V4_NET = ipaddress.ip_network("198.18.0.0/15")
+_TUN_FAKEIP_GATEWAY_IPS = frozenset(
+    {
+        ipaddress.ip_address("198.18.0.0"),
+        ipaddress.ip_address("198.18.0.1"),
+    }
+)
 _ALIBABA_IMDS_IP = ipaddress.ip_address("100.100.100.200")
 _AWS_IMDS_V6_IP = ipaddress.ip_address("fd00:ec2::254")
 _RFC1918_V4_NETS = (
@@ -116,12 +123,13 @@ def unwrap_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
 
 
 def classify_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
-    """Classify an unwrapped IP into: `denied` | `loopback` | `tailscale` | `private_lan` | `public`."""
+    """Classify an unwrapped IP into: `denied` | `loopback` | `tailscale` | `private_lan` | `tun_fakeip` | `public`."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if (
         ip == _ALIBABA_IMDS_IP
         or ip == _AWS_IMDS_V6_IP
+        or ip in _TUN_FAKEIP_GATEWAY_IPS
         or ip.is_link_local
         or ip.is_unspecified
         or ip.is_multicast
@@ -135,6 +143,8 @@ def classify_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
         return "tailscale"
     if isinstance(ip, ipaddress.IPv6Address) and ip in _TAILSCALE_V6_NET:
         return "tailscale"
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKEIP_V4_NET:
+        return "tun_fakeip"
     if isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC1918_V4_NETS):
         return "private_lan"
     if isinstance(ip, ipaddress.IPv6Address) and ip in _ULA_V6_NET:
@@ -152,6 +162,7 @@ def classify_host_literal(host: str) -> tuple[bool, str]:
     """
     Classify a hostname lexically (without DNS) as `(is_explicit_local_or_overlay, bucket)`.
     `bucket` is one of: `denied` | `loopback` | `tailscale` | `private_lan` | `public`.
+    Raw RFC 2544 TUN fake-IP literals (`198.18.0.0/15`) are always treated as `denied`.
     """
     h = (host or "").strip().lower().strip("[]").rstrip(".")
     if not h:
@@ -159,6 +170,8 @@ def classify_host_literal(host: str) -> tuple[bool, str]:
     try:
         ip = unwrap_ip(h)
         bucket = classify_ip(ip)
+        if bucket == "tun_fakeip":
+            return False, "denied"
         return bucket in ("loopback", "tailscale", "private_lan"), bucket
     except ValueError:
         pass
@@ -416,8 +429,10 @@ def resolve_and_pin_host(
 
     # Resolve once (fail-closed on DNS error!)
     resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    is_ip_literal = False
     try:
         ip_lit = unwrap_ip(host)
+        is_ip_literal = True
         resolved_ips.append(ip_lit)
     except ValueError:
         try:
@@ -455,17 +470,18 @@ def resolve_and_pin_host(
                 allowed_buckets = {"public", "tailscale", "private_lan", "loopback"}
         else:
             # Remote OAuth endpoints (or cross-origin IdPs for private servers) MUST be public HTTPS only!
+            # Local TUN virtual-DNS proxies (Clash/Mihomo/Sing-box) map public HTTPS FQDNs to RFC 2544 fake-IPs.
             if scheme != "https":
                 raise ValueError(f"Remote OAuth endpoint must use https://: {cleaned}")
-            allowed_buckets = {"public"}
+            allowed_buckets = {"public"} if is_ip_literal else {"public", "tun_fakeip"}
     else:
         if scheme == "http":
             allowed_buckets = {"loopback", "tailscale"} | ({"private_lan"} if allow_private_http else set())
         elif explicit_local or allow_private_network:
             allowed_buckets = {"public", "tailscale", "private_lan", "loopback"}
         else:
-            # Public HTTPS FQDN without explicit private-network opt-in -> PUBLIC IPs ONLY (blocks DNS rebinding!)
-            allowed_buckets = {"public"}
+            # Public HTTPS FQDN without explicit private-network opt-in -> PUBLIC IPs (or local TUN fake-IP) ONLY
+            allowed_buckets = {"public"} if is_ip_literal else {"public", "tun_fakeip"}
 
     # Verify EVERY resolved IP (prevents dual-A-record / mixed public+private SSRF)
     for ip_obj in resolved_ips:

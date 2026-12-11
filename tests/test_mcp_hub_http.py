@@ -1275,6 +1275,40 @@ class TestMcpHttpSecurityAndTransport(unittest.TestCase):
         self.assertIn("allow_private_http", doc_text)
         self.assertIn("/mcp/ro", doc_text)
 
+    def test_tun_fakeip_public_https_allowed_while_literals_and_mixed_ssrf_blocked(self) -> None:
+        # Literal 198.18.x.y URLs are always rejected statically
+        with self.assertRaises(ValueError):
+            net_guard.validate_http_url("https://198.18.4.109/mcp")
+        with self.assertRaises(ValueError):
+            net_guard.validate_http_url("http://198.18.4.109/mcp", allow_private_http=True)
+
+        # Public HTTPS FQDN resolved through Clash/Mihomo/Sing-box TUN fake-IP pool (198.18.0.2+) is allowed
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.4.109", 443))]):
+            ip, port, host, scheme = net_guard.resolve_and_pin_host("https://mcp.example.com/mcp")
+            self.assertEqual((ip, port, host, scheme), ("198.18.4.109", 443, "mcp.example.com", "https"))
+            ip_oa, _, _, _ = net_guard.resolve_and_pin_host(
+                "https://auth.example.com/authorize",
+                target_role="oauth",
+                primary_url="https://mcp.example.com/mcp",
+            )
+            self.assertEqual(ip_oa, "198.18.4.109")
+
+        # TUN gateway IP 198.18.0.1 itself stays denied even via DNS
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443))]):
+            with self.assertRaises(ValueError):
+                net_guard.resolve_and_pin_host("https://mcp.example.com/mcp")
+
+        # Mixed DNS returning TUN fake-IP + loopback/LAN/IMDS stays fail-closed
+        with mock.patch(
+            "socket.getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.4.109", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                net_guard.resolve_and_pin_host("https://evil.example.com/mcp")
+
 
 if __name__ == "__main__":
     unittest.main()
