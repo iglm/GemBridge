@@ -13,7 +13,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from ..oauth_server import (
@@ -45,6 +45,7 @@ _SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 MAX_SESSION_CLIENT_NAMES = 256
 DEFAULT_MAX_CONCURRENT_WRITES = 2
 DEFAULT_WRITE_QUEUE_TIMEOUT_SEC = 30.0
+_DISCONNECT_POLL_INTERVAL_S = 0.25
 MAX_FEDERATION_HOPS = 2
 
 
@@ -117,6 +118,51 @@ def _write_queue_timeout_sec() -> float:
         return DEFAULT_WRITE_QUEUE_TIMEOUT_SEC
 
 
+async def _acquire_sem_with_disconnect(
+    sem: asyncio.Semaphore,
+    request: Request | None,
+    *,
+    timeout_s: float,
+    poll_interval: float = _DISCONNECT_POLL_INTERVAL_S,
+) -> None:
+    """Acquire semaphore with bounded timeout while polling client disconnect without leaking permits."""
+    if request is not None and await request.is_disconnected():
+        raise ClientDisconnect()
+    acq_task = asyncio.create_task(sem.acquire())
+    handed_off = False
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                if acq_task.done() and not acq_task.cancelled() and acq_task.exception() is None:
+                    if request is not None and await request.is_disconnected():
+                        raise ClientDisconnect()
+                    handed_off = True
+                    return
+                raise asyncio.TimeoutError()
+            step = min(poll_interval, remaining)
+            done, _ = await asyncio.wait({acq_task}, timeout=step)
+            if done:
+                acq_task.result()
+                if request is not None and await request.is_disconnected():
+                    raise ClientDisconnect()
+                handed_off = True
+                return
+            if request is not None and await request.is_disconnected():
+                raise ClientDisconnect()
+    finally:
+        if not handed_off:
+            if not acq_task.done():
+                acq_task.cancel()
+                try:
+                    await acq_task
+                except asyncio.CancelledError:
+                    pass
+            if acq_task.done() and not acq_task.cancelled() and acq_task.exception() is None:
+                sem.release()
+
+
 async def _call_jsonrpc_with_write_gate(
     rt: MCPServerRuntime,
     request: Request,
@@ -144,7 +190,7 @@ async def _call_jsonrpc_with_write_gate(
             timeout_s = _write_queue_timeout_sec()
             sem = rt.get_write_semaphore(scope_key, lane, max_w)
             try:
-                await asyncio.wait_for(sem.acquire(), timeout=timeout_s)
+                await _acquire_sem_with_disconnect(sem, request, timeout_s=timeout_s)
             except asyncio.TimeoutError:
                 rt.audit_event(
                     ip,
@@ -192,11 +238,20 @@ class MCPNotificationHub:
         *,
         max_global: int = SSE_MAX_GLOBAL_STREAMS,
         max_per_session: int = SSE_MAX_SESSION_STREAMS,
+        max_per_principal: int | None = None,
     ) -> None:
         self.max_global = max(1, int(max_global))
         self.max_per_session = max(1, int(max_per_session))
+        self.max_per_principal = (
+            max(1, int(max_per_principal)) if max_per_principal is not None else self.max_per_session
+        )
         self._lock = threading.Lock()
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str, str]] = []
+
+    def _prune_closed_locked(self) -> None:
+        if not self._subscribers:
+            return
+        self._subscribers = [item for item in self._subscribers if not item[0].is_closed()]
 
     def subscribe(self, session_key: str, *, family_id: str = "") -> asyncio.Queue[str | None] | None:
         loop = asyncio.get_running_loop()
@@ -204,6 +259,7 @@ class MCPNotificationHub:
         fid = str(family_id or "").strip()
         evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str, str]] = []
         with self._lock:
+            self._prune_closed_locked()
             sess_indices = [idx for idx, (_, _, sk, _) in enumerate(self._subscribers) if sk == session_key]
             excess_sess = len(sess_indices) - self.max_per_session + 1
             if excess_sess > 0:
@@ -215,6 +271,18 @@ class MCPNotificationHub:
                     else:
                         kept.append(item)
                 self._subscribers = kept
+            if fid:
+                fam_indices = [idx for idx, (_, _, _, f) in enumerate(self._subscribers) if f == fid]
+                excess_fam = len(fam_indices) - self.max_per_principal + 1
+                if excess_fam > 0:
+                    to_drop_fam = set(fam_indices[:excess_fam])
+                    kept_fam: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None], str, str]] = []
+                    for idx, item in enumerate(self._subscribers):
+                        if idx in to_drop_fam:
+                            evicted.append(item)
+                        else:
+                            kept_fam.append(item)
+                    self._subscribers = kept_fam
             while len(self._subscribers) >= self.max_global:
                 evicted.append(self._subscribers.pop(0))
             self._subscribers.append((loop, q, session_key, fid))
@@ -233,6 +301,7 @@ class MCPNotificationHub:
 
     def active_count(self) -> int:
         with self._lock:
+            self._prune_closed_locked()
             return len(self._subscribers)
 
     @staticmethod
@@ -256,6 +325,7 @@ class MCPNotificationHub:
             separators=(",", ":"),
         )
         with self._lock:
+            self._prune_closed_locked()
             targets = list(self._subscribers)
         sent = 0
         for loop, q, _, _ in targets:
@@ -278,6 +348,7 @@ class MCPNotificationHub:
             separators=(",", ":"),
         )
         with self._lock:
+            self._prune_closed_locked()
             targets = [item for item in self._subscribers if item[3] == fid]
         sent = 0
         for loop, q, _, _ in targets:
@@ -295,6 +366,7 @@ class MCPNotificationHub:
         if not fid:
             return 0
         with self._lock:
+            self._prune_closed_locked()
             targets = [item for item in self._subscribers if item[3] == fid]
             if targets:
                 target_ids = {id(item[1]) for item in targets}
@@ -341,6 +413,7 @@ class MCPNotificationHub:
 
     def close_all(self) -> int:
         with self._lock:
+            self._prune_closed_locked()
             targets = list(self._subscribers)
             self._subscribers.clear()
         closed = 0
@@ -607,6 +680,9 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         if not raw_body.strip():
             raise ValueError("Empty JSON-RPC body")
         payload = json.loads(raw_body.decode("utf-8"))
+    except ClientDisconnect:
+        rt.audit_event(ip, "POST", ep_path, 499, {"reason": "client_disconnected", "stage": "body_read"})
+        return Response(status_code=499)
     except Exception as exc:
         status = 413 if "exceeds" in str(exc).lower() else 400
         rt.audit_event(ip, "POST", ep_path, status, {"reason": "invalid_json_body"})
@@ -616,6 +692,10 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
             request=request,
             allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
         )
+
+    if await request.is_disconnected():
+        rt.audit_event(ip, "POST", ep_path, 499, {"reason": "client_disconnected", "stage": "pre_exec"})
+        return Response(status_code=499)
 
     out_headers: dict[str, str] = {"Cache-Control": "no-store"}
     out_headers.update(_cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS"))
@@ -642,7 +722,23 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         neg_ver_batch: str | None = None
         try:
             with _fed_ctx():
-                for item in payload:
+                for idx, item in enumerate(payload):
+                    if await request.is_disconnected():
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        rt.audit_event(
+                            ip,
+                            "POST",
+                            ep_path,
+                            499,
+                            {
+                                "reason": "client_disconnected",
+                                "stage": "batch",
+                                "batch": len(payload),
+                                "completed": idx,
+                                "elapsed_ms": elapsed_ms,
+                            },
+                        )
+                        return Response(status_code=499)
                     resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
                         rt, request, item, ip=ip, ep_path=ep_path
                     )
@@ -652,6 +748,16 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                         neg_ver_batch = neg_ver
                     if resp_obj is not None:
                         responses.append(resp_obj)
+        except ClientDisconnect:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            rt.audit_event(
+                ip,
+                "POST",
+                ep_path,
+                499,
+                {"reason": "client_disconnected", "stage": "write_gate", "batch": len(payload), "elapsed_ms": elapsed_ms},
+            )
+            return Response(status_code=499)
         except Exception as exc:
             log.exception("Unhandled error in MCP batch request")
             rt.audit_event(ip, "POST", ep_path, 500, {"batch": len(payload), "error": type(exc).__name__})
@@ -745,7 +851,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                     return
                 try:
                     resp_obj_s, _new_sid_s, _neg_ver_s = await task
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, ClientDisconnect):
                     return
                 except Exception as exc:
                     log.exception("Unhandled error in streaming MCP request method=%s", method_name)
@@ -788,6 +894,16 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
             resp_obj, new_sid, neg_ver = await _call_jsonrpc_with_write_gate(
                 rt, request, payload, ip=ip, ep_path=ep_path
             )
+    except ClientDisconnect:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        rt.audit_event(
+            ip,
+            "POST",
+            ep_path,
+            499,
+            {"method": str(method_name)[:64], "reason": "client_disconnected", "stage": "write_gate", "elapsed_ms": elapsed_ms},
+        )
+        return Response(status_code=499)
     except Exception as exc:
         log.exception("Unhandled error in MCP request method=%s", method_name)
         rt.audit_event(ip, "POST", ep_path, 500, {"method": str(method_name)[:64], "error": type(exc).__name__})

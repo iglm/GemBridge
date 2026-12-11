@@ -249,6 +249,11 @@ def create_app(
                 await asyncio.to_thread(ctx.memory.close)
             if ctx.collab is not None:
                 await asyncio.to_thread(ctx.collab.close)
+            if ctx.oauth_store is not None and callable(getattr(ctx.oauth_store, "close", None)):
+                try:
+                    await asyncio.to_thread(ctx.oauth_store.close)
+                except Exception:
+                    pass
             ctx.flush_and_close_log_handles()
 
     routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list]

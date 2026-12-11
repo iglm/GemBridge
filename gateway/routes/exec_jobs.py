@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import secrets
@@ -12,8 +13,8 @@ import threading
 import time
 from typing import Any
 
-from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse, Response
 
 from ..context import GatewayContext
 from ..exec_policy import (
@@ -65,9 +66,56 @@ _AUTO_COMPACT_EXEMPT_SHELL_RE = re.compile(
     r"^\s*(?:git\s+(?:(?:-C|-c)\s+\S+\s+)*(?:diff|show|log|blame|grep|status|ls-files)\b|rg\b)",
     re.IGNORECASE,
 )
+_SYNC_SEM_DISCONNECT_POLL_S = 0.25
 
 
-async def handle_shell(ctx: GatewayContext, request: Request) -> JSONResponse:
+@contextlib.asynccontextmanager
+async def _acquire_sync_semaphore(
+    ctx: GatewayContext,
+    request: Request | None = None,
+    *,
+    poll_interval: float = _SYNC_SEM_DISCONNECT_POLL_S,
+):
+    """Acquire ctx.get_sync_semaphore() while polling client disconnect so queued clients bail with 499."""
+    sem = ctx.get_sync_semaphore()
+    disc_req: Any = None
+    if request is not None:
+        scope = getattr(request, "scope", None)
+        disc_req = scope.get("_orig_request") if isinstance(scope, dict) else None
+        if disc_req is None:
+            disc_req = request
+    if disc_req is not None and await disc_req.is_disconnected():
+        raise ClientDisconnect()
+    acq_task = asyncio.create_task(sem.acquire())
+    handed_off = False
+    try:
+        while True:
+            done, _ = await asyncio.wait({acq_task}, timeout=poll_interval)
+            if done:
+                acq_task.result()
+                if disc_req is not None and await disc_req.is_disconnected():
+                    raise ClientDisconnect()
+                handed_off = True
+                break
+            if disc_req is not None and await disc_req.is_disconnected():
+                raise ClientDisconnect()
+    finally:
+        if not handed_off:
+            if not acq_task.done():
+                acq_task.cancel()
+                try:
+                    await acq_task
+                except asyncio.CancelledError:
+                    pass
+            if acq_task.done() and not acq_task.cancelled() and acq_task.exception() is None:
+                sem.release()
+    try:
+        yield
+    finally:
+        sem.release()
+
+
+async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
     ok, err = await _check_auth_async(ctx, request)
     if not ok:
         assert err is not None
@@ -118,7 +166,7 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> JSONResponse:
 
         caller = get_caller_identity(request)
         t0 = time.monotonic()
-        async with ctx.get_sync_semaphore():
+        async with _acquire_sync_semaphore(ctx, request):
             rc, out_b, err_b = await asyncio.to_thread(
                 _run_sync_proc,
                 argv,
@@ -204,6 +252,9 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> JSONResponse:
             "Submit long-running shell commands (<=600s) to POST /jobs with tool='shell' and args=['<command>'], or use proc_manage for persistent processes.",
             exc,
         )
+    except ClientDisconnect:
+        audit_event(ctx, ip, "POST", "/v1/shell", 499, {"reason": "client_disconnected"})
+        return Response(status_code=499)
     except PermissionError as e:
         audit_event(ctx, ip, "POST", "/v1/shell", 403, {"error": str(e)})
         return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Check cwd stays inside WORKSPACE_ROOT."))
@@ -211,7 +262,7 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> JSONResponse:
         return _error_json(ctx, 400, str(e))
 
 
-async def handle_exec(ctx: GatewayContext, request: Request) -> JSONResponse:
+async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
     ok, err = await _check_auth_async(ctx, request)
     if not ok:
         assert err is not None
@@ -279,7 +330,7 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> JSONResponse:
             )
 
         t0 = time.monotonic()
-        async with ctx.get_sync_semaphore():
+        async with _acquire_sync_semaphore(ctx, request):
             rc, out_b, err_b = await asyncio.to_thread(_run_exec_sync)
         elapsed = round(time.monotonic() - t0, 2)
         out_s, tr1 = _format_proc_output(ctx, out_b)
@@ -368,6 +419,9 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> JSONResponse:
             "Submit long-running tests/builds to POST /jobs and poll GET /jobs/{job_id}.",
             exc,
         )
+    except ClientDisconnect:
+        audit_event(ctx, ip, "POST", "/v1/exec", 499, {"reason": "client_disconnected"})
+        return Response(status_code=499)
     except PermissionError as e:
         audit_event(ctx, ip, "POST", "/v1/exec", 403, {"error": str(e)})
         return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Check GET /v1/spec for allowed tools and flags."))

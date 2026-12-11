@@ -104,6 +104,9 @@ For the **Gemini macOS app** with a **Local MCP** connector, follow the [local s
 3. For **OAuth 2.1 web clients**, generate a **2-minute one-time pairing code** via `gembridge pair` (add `--read-only` or `--profile standard` to cap that client) or click **Generate 2m Pairing Code** in `/ui`, then paste that `XXXX-XXXX` code into the local authorization page (so your master `TASK_GATEWAY_TOKEN` never touches a browser form). Pasting the master token directly also remains supported.
 4. For **Bearer clients**, pass `Authorization: Bearer <TASK_GATEWAY_TOKEN>` (use `gembridge token` to copy privately to clipboard).
 
+> [!WARNING]
+> **Provider policy & account safety**: Connecting Gemini (or any cloud client) to GemBridge does not change that provider's terms, usage limits, or abuse protections. Prefer supervised sessions and least privilege (`/mcp/ro` or a `--read-only` pairing code first), respect limit/`429` signals instead of routing around them, and never rotate accounts, projects, or API keys to combine allowances. If a provider restricts your account, pause writes, revoke sessions, disconnect, and use only the provider's official verification/appeal flow. See [`docs/PROVIDER-POLICY.md`](docs/PROVIDER-POLICY.md) before running scheduled, unattended, or multi-client workloads.
+
 > [!IMPORTANT]
 > **Gemini Web activation step (common pitfall)**: Seeing `Live schema N / N tools` in Gemini Developer Mode means OAuth and `/mcp` are already connected, **but Gemini Web does not automatically attach custom MCP connectors to existing chats or plain prompts**. Open a **new chat** and explicitly invoke **`@Gembridge`** (matching the connector name you configured) in the prompt box, or enable the connector in a Gem, e.g.:
 > `@Gembridge call workspace_spec and files_list to inspect my local workspace`

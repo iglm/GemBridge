@@ -460,12 +460,12 @@ async def _ui_hub_import(ctx: GatewayContext, payload: dict[str, Any]) -> dict[s
 async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     action = str(payload.get("action") or "optimize_smart").strip().lower()
     threshold = int(payload.get("threshold", 5))
-    if action == "optimize_smart":
-        return ctx.mcp_hub.optimize_modes(strategy="smart", threshold=threshold)
-    if action == "all_catalog":
-        return ctx.mcp_hub.optimize_modes(strategy="all_catalog", threshold=threshold)
-    if action == "all_direct":
-        return ctx.mcp_hub.optimize_modes(strategy="all_direct", threshold=threshold)
+    if action in ("optimize_smart", "all_catalog", "all_direct"):
+        strategy = "smart" if action == "optimize_smart" else action
+        opt_async = getattr(ctx.mcp_hub, "optimize_modes_async", None)
+        if callable(opt_async):
+            return await opt_async(strategy=strategy, threshold=threshold)
+        return await asyncio.to_thread(ctx.mcp_hub.optimize_modes, strategy=strategy, threshold=threshold)
     if action == "refresh_all":
         auto_cat = bool(payload.get("auto_catalog", False))
         return await ctx.mcp_hub.probe_servers(concurrency=4, auto_catalog=auto_cat, auto_catalog_threshold=threshold)
@@ -807,23 +807,94 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     }
 
 
-_DESKTOP_CLIS_TTL_SEC = 60.0
+_DESKTOP_CLIS_TTL_SEC = 600.0
+_DESKTOP_CLIS_CACHE_MAX = 16
 _DESKTOP_CLIS_LOCK = threading.Lock()
 _DESKTOP_CLIS_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+class _DesktopCliFlight:
+    __slots__ = ("event", "value", "has_value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: list[str] = []
+        self.has_value: bool = False
+        self.error: BaseException | None = None
+
+
+_DESKTOP_CLIS_INFLIGHT: dict[str, _DesktopCliFlight] = {}
+
+_BROAD_WORKSPACE_CACHE_LOCK = threading.Lock()
+_BROAD_WORKSPACE_CACHE: dict[str, bool] = {}
+_BROAD_WORKSPACE_CACHE_MAX = 32
+
+
+def _is_broad_workspace_cached(ws: Path) -> bool:
+    ws_str = str(ws)
+    with _BROAD_WORKSPACE_CACHE_LOCK:
+        hit = _BROAD_WORKSPACE_CACHE.get(ws_str)
+        if hit is not None:
+            return hit
+    val = bool(cfg.is_broad_root_dir(ws))
+    with _BROAD_WORKSPACE_CACHE_LOCK:
+        if len(_BROAD_WORKSPACE_CACHE) >= _BROAD_WORKSPACE_CACHE_MAX and ws_str not in _BROAD_WORKSPACE_CACHE:
+            _BROAD_WORKSPACE_CACHE.clear()
+        _BROAD_WORKSPACE_CACHE[ws_str] = val
+    return val
+
+
+def _probe_desktop_clis() -> list[str]:
+    return [cli for cli in ("agent-desktop",) if shutil.which(cli)]
 
 
 def _detect_desktop_clis_cached() -> list[str]:
     path_env = os.environ.get("PATH", "")
     now = time.monotonic()
+    leader_flight: _DesktopCliFlight | None = None
+    wait_flight: _DesktopCliFlight | None = None
     with _DESKTOP_CLIS_LOCK:
         hit = _DESKTOP_CLIS_CACHE.get(path_env)
         if hit is not None and (now - hit[0]) < _DESKTOP_CLIS_TTL_SEC:
             return list(hit[1])
-    found = [cli for cli in ("agent-desktop",) if shutil.which(cli)]
+        existing = _DESKTOP_CLIS_INFLIGHT.get(path_env)
+        if existing is not None:
+            if hit is not None:
+                return list(hit[1])
+            wait_flight = existing
+        else:
+            leader_flight = _DesktopCliFlight()
+            _DESKTOP_CLIS_INFLIGHT[path_env] = leader_flight
+
+    if wait_flight is not None:
+        wait_flight.event.wait()
+        if wait_flight.has_value:
+            return list(wait_flight.value)
+        if wait_flight.error is not None:
+            raise wait_flight.error
+        return _probe_desktop_clis()
+
+    assert leader_flight is not None
+    try:
+        found = _probe_desktop_clis()
+    except BaseException as exc:
+        with _DESKTOP_CLIS_LOCK:
+            leader_flight.error = exc
+            if _DESKTOP_CLIS_INFLIGHT.get(path_env) is leader_flight:
+                _DESKTOP_CLIS_INFLIGHT.pop(path_env, None)
+        leader_flight.event.set()
+        raise
+
     with _DESKTOP_CLIS_LOCK:
-        if len(_DESKTOP_CLIS_CACHE) >= 16:
-            _DESKTOP_CLIS_CACHE.clear()
+        if len(_DESKTOP_CLIS_CACHE) >= _DESKTOP_CLIS_CACHE_MAX and path_env not in _DESKTOP_CLIS_CACHE:
+            oldest_key = min(_DESKTOP_CLIS_CACHE.items(), key=lambda item: item[1][0])[0]
+            _DESKTOP_CLIS_CACHE.pop(oldest_key, None)
         _DESKTOP_CLIS_CACHE[path_env] = (time.monotonic(), list(found))
+        leader_flight.value = list(found)
+        leader_flight.has_value = True
+        if _DESKTOP_CLIS_INFLIGHT.get(path_env) is leader_flight:
+            _DESKTOP_CLIS_INFLIGHT.pop(path_env, None)
+    leader_flight.event.set()
     return found
 
 
@@ -888,7 +959,8 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         ] + (["shell"] if eff_shell else [])
     )
     mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
-    hub_summary = _spec_collect_hub(ctx)
+    init_hub_fn = getattr(ctx.mcp_hub, "get_init_summary", None)
+    hub_summary = init_hub_fn() if callable(init_hub_fn) else _spec_collect_hub(ctx)
     desktop_clis = _detect_desktop_clis_cached() if eff_shell else []
     return {
         "workspace_root": snap["workspace_root"],
@@ -903,7 +975,7 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
         "external_memory_servers": _detect_external_memory_servers(ctx),
         "desktop_clis": desktop_clis,
-        "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),
+        "is_broad_workspace": _is_broad_workspace_cached(snap["workspace_root"]),
         "mount_aliases": mount_aliases,
         "hub_summary": hub_summary,
         "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),

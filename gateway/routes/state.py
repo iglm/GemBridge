@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 from typing import Any
 
@@ -13,6 +14,7 @@ from starlette.responses import JSONResponse
 from .. import config as cfg
 from .. import mcp_server
 from .. import office_ops
+from ..collab_store import MAX_RESUME_STALE_AFTER_SEC
 from ..context import GatewayContext
 from ..exec_policy import (
     NPM_BUN_ALLOWED_SCRIPTS,
@@ -42,6 +44,29 @@ from ._common import (
     _parse_bool_flag,
     require_write_access,
 )
+
+
+def _parse_stale_after_sec_param(qp: Any) -> float | None:
+    """Strictly parse optional `?stale_after_sec=` query parameter for `/v1/collab/resume`."""
+    if "stale_after_sec" not in qp:
+        return None
+    raw_vals = qp.getlist("stale_after_sec") if hasattr(qp, "getlist") else [qp.get("stale_after_sec")]
+    if len(raw_vals) > 1:
+        raise ValueError("stale_after_sec must be specified at most once")
+    raw = raw_vals[0]
+    max_sec = int(MAX_RESUME_STALE_AFTER_SEC)
+    if not isinstance(raw, str):
+        raise ValueError(f"stale_after_sec must be a finite number between 0 and {max_sec}")
+    s = raw.strip()
+    if not s or "_" in s or s.startswith("-"):
+        raise ValueError(f"stale_after_sec must be a finite number between 0 and {max_sec}")
+    try:
+        val = float(s)
+    except ValueError:
+        raise ValueError(f"stale_after_sec must be a finite number between 0 and {max_sec}") from None
+    if not math.isfinite(val) or val < 0.0 or val > MAX_RESUME_STALE_AFTER_SEC:
+        raise ValueError(f"stale_after_sec must be between 0 and {max_sec}")
+    return 0.0 if val == 0.0 else val
 
 
 def _check_builtin_memory_enabled(ctx: GatewayContext) -> JSONResponse | None:
@@ -104,7 +129,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
         "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=)",
-        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules (?scope=&thread_id=)",
+        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields (?scope=&thread_id=&stale_after_sec=)",
         "GET /v1/collab/leases": "List active advisory file leases",
     }
     if eff_builtin_memory:
@@ -172,11 +197,12 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         endpoints["POST /v1/office/write"] = "Create or edit Office document (.xlsx, .docx; <=10 MiB, atomic + binary checkpoint): {path, create_if_missing=false, ...}"
 
     caller_mode = (request.query_params.get("caller") or "").strip().lower()
+    shell_dialect = await asyncio.to_thread(_get_shell_dialect, ctx)
     spec_payload: dict[str, Any] = {
         "ok": True,
         "version": mcp_server.MCP_SERVER_VERSION,
         "os": sys.platform,
-        "shell_dialect": _get_shell_dialect(ctx),
+        "shell_dialect": shell_dialect,
         "security_profile": eff_profile,
         "workspace_root": str(snap["workspace_root"]),
         "extra_roots": {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]},
@@ -659,8 +685,14 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
     scope = (qp.get("scope") or "").strip()
     thread_id = (qp.get("thread_id") or "").strip()
     try:
+        stale_after_sec = _parse_stale_after_sec_param(qp)
+
         def _collect_resume() -> dict[str, Any]:
-            bundle = ctx.collab.get_resume_bundle(scope=scope, thread_id=thread_id)
+            bundle = ctx.collab.get_resume_bundle(
+                scope=scope,
+                thread_id=thread_id,
+                stale_after_sec=stale_after_sec,
+            )
             ws = ctx.runtime.get_workspace_root()
             is_broad_ws = cfg.is_broad_root_dir(ws)
             proj = ""

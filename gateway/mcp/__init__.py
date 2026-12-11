@@ -7,7 +7,10 @@ import collections
 from pathlib import Path
 import threading
 import time
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+if TYPE_CHECKING:
+    import concurrent.futures
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -19,6 +22,7 @@ from ..oauth_server import (
     OAuthStore,
     _preflight_handler,
     build_oauth_routes,
+    run_in_control_executor,
 )
 from .schemas import list_effective_tool_names, normalize_disabled_toolsets
 from .transport import (
@@ -65,6 +69,7 @@ class MCPServerRuntime:
         shutdown_event: asyncio.Event | None = None,
         notification_hub: MCPNotificationHub | None = None,
         on_tool_result: Callable[..., None] | None = None,
+        control_executor: concurrent.futures.Executor | None = None,
     ) -> None:
         self.oauth_store = oauth_store
         self.notify_hub = notification_hub or MCPNotificationHub()
@@ -90,6 +95,7 @@ class MCPServerRuntime:
         self.instance_id = str(instance_id or "").strip()
         self.shutdown_event = shutdown_event
         self.on_tool_result = on_tool_result
+        self._control_executor = control_executor
 
         self._issued_sessions_lock = threading.Lock()
         self._issued_sessions: collections.OrderedDict[str, float] = collections.OrderedDict()
@@ -272,10 +278,13 @@ class MCPServerRuntime:
                 self._session_clients.pop(k, None)
         self._prune_idle_write_sems_by_sid(session_id)
 
+    async def run_in_fast_executor(self, fn: Callable[..., Any], *args: Any) -> Any:
+        return await run_in_control_executor(fn, *args, executor=self._control_executor)
+
     async def run_check_auth(self, request: Request) -> tuple[bool, JSONResponse | None]:
         if self.check_auth_async is not None:
             return await self.check_auth_async(request)
-        return await asyncio.to_thread(self.check_auth, request)
+        return await self.run_in_fast_executor(self.check_auth, request)
 
     def normalize_state_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
         eff_ws_raw = raw.get("workspace_root", self.workspace_root)
@@ -389,6 +398,7 @@ def build_mcp_and_oauth_routes(
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
     on_tool_result: Callable[..., None] | None = None,
+    control_executor: concurrent.futures.Executor | None = None,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
     rt = MCPServerRuntime(
@@ -416,6 +426,7 @@ def build_mcp_and_oauth_routes(
         shutdown_event=shutdown_event,
         notification_hub=notification_hub,
         on_tool_result=on_tool_result,
+        control_executor=control_executor,
     )
     rt.bind_callbacks()
 
@@ -478,6 +489,7 @@ def build_mcp_and_oauth_routes(
                 disabled_toolsets=tuple(rt.capability_state().get("disabled_toolsets") or ()),
             )
         ),
+        control_executor=control_executor,
     )
     mcp_routes = [
         Route("/mcp", handle_mcp_post, methods=["POST"]),
