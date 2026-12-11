@@ -730,6 +730,15 @@ class TestLanUiSecurity(unittest.TestCase):
             assert ui_chk is not None
             self.assertEqual(ui_chk["status"], "warn")
 
+        # 4. _is_usable_lan_ip rejects Clash/TUN fake-ip 198.18.0.0/15, loopback, and link-local
+        self.assertFalse(cli._is_usable_lan_ip("198.18.0.1"))
+        self.assertFalse(cli._is_usable_lan_ip("198.19.255.254"))
+        self.assertFalse(cli._is_usable_lan_ip("127.0.0.1"))
+        self.assertFalse(cli._is_usable_lan_ip("169.254.1.10"))
+        self.assertTrue(cli._is_usable_lan_ip("10.25.252.134"))
+        self.assertTrue(cli._is_usable_lan_ip("192.168.1.50"))
+        self.assertTrue(cli._is_usable_lan_ip("100.64.0.12"))
+
 
 if __name__ == "__main__":
     unittest.main()

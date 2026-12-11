@@ -12,7 +12,7 @@ GemBridge is a local MCP server (`/mcp`, OAuth 2.1 + Bearer) and async task gate
 
 Even when a cloud client has no native Windows/desktop app and runs inside an isolated cloud VM that cannot reach `localhost`, GemBridge bridges it straight to your local project files, test runners, and existing local `stdio` MCP servers with automatic pre-mutation snapshots and 1-click rollback.
 
-It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a loopback-only desktop console for managing workspaces, permissions, checkpoints, one-time pairing codes, and local `stdio` MCP servers.
+It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a local web control console (loopback-only by default, with opt-in token-authenticated LAN/Tailscale mode for headless Linux) for managing workspaces, permissions, checkpoints, one-time pairing codes, and both local `stdio` and remote Streamable HTTP MCP servers.
 
 ![GemBridge 20s Demo: uvx launch, live mode switch, MCP Hub, automatic checkpoint diff and rollback](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
 
@@ -21,8 +21,8 @@ It requires no custom domain, runs with two Python dependencies (`starlette`, `u
 - **Native Remote MCP (`/mcp`)**: Streamable HTTP (`2025-11-25`, including `notifications/progress` SSE keepalive streaming when `progressToken` is supplied) with built-in OAuth 2.1 (PKCE S256, Dynamic Client Registration, 2-minute one-time pairing codes, refresh token family revocation) and Bearer auth.
 - **Built for Cloud-Web Speed & Quota Efficiency**: Losslessly slimmed native MCP schemas (~45% smaller in Power mode, up to ~61% with the 1-click **Solo Lite** optional-toolset preset in `/ui` + persistent `t`/`kt`/`Mt` token telemetry), zero-dependency symbol slicing (`files_read(symbol="...")` / `files_read_batch`), atomic edit + inline verify + optional auto-rollback (`files_patch(..., verify="pytest ...", rollback_on_fail=true)` with `.venv` auto-detection and `sha256` concurrent-edit guard), framework-aware test/build/shell log compaction (`compact=true`, plus opt-in `> 8 KB` auto-compact strictly post-redaction while keeping `files_read`/`files_patch` 100% lossless), batched search/glob/outline (`files_search_batch`, up to 8 concurrent queries per turn), cached `tools/list`, 1-shot session orientation (`workspace_spec`), event-driven smart waits, and pure-sleep fast-fail guardrails.
 - **Persistent Local Memory & Multi-Client Coordination**: Zero-dependency SQLite WAL + FTS5 shared memory (`memory_manage`, 3-layer progressive disclosure, human-pinned rules, automatic conflict detection & 1-click yield if you already run an external memory MCP like `magpie-memory` or `mem0`), plus a multi-client / multi-agent coordination board (`collab_board`, including an optional structured blocker inbox `action="blockers"` and verification gate), advisory file leases, OAuth client aliases, and a silent Auto Flight Recorder (`activity_trail`) for 1-turn handoffs across web clients, CLIs, and IDEs.
-- **Local Control Center (`/ui`)**: Loopback-only web console (`http://127.0.0.1:8787/ui`, returns `404` on any proxied request) to change folders, switch permission profiles live, manage OAuth grant aliases and 2-minute pairing codes, post human overseer directives, inspect background processes, and roll back file edits.
-- **Local MCP Hub with 40s Auto-Async Promotion**: Imports existing local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, Windsurf, and Codex CLI, supports MCP `roots/list`, curated 1-click presets, `direct`/`catalog` routing, and automatically promotes slow bridged calls (>40s) into background `hub_*` jobs polled via `job_status` without hitting cloud 60s HTTP timeouts.
+- **Local & Opt-In LAN Control Center (`/ui`)**: Loopback-only and zero-login by default (`http://127.0.0.1:8787/ui`, returns `404` on any proxied/tunnel request), plus an opt-in `--ui-lan` (`TASK_GATEWAY_UI_ALLOW_LAN=1`) mode for headless Linux/LAN/Tailscale with private CIDR allowlists, master-token `HttpOnly` session login, and DNS-rebinding defense. Manage folders, switch permission profiles live, configure per-client read-only grants, post overseer directives, inspect processes, and roll back file edits.
+- **Unified MCP Hub (Local `stdio` + Remote Streamable HTTP & Multi-Device Federation)**: Imports local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, Windsurf, and Codex CLI, and bridges remote Streamable HTTP MCP servers with DNS-pinned SSRF protection and built-in OAuth 2.1 PKCE (including mounting another machine's GemBridge `/mcp` or `/mcp/ro` over Tailscale/LAN; see [`docs/MULTI-DEVICE-FEDERATION.md`](docs/MULTI-DEVICE-FEDERATION.md)). Includes `direct`/`catalog` routing, zero-config SWR tool-cache refresh ([`docs/CACHED-TOOLS-REFRESH.md`](docs/CACHED-TOOLS-REFRESH.md)), and 40s auto-async promotion into background `hub_*` jobs.
 - **Automatic Snapshots & Guardrails**: Saves pre-mutation file snapshots with diff/rollback, keeps `.env`, `.ssh`, private keys, OS core directories, protected local control ports (CDP/proxy/GUI), and `~/.local-agent-gateway` isolated, and redacts secrets and `Set-Cookie`/`Authorization` headers from tool output.
 
 ## Quickstart
@@ -45,6 +45,7 @@ gembridge up                                            # opens loopback /ui set
 gembridge up --workspace /path/to/your/code             # Power mode (default, 24 tools; 26 with [office])
 gembridge up --workspace /path/to/your/code --standard  # Standard mode (22 allowlisted tools, no shell)
 gembridge up --workspace /path/to/your/code --read-only # Read-only mode (15 read-only tools)
+gembridge up --workspace /path/to/your/code --ui-lan    # Headless Linux / LAN /ui with token login
 ```
 
 `gembridge up` initializes `~/.local-agent-gateway` on first launch, generates a 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs, starts the local gateway plus HTTPS tunnel (`--tunnel auto` prefers Tailscale Funnel over `cloudflared`), hot-syncs the live tunnel URL to `/ui` (without polluting `gateway.env` with ephemeral `trycloudflare.com` URLs), and prints both your `/mcp` URL and `http://127.0.0.1:8787/ui`.
@@ -57,12 +58,12 @@ Run `gembridge --version` (`-V`) to inspect the installed version, or use any of
 
 | Command | Purpose |
 | :--- | :--- |
-| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--port`, `--tunnel`, `--standard`, `--read-only`, `--open`) |
+| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--port`, `--tunnel`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--open`) |
 | `gembridge stop` | Stop a running GemBridge process tree cleanly |
 | `gembridge restart` | Restart the managed GemBridge gateway |
 | `gembridge status` | Check supervisor PID, local `/health` status, and recent stderr logs |
 | `gembridge ui` | Open the loopback Local Control Center (`http://127.0.0.1:<port>/ui`) in your browser |
-| `gembridge pair` | Generate a 2-minute single-use `XXXX-XXXX` OAuth pairing code (`--json`) |
+| `gembridge pair` | Generate a 2-minute single-use `XXXX-XXXX` OAuth pairing code (`--read-only`, `--profile`, `--json`) |
 | `gembridge token` | Copy `TASK_GATEWAY_TOKEN` to the local clipboard without printing it |
 | `gembridge rotate-token` | Atomically generate a fresh 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs |
 | `gembridge doctor` | Run built-in local health, ACL, workspace, tunnel, and DB checks (`--json`, `--live`) |
@@ -76,15 +77,15 @@ Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and as
 
 For the **Gemini macOS app** with a **Local MCP** connector, follow the [local setup and read-only test](examples/gemini-macos/). The app starts a small adapter that connects to GemBridge on the same Mac over loopback. For remote clients, use the HTTPS instructions below.
 
-1. Copy the HTTPS `/mcp` URL from the terminal output or from `http://127.0.0.1:8787/ui` (for example `https://<your-host>.ts.net/mcp`).
-2. Add it as a Custom MCP server in **Gemini Web**, **Claude Web**, **Meta Muse** (gives Muse Web full local Windows/macOS/Linux workspace + local `stdio` MCP access without a native desktop app), **Cursor**, **Claude Code**, **Antigravity**, or **VS Code**.
-3. For **OAuth 2.1 web clients**, generate a **2-minute one-time pairing code** via `gembridge pair` or click **Generate 2m Pairing Code** in `/ui`, then paste that `XXXX-XXXX` code into the local authorization page (so your master `TASK_GATEWAY_TOKEN` never touches a browser form). Pasting the master token directly also remains supported.
+1. Copy the HTTPS `/mcp` URL (or `/mcp/ro` for read-only-clamped access) from the terminal output or from `http://127.0.0.1:8787/ui` (for example `https://<your-host>.ts.net/mcp`).
+2. Add it as a Custom MCP server in **Gemini Web**, **Claude Web**, **Meta Muse** (gives Muse Web full local Windows/macOS/Linux workspace + local/remote MCP Hub access without a native desktop app), **Cursor**, **Claude Code**, **Antigravity**, or **VS Code**.
+3. For **OAuth 2.1 web clients**, generate a **2-minute one-time pairing code** via `gembridge pair` (add `--read-only` or `--profile standard` to cap that client) or click **Generate 2m Pairing Code** in `/ui`, then paste that `XXXX-XXXX` code into the local authorization page (so your master `TASK_GATEWAY_TOKEN` never touches a browser form). Pasting the master token directly also remains supported.
 4. For **Bearer clients**, pass `Authorization: Bearer <TASK_GATEWAY_TOKEN>` (use `gembridge token` to copy privately to clipboard).
 
 > [!IMPORTANT]
 > **Gemini Web activation step (common pitfall)**: Seeing `Live schema N / N tools` in Gemini Developer Mode means OAuth and `/mcp` are already connected, **but Gemini Web does not automatically attach custom MCP connectors to existing chats or plain prompts**. Open a **new chat** and explicitly invoke **`@Gembridge`** (matching the connector name you configured) in the prompt box, or enable the connector in a Gem, e.g.:
 > `@Gembridge call workspace_spec and files_list to inspect my local workspace`
-> Check Developer Mode's **Event log** tab and `http://127.0.0.1:8787/ui` activity logs to confirm tool calls reach your machine. If reads work while writes fail, verify in `/ui` that your profile is **Power** or **Standard** (not **Read-Only**) and **Pause writes** is OFF.
+> Check Developer Mode's **Event log** tab and `http://127.0.0.1:8787/ui` activity logs to confirm tool calls reach your machine. If reads work while writes fail, verify in `/ui` that your profile is **Power** or **Standard** (not **Read-Only**) and **Pause writes** is OFF. If a trusted single-user client prompts for confirmation on every non-readonly tool call, you can opt into **Reduce client confirmation prompts (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1`)** under `/ui` -> **Workspace** (server-side capability gates remain strictly enforced).
 
 **Plain-HTTP Gemini Scheduled Tasks (`local-architect` skill)**: Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow via `python init.py --workspace /path/to/your/code` (PyPI wheel `gembridge up` does not write `generated/local-architect-skill.md`; you can also copy [`templates/local-architect-skill.tmpl.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/templates/local-architect-skill.tmpl.md) directly). Import it as a skill named `local-architect` and provide your token privately in chat (never inside the skill body).
 
@@ -111,9 +112,14 @@ Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway
 - **Local `gateway.env` power tuning**: Optionally configure local-only, append-only `TASK_GATEWAY_EXTRA_PATH` (appended strictly *after* `ctx.bin_dir` and OS system `PATH`, validated against workspace/`@mount`/home/temp/world-writable directories) for user-space CLIs in `shell_exec` and `job_submit(tool="shell")`, plus hard-clamped `TASK_GATEWAY_MAX_READ_LINES` (`100..2000`, default `800`) and `TASK_GATEWAY_MAX_OUTPUT_CHARS` (`4000..80000`, default `32000`).
 - **Emergency pause**: Flip **Pause writes** in `/ui` to reject all remote mutations with `423 Locked` immediately.
 
-## Local MCP Hub
+## MCP Hub (Local `stdio` + Remote HTTP & Multi-Device Federation)
 
-GemBridge can aggregate your existing local `stdio` MCP servers behind the same `/mcp` endpoint. Click **Scan local MCPs** in `/ui` to discover servers from installed editors (including Windsurf and Codex CLI), or add curated **1-click presets** (`chrome-devtools` with automatic `127.0.0.1:9222` CDP detection, `playwright`, `context7`, `memory`, `sequential-thinking`). Keep small frequent servers in `Direct` mode and route large toolkits into `Catalog` mode (`mcp_hub_search` + `mcp_hub_call`) with 48 KB output caps.
+GemBridge aggregates both local `stdio` MCP servers and remote **Streamable HTTP MCP** servers behind the same `/mcp` endpoint:
+
+- **Local `stdio` servers**: Click **Scan local MCPs** in `/ui` to discover servers from installed editors (including Windsurf and Codex CLI), or add curated **1-click presets** (`chrome-devtools` with automatic `127.0.0.1:9222` CDP detection, `playwright`, `context7`, `memory`, `sequential-thinking`).
+- **Remote Streamable HTTP + OAuth 2.1 PKCE**: Click **+ Add manually** -> **Remote HTTP** in `/ui` to connect hosted MCP servers with custom headers or browser OAuth 2.1 PKCE sign-in, protected by DNS-pinned SSRF checks and secret redaction.
+- **Multi-device federation**: Point **Remote HTTP** at another machine's GemBridge `/mcp` or `/mcp/ro` over Tailscale (`*.ts.net` / `100.64.0.0/10`) or trusted LAN in `Catalog` mode to work across machines with zero extra schema tokens and built-in `X-GemBridge-Via` loop protection. See [`docs/MULTI-DEVICE-FEDERATION.md`](docs/MULTI-DEVICE-FEDERATION.md).
+- **Routing & cache freshness**: Keep small frequent servers in `Direct` mode and route large toolkits into `Catalog` mode (`mcp_hub_search` + `mcp_hub_call`) with 48 KB output caps and zero-config SWR cached-tool refresh ([`docs/CACHED-TOOLS-REFRESH.md`](docs/CACHED-TOOLS-REFRESH.md)).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-dark.png">
@@ -144,8 +150,8 @@ GemBridge can aggregate your existing local `stdio` MCP servers behind the same 
 | :--- | :--- |
 | `gateway/task_gateway.py` & `gateway/routes/` | Loopback ASGI server (`127.0.0.1:8787`), modular REST `/v1/*` routes (`files`, `exec_jobs`, `state`, `extras`; `rest_routes.py` facade), `/jobs`, live `RuntimeConfig` |
 | `gateway/mcp/` & `gateway/oauth_server.py` | Native MCP Streamable HTTP (`/mcp`: `schemas`, `instructions`, `dispatch`, `transport`; `mcp_server.py` facade), SSE notifications, OAuth 2.1 PKCE/DCR & 2-minute pairing codes |
-| `gateway/mcp_hub.py` | Stdlib `stdio` MCP bridge, editor discovery, 1-click presets, `direct`/`catalog` routing, 48 KB output budget |
-| `gateway/local_ui.py` & `ui_assets/` | Zero-build loopback Local Control Center (`/ui`) with strict proxy `404`, CSRF, and nonce CSP |
+| `gateway/hub/` & `gateway/mcp_hub.py` | Modular MCP Hub (`manager`, `stdio_transport`, `http_transport`, `oauth_client`, `net_guard`, `jobs`, SWR cache; `mcp_hub.py` facade), editor discovery, 1-click presets, `direct`/`catalog` routing, multi-device federation |
+| `gateway/local_ui.py` & `ui_assets/` | Zero-build Local Control Center (`/ui`) with `UiAccessGuard` (loopback-only default + opt-in `--ui-lan` token login), strict proxy `404`, CSRF, and nonce CSP |
 | `gateway/code_tools.py`, `office_ops.py`, `vision_bridge.py`, `runtime_extras.py` | EOL/BOM-preserving atomic file patching, optional hardened `[office]` ops, stdlib vision/OS OCR fallback, checkpoints, persistent process pool |
 | `gateway/desktop_bridge.py` | Opt-in local desktop handoff (`open_url`, non-exec `open_file`, rate-limited `notify`, clipboard) |
 | `gateway/cli.py`, `doctor.py`, `service.py`, `task_gateway_ctl.py` | Unified `gembridge` CLI, diagnostics, OS background services, and process-tree supervisor |

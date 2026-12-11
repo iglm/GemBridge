@@ -377,6 +377,9 @@ function applyStaticLabels() {
   setText("ws-clip-desc", L.wsClipDesc);
   setText("ws-ro-hints-title", L.wsRoHintsTitle);
   setText("ws-ro-hints-desc", L.wsRoHintsDesc);
+  setText("ws-ui-access-title", L.wsUiAccessTitle);
+  setText("ws-ui-access-desc", L.wsUiAccessDesc);
+  setText("ws-copy-lan-cmd-btn", L.wsCopyLanCmdBtn);
   setText("ws-vision-sec", L.wsVisionSec);
   setText("ws-vision-sub", L.wsVisionSub);
   setText("ws-vision-title", L.wsVisionTitle);
@@ -477,6 +480,8 @@ function applyStaticLabels() {
   setText("ha-env-lbl", L.haEnvLbl);
   setText("ha-clear-env-lbl", L.haClearEnvLbl);
   setText("ha-url-lbl", L.haUrlLbl);
+  const haUrlEl = document.getElementById("ha-url");
+  if (haUrlEl && L.haUrlPh) haUrlEl.placeholder = L.haUrlPh;
   setText("ha-url-hint", L.haUrlRedactedHint);
   setText("ha-allow-priv-http-lbl", L.haAllowPrivHttpLbl);
   setText("ha-headers-lbl", L.haHeadersLbl);
@@ -1316,6 +1321,13 @@ function renderWorkspace(d) {
   if (roHintsBadge) {
     roHintsBadge.className = roHintsOn ? "pill warn" : "pill";
     roHintsBadge.textContent = roHintsOn ? L.wsRoHintsOn : L.wsRoHintsOff;
+  }
+
+  const lanUiOn = !!d.ui_allow_lan;
+  const uiAccBadge = document.getElementById("ws-ui-access-badge");
+  if (uiAccBadge) {
+    uiAccBadge.className = lanUiOn ? "pill ok" : "pill";
+    uiAccBadge.textContent = lanUiOn ? L.wsUiAccessLan : L.wsUiAccessLocal;
   }
 
   // Opt-In Image Vision Fallback
@@ -3638,6 +3650,13 @@ document.addEventListener("click", async (ev) => {
       await apiPost("/_local/api/config", { mcp_readonly_hints_all: next });
       showToast(next ? L.toastRoHintsOn : L.toastRoHintsOff);
       refresh(false);
+      return;
+    }
+    if (act === "copy-ui-lan-cmd") {
+      const wsRaw = String((latestData && latestData.workspace_root) || "/path/to/your/code");
+      const cmd = `gembridge up --workspace "${wsRaw}" --ui-lan`;
+      await copyText(cmd);
+      showToast(L.toastLanCmdCopied);
       return;
     }
     if (act === "toggle-toolset") {

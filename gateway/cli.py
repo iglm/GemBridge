@@ -11,6 +11,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -96,17 +97,51 @@ def _kill_tree(proc: subprocess.Popen | None) -> None:
                     pass
 
 
+_TUN_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _is_usable_lan_ip(ip_s: str) -> bool:
+    """Return True for a routable non-loopback, non-link-local, non-TUN-benchmark IPv4 address."""
+    try:
+        addr = ipaddress.IPv4Address(ip_s)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast:
+        return False
+    if addr in _TUN_FAKE_IP_NET:
+        return False
+    return True
+
+
 def _detect_primary_lan_ip() -> str:
     """Best-effort detection of the host's primary non-loopback IPv4 address without sending packets."""
-    for target in (("192.0.0.8", 80), ("10.255.255.255", 80)):
+    for target in (
+        ("10.255.255.255", 80),
+        ("192.168.255.255", 80),
+        ("172.16.255.255", 80),
+        ("100.100.100.100", 80),
+        ("192.0.0.8", 80),
+    ):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.connect(target)
                 ip_s = sock.getsockname()[0]
-                if ip_s and not ip_s.startswith("127.") and ip_s != "0.0.0.0":
+                if ip_s and _is_usable_lan_ip(ip_s):
                     return ip_s
         except OSError:
             continue
+    try:
+        fallback_ips: list[str] = []
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            cand = str(info[4][0] or "")
+            if _is_usable_lan_ip(cand):
+                if cfg.is_safe_private_ip(cand):
+                    return cand
+                fallback_ips.append(cand)
+        if fallback_ips:
+            return fallback_ips[0]
+    except OSError:
+        pass
     return ""
 
 
