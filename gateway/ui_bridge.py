@@ -468,6 +468,11 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
                 mode=payload["mode"] if "mode" in payload else None,
                 read_only=payload["read_only"] if "read_only" in payload else None,
                 keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+                refresh_cached_tools_on_start=(
+                    payload["refresh_cached_tools_on_start"]
+                    if "refresh_cached_tools_on_start" in payload
+                    else None
+                ),
             )
         return ctx.mcp_hub.toggle_server(
             name,
@@ -475,6 +480,11 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
             mode=payload["mode"] if "mode" in payload else None,
             read_only=payload["read_only"] if "read_only" in payload else None,
             keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+            refresh_cached_tools_on_start=(
+                payload["refresh_cached_tools_on_start"]
+                if "refresh_cached_tools_on_start" in payload
+                else None
+            ),
         )
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
@@ -497,11 +507,26 @@ async def _ui_hub_delete(ctx: GatewayContext, name: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "status_code": 404}
 
 
+def _detect_overview_search_engine_cached(ctx: GatewayContext, ws_str: str) -> str:
+    if ctx.search_engine_pref == "python":
+        return "python"
+    now_m = time.monotonic()
+    pref_key = ctx.search_engine_pref
+    with ctx.overview_cache_lock:
+        hit = ctx._rg_engine_cache
+        if hit is not None and hit[0] == pref_key and hit[1] == ws_str and (now_m - hit[2]) < 30.0:
+            return hit[3]
+    engine = "rg" if _find_rg_exec(ctx) else "python"
+    with ctx.overview_cache_lock:
+        ctx._rg_engine_cache = (pref_key, ws_str, time.monotonic(), engine)
+    return engine
+
+
 def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     snap = ctx.runtime.snapshot()
     eff_ro = bool(snap["read_only"])
     eff_shell = bool(snap["allow_shell"]) and not eff_ro
-    active_search_engine = "python" if (ctx.search_engine_pref == "python" or not _find_rg_exec(ctx)) else "rg"
+    active_search_engine = _detect_overview_search_engine_cached(ctx, str(snap["workspace_root"]))
     jobs = (
         _db_exec(
             ctx,
@@ -544,25 +569,72 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = mcp_server.normalize_disabled_toolsets(snap.get("disabled_toolsets"))
     eff_auto_compact = bool(snap.get("auto_compact_large_outputs", False))
-    native_defs = mcp_server.list_effective_native_tool_defs(
-        allow_shell=eff_shell,
-        read_only=eff_ro,
-        allow_desktop_handoff=eff_desktop,
-        builtin_memory=eff_builtin_memory,
-        disabled_toolsets=eff_disabled_toolsets,
+    native_cache_key = (
+        int(snap.get("config_generation", 0)),
+        eff_shell,
+        eff_ro,
+        eff_desktop,
+        eff_builtin_memory,
+        eff_disabled_toolsets,
+        office_ops.has_office_read_support(),
+        office_ops.has_office_write_support(),
     )
-    full_native_defs = mcp_server.list_effective_native_tool_defs(
-        allow_shell=eff_shell,
-        read_only=eff_ro,
-        allow_desktop_handoff=eff_desktop,
-        builtin_memory=True,
-        disabled_toolsets=(),
-    )
-    native_cnt = len(native_defs)
+    with ctx.overview_cache_lock:
+        native_cached = ctx._native_overview_cache.get(native_cache_key)
+    if native_cached is not None:
+        (
+            native_cnt,
+            full_native_cnt,
+            native_chars,
+            native_tok,
+            full_native_chars,
+            full_native_tok,
+            schema_saved_per_turn_chars,
+            toolset_costs,
+            top_schema_tools,
+        ) = native_cached
+    else:
+        native_defs = mcp_server.list_effective_native_tool_defs(
+            allow_shell=eff_shell,
+            read_only=eff_ro,
+            allow_desktop_handoff=eff_desktop,
+            builtin_memory=eff_builtin_memory,
+            disabled_toolsets=eff_disabled_toolsets,
+        )
+        full_native_defs = mcp_server.list_effective_native_tool_defs(
+            allow_shell=eff_shell,
+            read_only=eff_ro,
+            allow_desktop_handoff=eff_desktop,
+            builtin_memory=True,
+            disabled_toolsets=(),
+        )
+        native_cnt = len(native_defs)
+        full_native_cnt = len(full_native_defs)
+        native_chars, native_tok = mcp_server.estimate_schema_tokens(native_defs)
+        full_native_chars, full_native_tok = mcp_server.estimate_schema_tokens(full_native_defs)
+        schema_saved_per_turn_chars = mcp_server.compute_schema_saved_chars(
+            full_native_count=full_native_cnt,
+            full_native_chars=full_native_chars,
+            active_native_chars=native_chars,
+        )
+        toolset_costs = mcp_server.get_optional_toolset_schema_costs()
+        top_schema_tools = mcp_server.get_tool_schema_costs(native_defs)
+        with ctx.overview_cache_lock:
+            if len(ctx._native_overview_cache) >= 16:
+                ctx._native_overview_cache.clear()
+            ctx._native_overview_cache[native_cache_key] = (
+                native_cnt,
+                full_native_cnt,
+                native_chars,
+                native_tok,
+                full_native_chars,
+                full_native_tok,
+                schema_saved_per_turn_chars,
+                toolset_costs,
+                top_schema_tools,
+            )
     bridged_tools = ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
     bridged_cnt = len(bridged_tools)
-    native_chars, native_tok = mcp_server.estimate_schema_tokens(native_defs)
-    full_native_chars, full_native_tok = mcp_server.estimate_schema_tokens(full_native_defs)
     hub_chars, hub_tok = mcp_server.estimate_schema_tokens(bridged_tools) if bridged_tools else (0, 0)
     hub_all_direct_chars = ctx.mcp_hub.estimate_all_direct_schema_chars(read_only=eff_ro)
     hub_catalog_folded_chars = max(0, hub_all_direct_chars - hub_chars)
@@ -570,11 +642,6 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         int(s.get("tool_count") or len(s.get("cached_tools") or ()))
         for s in hub_servers
         if s.get("enabled") is not False and s.get("mode") == "catalog"
-    )
-    schema_saved_per_turn_chars = mcp_server.compute_schema_saved_chars(
-        full_native_count=len(full_native_defs),
-        full_native_chars=full_native_chars,
-        active_native_chars=native_chars,
     )
     total_schema_chars = native_chars + hub_chars
     total_schema_tok = (total_schema_chars + 3) // 4
@@ -589,13 +656,13 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "native_tools_count": native_cnt,
         "native_chars": native_chars,
         "native_est_tokens": native_tok,
-        "full_native_tools_count": len(full_native_defs),
+        "full_native_tools_count": full_native_cnt,
         "full_native_est_tokens": full_native_tok,
         "hub_tools_count": bridged_cnt,
         "hub_chars": hub_chars,
         "hub_est_tokens": hub_tok,
-        "toolset_costs": mcp_server.get_optional_toolset_schema_costs(),
-        "top_schema_tools": mcp_server.get_tool_schema_costs(native_defs),
+        "toolset_costs": toolset_costs,
+        "top_schema_tools": top_schema_tools,
         "lite_disabled_toolsets": list(mcp_server.LITE_DISABLED_TOOLSETS),
         **session_metrics,
     }
@@ -612,7 +679,10 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "external_memory_servers": ext_mem_servers,
     }
     oauth_summary = ctx.oauth_store.list_clients_summary()
-    oauth_grants = ctx.oauth_store.list_grants() if hasattr(ctx.oauth_store, "list_grants") else []
+    if isinstance(oauth_summary, dict) and isinstance(oauth_summary.get("grants"), list):
+        oauth_grants = oauth_summary["grants"]
+    else:
+        oauth_grants = ctx.oauth_store.list_grants() if hasattr(ctx.oauth_store, "list_grants") else []
 
     return {
         "ok": True,

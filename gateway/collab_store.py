@@ -21,6 +21,7 @@ Security & concurrency invariants:
 
 from __future__ import annotations
 
+import collections
 from collections.abc import Sequence
 import json
 import math
@@ -167,6 +168,13 @@ class CollabStore:
         self._beacon_lock = threading.Lock()
         self._beacon_gen = 0
         self._beacon_cache: dict[float, tuple[int, float, dict[str, Any] | None]] = {}
+        self._act_lock = threading.Lock()
+        self._act_pending: collections.deque[tuple[str, str, str, str, str, str, int, str, float]] = collections.deque(maxlen=256)
+        self._act_wake = threading.Event()
+        self._act_idle = threading.Event()
+        self._act_idle.set()
+        self._act_closed = False
+        self._act_thread: threading.Thread | None = None
         self._acl_ok = False
         self._acl_err = ""
         self._init_db()
@@ -317,7 +325,8 @@ class CollabStore:
             self._beacon_cache.clear()
 
     def close(self) -> None:
-        """Flush and truncate WAL journal cleanly for lifespan teardown / Windows temp cleanup."""
+        """Flush pending async activity and truncate WAL journal cleanly for Windows teardown."""
+        self.flush_pending_activity(timeout=2.0, stop=True)
         self._invalidate_beacon_cache()
         with self._lock:
             if not self.db_path.exists():
@@ -1266,6 +1275,7 @@ class CollabStore:
 
     def get_resume_bundle(self, *, scope: str = "", thread_id: str = "") -> dict[str, Any]:
         """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases."""
+        self.flush_pending_activity()
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
         now = time.time()
@@ -1500,7 +1510,7 @@ class CollabStore:
             ).fetchall()
         return [self._activity_row_to_dict(r) for r in reversed(rows)]
 
-    def record_activity(
+    def _prepare_activity_row(
         self,
         *,
         action: str,
@@ -1511,8 +1521,7 @@ class CollabStore:
         summary: str = "",
         ok: bool = True,
         checkpoint_id: str = "",
-    ) -> None:
-        """Record a lightweight factual breadcrumb for seamless cross-client/session recovery."""
+    ) -> tuple[str, str, str, str, str, str, int, str, float]:
         try:
             norm_scope = normalize_scope(scope, allow_empty=False)
         except Exception:
@@ -1524,31 +1533,39 @@ class CollabStore:
         clean_cp = self._safe_activity_text(checkpoint_id, 64)
         clean_paths = [self._safe_activity_text(p, 160) for p in (paths or ()) if str(p or "").strip()][:8]
         now = time.time()
-        cutoff_72h = now - 72.0 * 3600.0
+        return (
+            norm_scope,
+            clean_action,
+            clean_author,
+            clean_principal,
+            json.dumps(clean_paths, ensure_ascii=False),
+            clean_summary,
+            1 if ok else 0,
+            clean_cp,
+            now,
+        )
 
+    def _write_activity_rows_locked(
+        self, rows: Sequence[tuple[str, str, str, str, str, str, int, str, float]]
+    ) -> None:
+        if not rows or not self.db_path.parent.exists():
+            return
+        cutoff_72h = time.time() - 72.0 * 3600.0
         with self._lock:
+            if not self.db_path.exists():
+                return
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
                     conn.execute("DELETE FROM activity_trail WHERE created_at < ?", (cutoff_72h,))
-                    conn.execute(
+                    conn.executemany(
                         """
                         INSERT INTO activity_trail
                             (scope, action, author, principal_id, paths_json, summary, ok, checkpoint_id, created_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (
-                            norm_scope,
-                            clean_action,
-                            clean_author,
-                            clean_principal,
-                            json.dumps(clean_paths, ensure_ascii=False),
-                            clean_summary,
-                            1 if ok else 0,
-                            clean_cp,
-                            now,
-                        ),
+                        rows,
                     )
                     total = int(conn.execute("SELECT COUNT(*) FROM activity_trail").fetchone()[0])
                     if total > 200:
@@ -1564,6 +1581,133 @@ class CollabStore:
             finally:
                 conn.close()
 
+    def _activity_writer_loop(self) -> None:
+        while True:
+            self._act_wake.wait(timeout=0.5)
+            self._act_wake.clear()
+            while True:
+                with self._act_lock:
+                    if not self._act_pending:
+                        self._act_idle.set()
+                        if self._act_closed:
+                            return
+                        break
+                    batch = list(self._act_pending)
+                    self._act_pending.clear()
+                try:
+                    self._write_activity_rows_locked(batch)
+                except Exception:
+                    pass
+
+    def flush_pending_activity(self, *, timeout: float = 2.0, stop: bool = False) -> None:
+        """Fast-path O(1) no-op when idle; otherwise flush enqueued activity for read-your-writes consistency."""
+        if not stop and self._act_idle.is_set():
+            return
+        thread_to_join: threading.Thread | None = None
+        inline_batch: list[tuple[str, str, str, str, str, str, int, str, float]] = []
+        with self._act_lock:
+            if stop:
+                self._act_closed = True
+            t = self._act_thread
+            worker_alive = t is not None and t.is_alive() and t is not threading.current_thread()
+            if worker_alive:
+                self._act_wake.set()
+                thread_to_join = t
+            elif self._act_pending:
+                inline_batch = list(self._act_pending)
+                self._act_pending.clear()
+            else:
+                self._act_idle.set()
+        if inline_batch:
+            try:
+                self._write_activity_rows_locked(inline_batch)
+            except Exception:
+                pass
+            with self._act_lock:
+                if not self._act_pending:
+                    self._act_idle.set()
+        if thread_to_join is not None:
+            if stop:
+                thread_to_join.join(timeout=max(0.1, float(timeout)))
+            else:
+                self._act_idle.wait(timeout=max(0.1, float(timeout)))
+            if stop:
+                stragglers: list[tuple[str, str, str, str, str, str, int, str, float]] = []
+                with self._act_lock:
+                    if self._act_pending:
+                        stragglers = list(self._act_pending)
+                        self._act_pending.clear()
+                    self._act_idle.set()
+                if stragglers:
+                    try:
+                        self._write_activity_rows_locked(stragglers)
+                    except Exception:
+                        pass
+
+    def record_activity_async(
+        self,
+        *,
+        action: str,
+        author: str,
+        principal_id: str,
+        scope: str = "global",
+        paths: Sequence[str] | None = None,
+        summary: str = "",
+        ok: bool = True,
+        checkpoint_id: str = "",
+    ) -> None:
+        """Non-blocking activity enqueue drained in batches by a single background writer thread."""
+        row = self._prepare_activity_row(
+            action=action,
+            author=author,
+            principal_id=principal_id,
+            scope=scope,
+            paths=paths,
+            summary=summary,
+            ok=ok,
+            checkpoint_id=checkpoint_id,
+        )
+        with self._act_lock:
+            if self._act_closed:
+                return
+            self._act_pending.append(row)
+            self._act_idle.clear()
+            if self._act_thread is None or not self._act_thread.is_alive():
+                t = threading.Thread(
+                    target=self._activity_writer_loop,
+                    name="gembridge-collab-activity",
+                    daemon=True,
+                )
+                self._act_thread = t
+                t.start()
+            self._act_wake.set()
+        self._invalidate_beacon_cache()
+
+    def record_activity(
+        self,
+        *,
+        action: str,
+        author: str,
+        principal_id: str,
+        scope: str = "global",
+        paths: Sequence[str] | None = None,
+        summary: str = "",
+        ok: bool = True,
+        checkpoint_id: str = "",
+    ) -> None:
+        """Record a lightweight factual breadcrumb for seamless cross-client/session recovery."""
+        row = self._prepare_activity_row(
+            action=action,
+            author=author,
+            principal_id=principal_id,
+            scope=scope,
+            paths=paths,
+            summary=summary,
+            ok=ok,
+            checkpoint_id=checkpoint_id,
+        )
+        self._write_activity_rows_locked([row])
+
     def get_recent_activity(
         self,
         *,
@@ -1572,6 +1716,7 @@ class CollabStore:
         max_age_hours: float = 24.0,
     ) -> list[dict[str, Any]]:
         """Read recent automatic activity breadcrumbs within `max_age_hours`."""
+        self.flush_pending_activity()
         norm_scope = normalize_scope(scope, allow_empty=True) if (scope and scope.strip()) else ""
         conn = self._connect()
         try:
@@ -1589,6 +1734,7 @@ class CollabStore:
         Fast (<0.5ms) factual metadata-only check for active handoffs or recent edits.
         NEVER includes untrusted post body text so it is safe to inject into `initialize.instructions`.
         """
+        self.flush_pending_activity()
         now = time.time()
         age_key = max(1.0, float(max_age_hours))
         with self._beacon_lock:

@@ -342,8 +342,7 @@ async def handle_office_write(ctx: GatewayContext, request: Request) -> JSONResp
                 "created": bool(res.get("created")),
             },
         )
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             "office_write",

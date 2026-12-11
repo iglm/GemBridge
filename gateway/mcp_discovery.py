@@ -25,6 +25,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -60,7 +61,7 @@ def _resolve_hub_client_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "0.10.0"
+    return "0.10.1"
 
 
 HUB_CONFIG_FILENAME = "mcp_hub.json"
@@ -1346,6 +1347,16 @@ def _normalize_server_entry(
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
 
+    def _finite_pos_float(val: Any) -> float | None:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            cand = float(val)
+            if math.isfinite(cand) and cand > 0:
+                return cand
+        return None
+
+    cached_tools_updated_at = _finite_pos_float(raw.get("cached_tools_updated_at"))
+    cached_tools_source_mtime = _finite_pos_float(raw.get("cached_tools_source_mtime"))
+
     return {
         "command": command,
         "args": args,
@@ -1355,5 +1366,10 @@ def _normalize_server_entry(
         "mode": mode,
         "read_only": bool(raw.get("read_only", False)),
         "keep_alive": bool(raw.get("keep_alive", False)),
+        # Opt-in escape hatch: when true, startup prewarm re-probes this server
+        # even if its non-empty cached tool list is still within TTL and mtime.
+        "refresh_cached_tools_on_start": bool(raw.get("refresh_cached_tools_on_start", False)),
         "cached_tools": _normalize_cached_tools(raw.get("cached_tools", [])),
+        "cached_tools_updated_at": cached_tools_updated_at,
+        "cached_tools_source_mtime": cached_tools_source_mtime,
     }

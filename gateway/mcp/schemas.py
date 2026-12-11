@@ -255,7 +255,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_write",
-        "description": "Create or overwrite a UTF-8 text file inside workspace (<=2 MiB; set overwrite=true to replace existing).",
+        "description": "Create or overwrite a UTF-8 text file inside workspace (<=2 MiB; set overwrite=true). Prefer files_patch for edits; avoid >2 parallel large writes.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -690,6 +690,58 @@ def compute_schema_saved_chars(
     return slimming + toolsets
 
 
+def compute_cached_native_schema_saved_chars(
+    cache_lock: Any,
+    cache: dict[tuple[Any, ...], int],
+    *,
+    allow_shell: bool,
+    read_only: bool,
+    allow_desktop_handoff: bool,
+    builtin_memory: bool,
+    disabled_toolsets: tuple[str, ...],
+) -> int:
+    """Instance-scoped cached calculation of per-turn native schema savings (safe across office_ops toggles)."""
+    key = (
+        bool(allow_shell),
+        bool(read_only),
+        bool(allow_desktop_handoff),
+        bool(builtin_memory),
+        tuple(disabled_toolsets),
+        office_ops.has_office_read_support(),
+        office_ops.has_office_write_support(),
+    )
+    with cache_lock:
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+    active_defs = list_effective_native_tool_defs(
+        allow_shell=bool(allow_shell),
+        read_only=bool(read_only),
+        allow_desktop_handoff=bool(allow_desktop_handoff),
+        builtin_memory=bool(builtin_memory),
+        disabled_toolsets=disabled_toolsets,
+    )
+    full_defs = list_effective_native_tool_defs(
+        allow_shell=bool(allow_shell),
+        read_only=bool(read_only),
+        allow_desktop_handoff=bool(allow_desktop_handoff),
+        builtin_memory=True,
+        disabled_toolsets=(),
+    )
+    active_native_chars, _ = estimate_schema_tokens(active_defs)
+    full_native_chars, _ = estimate_schema_tokens(full_defs)
+    saved = compute_schema_saved_chars(
+        full_native_count=len(full_defs),
+        full_native_chars=full_native_chars,
+        active_native_chars=active_native_chars,
+    )
+    with cache_lock:
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = saved
+    return saved
+
+
 def get_tool_schema_costs(
     defs: list[dict[str, Any]], *, limit: int = 8
 ) -> list[dict[str, Any]]:
@@ -749,6 +801,7 @@ class ToolSpec:
     requires_shell: bool = False
     requires_desktop: bool = False
     optional_feature: str | None = None
+    write_lane: str | None = None
 
 
 def _is_exec_tool_readonly(arguments: dict[str, Any]) -> bool:
@@ -814,10 +867,10 @@ def _build_tool_registry() -> dict[str, ToolSpec]:
         ToolSpec("files_read", "files", "read", schemas_by_name["files_read"]),
         ToolSpec("files_read_batch", "files", "read", schemas_by_name["files_read_batch"]),
         ToolSpec("files_read_image", "files", "read", schemas_by_name["files_read_image"]),
-        ToolSpec("files_patch", "files", "write", schemas_by_name["files_patch"]),
-        ToolSpec("files_write", "files", "write", schemas_by_name["files_write"]),
-        ToolSpec("files_move", "files", "write", schemas_by_name["files_move"]),
-        ToolSpec("files_delete", "files", "write", schemas_by_name["files_delete"]),
+        ToolSpec("files_patch", "files", "write", schemas_by_name["files_patch"], write_lane="fs"),
+        ToolSpec("files_write", "files", "write", schemas_by_name["files_write"], write_lane="fs"),
+        ToolSpec("files_move", "files", "write", schemas_by_name["files_move"], write_lane="fs"),
+        ToolSpec("files_delete", "files", "write", schemas_by_name["files_delete"], write_lane="fs"),
         ToolSpec(
             "local_http_check",
             "net",
@@ -856,13 +909,20 @@ def _build_tool_registry() -> dict[str, ToolSpec]:
         ToolSpec("proc_manage", "procs", "write", schemas_by_name["proc_manage"], requires_shell=True),
         ToolSpec("desktop_handoff", "desktop", "write", schemas_by_name["desktop_handoff"], requires_desktop=True),
         ToolSpec("office_read", "office", "read", schemas_by_name["office_read"], optional_feature="office_read"),
-        ToolSpec("office_write", "office", "write", schemas_by_name["office_write"], optional_feature="office_write"),
+        ToolSpec("office_write", "office", "write", schemas_by_name["office_write"], optional_feature="office_write", write_lane="fs"),
     )
     return {s.name: s for s in specs}
 
 
 TOOL_REGISTRY: dict[str, ToolSpec] = _build_tool_registry()
 _MUTATING_MCP_TOOLS: frozenset[str] = frozenset(s.name for s in TOOL_REGISTRY.values() if s.access == "write")
+WRITE_TOOL_NAMES: frozenset[str] = frozenset(s.name for s in TOOL_REGISTRY.values() if s.write_lane)
+
+
+def get_tool_write_lane(name: str) -> str | None:
+    """Return the declared write-concurrency lane for an MCP tool, or None if unbounded."""
+    spec = TOOL_REGISTRY.get(str(name or "").strip())
+    return spec.write_lane if spec is not None else None
 
 
 def list_effective_tool_names(
@@ -1065,10 +1125,10 @@ def build_effective_tool_defs(
             ann["destructiveHint"] = False
         elif spec.access == "write":
             ann["readOnlyHint"] = False
-            ann["destructiveHint"] = True
+            ann["destructiveHint"] = bool(ann.get("destructiveHint", True))
         else:
             ann["readOnlyHint"] = False
-            ann["destructiveHint"] = False
+            ann["destructiveHint"] = bool(ann.get("destructiveHint", False))
 
     if rt.mcp_hub is not None:
         list_fn = getattr(rt.mcp_hub, "list_exposed_tools", None)

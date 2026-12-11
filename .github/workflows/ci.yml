@@ -409,6 +409,11 @@ jobs:
               subprocess.run([sys.executable, str(repo / "gateway" / "wt.py"), "clean", ".", "single-task"], env=env_single, check=True)
           PY
 
+      - name: Run full unit suite on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
   office-optional:
     name: Optional [office] Suite (Python 3.12)
     runs-on: ubuntu-latest

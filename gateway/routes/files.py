@@ -861,8 +861,7 @@ async def handle_files_write(ctx: GatewayContext, request: Request) -> JSONRespo
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg)
         audit_event(ctx, ip, "POST", "/v1/files/write", 200, {"path": rel, "bytes": len(out_bytes)})
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             "write",
@@ -1065,8 +1064,7 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg)
         audit_event(ctx, ip, "POST", "/v1/files/move", 200, {"src": src_rel, "dst": dst_rel, "overwrite": overwrite})
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             "files_move",
@@ -1173,8 +1171,7 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg, hint=err_hint)
         audit_event(ctx, ip, "POST", "/v1/files/delete", 200, {"path": rel, "deleted_type": deleted_type})
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             "files_delete",
@@ -1258,8 +1255,7 @@ async def handle_checkpoints_restore(ctx: GatewayContext, request: Request) -> J
         restored_paths = [
             str(p) for p in (res.get("restored") or res.get("paths") or []) if str(p or "").strip()
         ][:10]
-        await asyncio.to_thread(
-            _record_auto_activity,
+        _record_auto_activity(
             ctx,
             caller,
             "checkpoints_restore",
