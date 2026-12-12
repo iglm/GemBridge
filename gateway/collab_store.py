@@ -827,7 +827,14 @@ class CollabStore:
         since_seq: int = 0,
         limit: int = 30,
     ) -> dict[str, Any]:
-        """Read collaboration posts incrementally (`since_seq > 0`) or fetch latest window."""
+        """Read collaboration posts incrementally (`since_seq > 0`) or fetch latest window.
+
+        `max_seq` is the global maximum seq among unexpired posts; it is NOT a
+        safe polling cursor when a page is truncated by `limit` or narrowed by
+        filters. Pollers should advance to `next_since_seq` (the last seq
+        actually returned, or the incoming `since_seq` when the page is empty)
+        and repeat while `has_more` is true.
+        """
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
         clean_kind = (kind or "").strip().lower()
@@ -857,11 +864,16 @@ class CollabStore:
                 params.append(eff_since)
 
             where_sql = " AND ".join(filters)
+            has_more = False
             if eff_since > 0:
+                # Fetch one extra row so a truncated page is reported via
+                # has_more instead of silently looking complete.
                 rows = conn.execute(
                     f"SELECT * FROM collab_posts WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
-                    (*params, eff_limit),
+                    (*params, eff_limit + 1),
                 ).fetchall()
+                has_more = len(rows) > eff_limit
+                rows = rows[:eff_limit]
             else:
                 rows = conn.execute(
                     f"SELECT * FROM collab_posts WHERE {where_sql} ORDER BY seq DESC LIMIT ?",
@@ -870,6 +882,7 @@ class CollabStore:
                 rows = list(reversed(rows))
 
             items = [self._post_row_to_dict(r) for r in rows]
+            next_since_seq = int(items[-1]["seq"]) if items else eff_since
             max_seq = int(
                 conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE expires_at > ?", (now,)
@@ -909,6 +922,8 @@ class CollabStore:
                 "items": items,
                 "count": len(items),
                 "max_seq": max_seq,
+                "next_since_seq": next_since_seq,
+                "has_more": has_more,
                 "active_threads": active_threads,
                 "trust_note": UNTRUSTED_COLLAB_NOTE,
             }
