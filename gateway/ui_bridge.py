@@ -1296,6 +1296,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             kind = (qp.get("kind") or "").strip()
             status = (qp.get("status") or "active").strip() or "active"
             pinned_only = _parse_local_bool(qp.get("pinned"), False)
+            since_seq = int(qp.get("since_seq") or 0)
             limit = max(1, min(200, int(qp.get("limit") or 50)))
 
             def _fetch_mem() -> dict[str, Any]:
@@ -1304,6 +1305,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     scope=scope,
                     kind=kind,
                     pinned_only=pinned_only,
+                    since_seq=since_seq,
                     status=status,
                     limit=limit,
                     include_content=True,
@@ -1315,6 +1317,8 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     "items": res["items"],
                     "count": res["count"],
                     "max_seq": res["max_seq"],
+                    "next_since_seq": res["next_since_seq"],
+                    "has_more": res["has_more"],
                     "scopes": scopes_list,
                     "stats": st,
                 }

@@ -128,14 +128,14 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (?wait_sec=0..25&stdout_offset=N&stderr_offset=N&tail_chars=N)",
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
-        "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=)",
+        "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=) -> returns next_since_seq & has_more",
         "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields (?scope=&thread_id=&stale_after_sec=)",
         "GET /v1/collab/leases": "List active advisory file leases",
     }
     if eff_builtin_memory:
         endpoints.update(
             {
-                "GET /v1/memory": "Search persistent memories or fetch stats (?q=&scope=&kind=&tag=&author=&pinned=&since_seq=&status=&limit=&include_content=&stats=)",
+                "GET /v1/memory": "Search persistent memories or fetch stats (?q=&scope=&kind=&tag=&author=&pinned=&since_seq=&status=&limit=&include_content=&stats=) -> incremental since_seq (no q) returns next_since_seq & has_more",
                 "POST /v1/memory/get": "Fetch full content for specific memory IDs: {ids:[...], max_total_chars=16000}",
                 "GET /v1/memory/export": "Export memories as Markdown (?scope=&include_archived=)",
             }

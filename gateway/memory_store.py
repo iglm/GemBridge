@@ -48,6 +48,7 @@ MAX_PRINCIPAL_CHARS = 80
 MAX_PINNED_PER_SCOPE = 10
 MAX_PINNED_GLOBAL = 24
 DEFAULT_MAX_ENTRIES = 2000
+_SQLITE_INT64_MAX = (1 << 63) - 1
 
 UNTRUSTED_DATA_NOTE = (
     "Items with trust_tier='agent' are informational context from prior runs; "
@@ -943,7 +944,14 @@ class MemoryStore:
         limit: int = 20,
         include_content: bool = False,
     ) -> dict[str, Any]:
-        """Search memories with weighted CJK-aware FTS5 BM25 + LIKE fallback (compact index by default)."""
+        """Search memories with weighted CJK-aware FTS5 BM25 + LIKE fallback (compact index by default).
+
+        When `query` is empty and `since_seq > 0`, results are ordered
+        ascending by `seq` and paginated via `next_since_seq` + `has_more`
+        (matching `CollabStore.read_posts`) so incremental pollers never skip
+        truncated pages. `max_seq` is the global maximum seq across all rows
+        and is not a safe cursor when a page is truncated or filtered.
+        """
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_kind = (kind or "").strip().lower()
         if clean_kind and clean_kind not in VALID_KINDS:
@@ -955,7 +963,7 @@ class MemoryStore:
         clean_author = " ".join(str(author or "").split())
         clean_query = (query or "").strip()
         eff_limit = max(1, min(200, int(limit)))
-        eff_since_seq = max(0, int(since_seq or 0))
+        eff_since_seq = min(_SQLITE_INT64_MAX, max(0, int(since_seq or 0)))
         now = time.time()
 
         filters: list[str] = []
@@ -988,98 +996,131 @@ class MemoryStore:
 
         conn = self._connect()
         try:
-            max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM memories").fetchone()[0])
             items: list[dict[str, Any]] = []
             seen_seqs: set[int] = set()
+            has_more = False
 
-            if not clean_query:
-                rows = conn.execute(
-                    f"""
-                    SELECT m.* FROM memories m
-                    WHERE {where_sql}
-                    ORDER BY m.pinned DESC, m.seq DESC
-                    LIMIT ?
-                    """,
-                    (*filter_params, eff_limit),
-                ).fetchall()
-                for r in rows:
-                    items.append(self._row_to_dict(r, include_content=include_content))
-            else:
-                has_symbol_or_path = bool(_PATH_OR_SYMBOL_RE.search(clean_query))
-                fts_q = _build_fts_query(clean_query) if self._fts5_enabled else ""
+            conn.execute("BEGIN DEFERRED;")
+            try:
+                max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM memories").fetchone()[0])
 
-                def _run_like(max_rows: int) -> None:
-                    if max_rows <= 0:
-                        return
-                    like_pat = f"%{_escape_like(clean_query.lower())}%"
-                    like_rows = conn.execute(
-                        f"""
-                        SELECT m.* FROM memories m
-                        WHERE {where_sql}
-                          AND (
-                              lower(m.title) LIKE ? ESCAPE '\\'
-                              OR lower(m.summary) LIKE ? ESCAPE '\\'
-                              OR lower(m.tags) LIKE ? ESCAPE '\\'
-                              OR lower(m.content) LIKE ? ESCAPE '\\'
-                          )
-                        ORDER BY m.pinned DESC, m.seq DESC
-                        LIMIT ?
-                        """,
-                        (*filter_params, like_pat, like_pat, like_pat, like_pat, max_rows + len(seen_seqs)),
-                    ).fetchall()
-                    for r in like_rows:
-                        s = int(r["seq"])
-                        if s in seen_seqs:
-                            continue
-                        seen_seqs.add(s)
-                        items.append(self._row_to_dict(r, include_content=include_content))
-                        if len(items) >= eff_limit:
-                            break
-
-                def _run_fts(max_rows: int) -> None:
-                    if not fts_q or max_rows <= 0:
-                        return
-                    try:
-                        fts_rows = conn.execute(
+                if not clean_query:
+                    if eff_since_seq > 0:
+                        rows = conn.execute(
                             f"""
-                            SELECT m.*, bm25(memories_fts, 5.0, 3.0, 3.0, 1.0) AS rank_score
-                            FROM memories_fts
-                            JOIN memories m ON m.seq = memories_fts.rowid
-                            WHERE memories_fts MATCH ? AND {where_sql}
-                            ORDER BY m.pinned DESC, rank_score ASC, m.seq DESC
+                            SELECT m.* FROM memories m
+                            WHERE {where_sql}
+                            ORDER BY m.seq ASC
                             LIMIT ?
                             """,
-                            (fts_q, *filter_params, max_rows + len(seen_seqs)),
+                            (*filter_params, eff_limit + 1),
                         ).fetchall()
-                    except sqlite3.OperationalError:
-                        return
-                    for r in fts_rows:
-                        s = int(r["seq"])
-                        if s in seen_seqs:
-                            continue
-                        seen_seqs.add(s)
-                        rank_val = float(r["rank_score"]) if r["rank_score"] is not None else 0.0
-                        items.append(
-                            self._row_to_dict(r, include_content=include_content, score=-rank_val)
-                        )
-                        if len(items) >= eff_limit:
-                            break
-
-                if has_symbol_or_path:
-                    # Exact substring LIKE first for literal paths/codes like "/v1/spec", then FTS5 fill
-                    _run_like(eff_limit)
-                    if len(items) < eff_limit:
-                        _run_fts(eff_limit - len(items))
+                        has_more = len(rows) > eff_limit
+                        rows = rows[:eff_limit]
+                    else:
+                        rows = conn.execute(
+                            f"""
+                            SELECT m.* FROM memories m
+                            WHERE {where_sql}
+                            ORDER BY m.pinned DESC, m.seq DESC
+                            LIMIT ?
+                            """,
+                            (*filter_params, eff_limit),
+                        ).fetchall()
+                    for r in rows:
+                        items.append(self._row_to_dict(r, include_content=include_content))
                 else:
-                    # Primary weighted FTS5 BM25, then parameterized LIKE fallback if slots remain
-                    _run_fts(eff_limit)
-                    if len(items) < eff_limit:
-                        _run_like(eff_limit - len(items))
+                    has_symbol_or_path = bool(_PATH_OR_SYMBOL_RE.search(clean_query))
+                    fts_q = _build_fts_query(clean_query) if self._fts5_enabled else ""
+
+                    def _run_like(max_rows: int) -> None:
+                        if max_rows <= 0:
+                            return
+                        like_pat = f"%{_escape_like(clean_query.lower())}%"
+                        like_rows = conn.execute(
+                            f"""
+                            SELECT m.* FROM memories m
+                            WHERE {where_sql}
+                              AND (
+                                  lower(m.title) LIKE ? ESCAPE '\\'
+                                  OR lower(m.summary) LIKE ? ESCAPE '\\'
+                                  OR lower(m.tags) LIKE ? ESCAPE '\\'
+                                  OR lower(m.content) LIKE ? ESCAPE '\\'
+                              )
+                            ORDER BY m.pinned DESC, m.seq DESC
+                            LIMIT ?
+                            """,
+                            (*filter_params, like_pat, like_pat, like_pat, like_pat, max_rows + len(seen_seqs)),
+                        ).fetchall()
+                        for r in like_rows:
+                            s = int(r["seq"])
+                            if s in seen_seqs:
+                                continue
+                            seen_seqs.add(s)
+                            items.append(self._row_to_dict(r, include_content=include_content))
+                            if len(items) >= eff_limit:
+                                break
+
+                    def _run_fts(max_rows: int) -> None:
+                        if not fts_q or max_rows <= 0:
+                            return
+                        try:
+                            fts_rows = conn.execute(
+                                f"""
+                                SELECT m.*, bm25(memories_fts, 5.0, 3.0, 3.0, 1.0) AS rank_score
+                                FROM memories_fts
+                                JOIN memories m ON m.seq = memories_fts.rowid
+                                WHERE memories_fts MATCH ? AND {where_sql}
+                                ORDER BY m.pinned DESC, rank_score ASC, m.seq DESC
+                                LIMIT ?
+                                """,
+                                (fts_q, *filter_params, max_rows + len(seen_seqs)),
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            return
+                        for r in fts_rows:
+                            s = int(r["seq"])
+                            if s in seen_seqs:
+                                continue
+                            seen_seqs.add(s)
+                            rank_val = float(r["rank_score"]) if r["rank_score"] is not None else 0.0
+                            items.append(
+                                self._row_to_dict(r, include_content=include_content, score=-rank_val)
+                            )
+                            if len(items) >= eff_limit:
+                                break
+
+                    if has_symbol_or_path:
+                        # Exact substring LIKE first for literal paths/codes like "/v1/spec", then FTS5 fill
+                        _run_like(eff_limit)
+                        if len(items) < eff_limit:
+                            _run_fts(eff_limit - len(items))
+                    else:
+                        # Primary weighted FTS5 BM25, then parameterized LIKE fallback if slots remain
+                        _run_fts(eff_limit)
+                        if len(items) < eff_limit:
+                            _run_like(eff_limit - len(items))
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+            if not clean_query and eff_since_seq > 0:
+                next_since_seq = int(items[-1]["seq"]) if items else eff_since_seq
+            elif items:
+                next_since_seq = max(int(item["seq"]) for item in items)
+            elif eff_since_seq > 0:
+                next_since_seq = eff_since_seq
+            else:
+                next_since_seq = max_seq
 
             return {
                 "items": items,
                 "count": len(items),
                 "max_seq": max_seq,
+                "next_since_seq": next_since_seq,
+                "has_more": has_more,
                 "query": clean_query,
                 "scope": norm_scope,
                 "include_content": bool(include_content),
