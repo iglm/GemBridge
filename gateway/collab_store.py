@@ -79,6 +79,7 @@ _BEACON_RING_MAX_HANDOFFS = 32
 _BEACON_RING_WINDOW_HOURS = 72.0
 
 DEFAULT_MAX_POSTS = 4000
+_SQLITE_INT64_MAX = (1 << 63) - 1
 MAX_BODY_CHARS = 4000
 MAX_THREAD_ID_CHARS = 64
 MAX_REFS_COUNT = 20
@@ -827,13 +828,26 @@ class CollabStore:
         since_seq: int = 0,
         limit: int = 30,
     ) -> dict[str, Any]:
-        """Read collaboration posts incrementally (`since_seq > 0`) or fetch latest window."""
+        """Read collaboration posts incrementally (`since_seq > 0`) or fetch latest window.
+
+        `max_seq` is the global maximum seq among unexpired posts; it is NOT a
+        safe polling cursor when a page is truncated by `limit` or narrowed by
+        filters. Pollers should advance to `next_since_seq` (the last seq
+        actually returned, the incoming `since_seq` when an incremental page is
+        empty, or the snapshot `max_seq` when a latest-window read matches
+        nothing) and repeat while `has_more` is true.
+
+        `has_more` is forward-only: latest-window reads (`since_seq == 0`)
+        always report `has_more=False` even when older posts precede the window,
+        and on a brand-new/all-expired board (`max_seq == 0`), `next_since_seq`
+        stays `0` until the first post arrives.
+        """
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
         clean_kind = (kind or "").strip().lower()
         if clean_kind and clean_kind not in VALID_POST_KINDS:
             raise ValueError(f"kind must be one of {VALID_POST_KINDS}")
-        eff_since = max(0, int(since_seq or 0))
+        eff_since = min(_SQLITE_INT64_MAX, max(0, int(since_seq or 0)))
         eff_limit = max(1, min(200, int(limit)))
         now = time.time()
 
@@ -857,43 +871,64 @@ class CollabStore:
                 params.append(eff_since)
 
             where_sql = " AND ".join(filters)
-            if eff_since > 0:
-                rows = conn.execute(
-                    f"SELECT * FROM collab_posts WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
-                    (*params, eff_limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT * FROM collab_posts WHERE {where_sql} ORDER BY seq DESC LIMIT ?",
-                    (*params, eff_limit),
-                ).fetchall()
-                rows = list(reversed(rows))
+            has_more = False
+            conn.execute("BEGIN DEFERRED;")
+            try:
+                if eff_since > 0:
+                    # Fetch one extra row so a truncated page is reported via
+                    # has_more instead of silently looking complete.
+                    rows = conn.execute(
+                        f"SELECT * FROM collab_posts WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
+                        (*params, eff_limit + 1),
+                    ).fetchall()
+                    has_more = len(rows) > eff_limit
+                    rows = rows[:eff_limit]
+                else:
+                    rows = conn.execute(
+                        f"SELECT * FROM collab_posts WHERE {where_sql} ORDER BY seq DESC LIMIT ?",
+                        (*params, eff_limit),
+                    ).fetchall()
+                    rows = list(reversed(rows))
 
-            items = [self._post_row_to_dict(r) for r in rows]
-            max_seq = int(
-                conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE expires_at > ?", (now,)
-                ).fetchone()[0]
-            )
+                items = [self._post_row_to_dict(r) for r in rows]
+                max_seq = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) FROM collab_posts WHERE expires_at > ?", (now,)
+                    ).fetchone()[0]
+                )
+                if items:
+                    next_since_seq = int(items[-1]["seq"])
+                elif eff_since > 0:
+                    next_since_seq = eff_since
+                else:
+                    # Same WAL snapshot saw zero matching rows up to max_seq;
+                    # advancing to max_seq transitions empty filtered cold-starts
+                    # into lossless ASC incremental polling without skipping rows.
+                    next_since_seq = max_seq
 
-            # Active threads summary for quick navigation
-            th_filters = ["expires_at > ?"]
-            th_params: list[Any] = [now]
-            if norm_scope:
-                th_filters.append("scope = ?")
-                th_params.append(norm_scope)
-            th_rows = conn.execute(
-                f"""
-                SELECT thread_id, scope, COUNT(*) AS post_count,
-                       MAX(seq) AS last_seq, MAX(created_at) AS last_at
-                FROM collab_posts
-                WHERE {' AND '.join(th_filters)}
-                GROUP BY thread_id, scope
-                ORDER BY last_seq DESC
-                LIMIT 10
-                """,
-                tuple(th_params),
-            ).fetchall()
+                # Active threads summary for quick navigation
+                th_filters = ["expires_at > ?"]
+                th_params: list[Any] = [now]
+                if norm_scope:
+                    th_filters.append("scope = ?")
+                    th_params.append(norm_scope)
+                th_rows = conn.execute(
+                    f"""
+                    SELECT thread_id, scope, COUNT(*) AS post_count,
+                           MAX(seq) AS last_seq, MAX(created_at) AS last_at
+                    FROM collab_posts
+                    WHERE {' AND '.join(th_filters)}
+                    GROUP BY thread_id, scope
+                    ORDER BY last_seq DESC
+                    LIMIT 10
+                    """,
+                    tuple(th_params),
+                ).fetchall()
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
             active_threads = [
                 {
                     "thread_id": str(r["thread_id"]),
@@ -909,6 +944,8 @@ class CollabStore:
                 "items": items,
                 "count": len(items),
                 "max_seq": max_seq,
+                "next_since_seq": next_since_seq,
+                "has_more": has_more,
                 "active_threads": active_threads,
                 "trust_note": UNTRUSTED_COLLAB_NOTE,
             }
