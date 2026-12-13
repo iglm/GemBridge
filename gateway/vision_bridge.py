@@ -25,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import code_tools, config as cfg
+
 
 VALID_VISION_PROVIDERS: tuple[str, ...] = ("off", "gemini", "openai", "ocr")
 
@@ -44,51 +46,306 @@ DEFAULT_VISION_TIMEOUT_SEC = 45.0
 OCR_TIMEOUT_SEC = 15.0
 
 _MODEL_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+_OCR_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$")
+_CLIXML_TAG_FALLBACK_RE = re.compile(r"#<\s*CLIXML|<[^>]+>", re.IGNORECASE)
+_CJK_OCR_DOT_RE = re.compile(r"(?<=[A-Za-z0-9])\s*．\s*(?=[A-Za-z0-9])")
+_CJK_OCR_COLON_RE = re.compile(r"(?<=[A-Za-z0-9])\s*：\s*(?=[A-Za-z0-9/])")
+_CJK_OCR_SCHEME_SLASH_RE = re.compile(r"(?<=[A-Za-z0-9]):/\s+/\s*(?=[A-Za-z0-9])")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+_FALLBACK_WINDOWS_CORE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "PROGRAMDATA",
+        "ALLUSERSPROFILE",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PUBLIC",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMSPEC",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    }
+)
+
+_BCP47_TO_TESSERACT: dict[str, str] = {
+    "en": "eng",
+    "zh": "chi_sim",
+    "zh-hans": "chi_sim",
+    "zh-cn": "chi_sim",
+    "zh-sg": "chi_sim",
+    "zh-hant": "chi_tra",
+    "zh-tw": "chi_tra",
+    "zh-hk": "chi_tra",
+    "zh-mo": "chi_tra",
+    "ja": "jpn",
+    "ko": "kor",
+    "fr": "fra",
+    "de": "deu",
+    "es": "spa",
+    "pt": "por",
+    "it": "ita",
+    "ru": "rus",
+    "ar": "ara",
+    "hi": "hin",
+    "nl": "nld",
+    "pl": "pol",
+    "tr": "tur",
+    "vi": "vie",
+    "th": "tha",
+}
+
 # Static PowerShell script for built-in Windows 10/11 WinRT OCR.
-# Image path is passed strictly via GEMBRIDGE_OCR_IMG env var (never string-interpolated).
+# Image path and optional BCP-47 language tag are passed strictly via env vars
+# (GEMBRIDGE_OCR_IMG / GEMBRIDGE_OCR_LANG), never string-interpolated.
+# Bypasses Windows.Storage.StorageFile via FileStream/MemoryStream -> AsRandomAccessStream
+# so Windows Shell broker & %SystemDrive%\ProgramData\Microsoft\Windows\Caches are never touched.
 _WINDOWS_WINRT_OCR_PS = r"""
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$imgPath = $env:GEMBRIDGE_OCR_IMG
-if (-not $imgPath -or -not (Test-Path -LiteralPath $imgPath)) {
-    throw 'Image path not found'
-}
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and
-    $_.GetParameters().Count -eq 1 -and
-    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-function AwaitWinRT($WinRtTask, $ResultType) {
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    $netTask.Result
-}
-$file = AwaitWinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
-$stream = AwaitWinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$bitmap = $null
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8NoBom
+[Console]::InputEncoding = $utf8NoBom
 try {
-    $decoder = AwaitWinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $bitmap = AwaitWinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-    if ($null -eq $engine) {
-        throw 'No Windows OCR language pack available'
+    $imgPath = $env:GEMBRIDGE_OCR_IMG
+    if (-not $imgPath -or -not (Test-Path -LiteralPath $imgPath)) {
+        throw 'Image path not found'
     }
-    $res = AwaitWinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    if ($null -ne $res -and $null -ne $res.Lines) {
-        foreach ($line in $res.Lines) {
-            Write-Output $line.Text
+    $reqLang = [string]$env:GEMBRIDGE_OCR_LANG
+    if ($null -eq $reqLang) { $reqLang = '' }
+    $reqLang = $reqLang.Trim()
+
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
+
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and
+        $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    function AwaitWinRT($WinRtTask, $ResultType) {
+        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        $netTask.Result
+    }
+
+    # Fail-open alpha-safe dark-UI preprocessing (pure .NET System.Drawing; skips >16MP & GDI+-unsupported formats like WebP).
+    $preprocessed = $false
+    $memStream = $null
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $srcBmp = $null
+        $flatBmp = $null
+        $flatG = $null
+        $dstBmp = $null
+        $dstG = $null
+        $ia = $null
+        try {
+            $srcBmp = [System.Drawing.Bitmap]::new($imgPath)
+            [long]$w = $srcBmp.Width
+            [long]$h = $srcBmp.Height
+            if ($w -gt 0 -and $h -gt 0 -and ($w * $h) -le 16000000) {
+                $stepX = [Math]::Max(1, [int][Math]::Floor($w / 16))
+                $stepY = [Math]::Max(1, [int][Math]::Floor($h / 16))
+                [double]$sumLuma = 0.0
+                [int]$samples = 0
+                $hasAlpha = $false
+                for ($y = 0; $y -lt $h; $y += $stepY) {
+                    for ($x = 0; $x -lt $w; $x += $stepX) {
+                        $c = $srcBmp.GetPixel($x, $y)
+                        if ($c.A -lt 250) { $hasAlpha = $true }
+                        # Composite onto opaque white FIRST so transparent black-text PNGs measure bright (~255), never dark.
+                        [double]$a = [double]$c.A / 255.0
+                        [double]$r = $c.R * $a + 255.0 * (1.0 - $a)
+                        [double]$g = $c.G * $a + 255.0 * (1.0 - $a)
+                        [double]$b = $c.B * $a + 255.0 * (1.0 - $a)
+                        $sumLuma += (0.299 * $r + 0.587 * $g + 0.114 * $b)
+                        $samples++
+                    }
+                }
+                $meanLuma = if ($samples -gt 0) { $sumLuma / $samples } else { 255.0 }
+                if ($meanLuma -lt 85.0) {
+                    $drawSrc = $srcBmp
+                    if ($hasAlpha) {
+                        $flatBmp = [System.Drawing.Bitmap]::new([int]$w, [int]$h, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+                        $flatG = [System.Drawing.Graphics]::FromImage($flatBmp)
+                        $flatG.Clear([System.Drawing.Color]::White)
+                        $flatG.DrawImage($srcBmp, [System.Drawing.Rectangle]::new(0, 0, [int]$w, [int]$h), 0, 0, [int]$w, [int]$h, [System.Drawing.GraphicsUnit]::Pixel)
+                        $flatG.Dispose()
+                        $flatG = $null
+                        $drawSrc = $flatBmp
+                    }
+                    $maxSide = [Math]::Max([int]$w, [int]$h)
+                    $scale = 1.5
+                    if ([Math]::Round($maxSide * $scale) -gt 4000) {
+                        $scale = 4000.0 / [double]$maxSide
+                        if ($scale -gt 1.5) { $scale = 1.5 }
+                    }
+                    $newW = [Math]::Max(1, [int][Math]::Round($w * $scale))
+                    $newH = [Math]::Max(1, [int][Math]::Round($h * $scale))
+                    if ($newW -gt 4000) { $newW = 4000 }
+                    if ($newH -gt 4000) { $newH = 4000 }
+
+                    $dstBmp = [System.Drawing.Bitmap]::new($newW, $newH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+                    $dstG = [System.Drawing.Graphics]::FromImage($dstBmp)
+                    $dstG.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                    [single[][]]$mat = @(
+                        [single[]]@(-1,  0,  0, 0, 0),
+                        [single[]]@( 0, -1,  0, 0, 0),
+                        [single[]]@( 0,  0, -1, 0, 0),
+                        [single[]]@( 0,  0,  0, 1, 0),
+                        [single[]]@( 1,  1,  1, 0, 1)
+                    )
+                    $cm = [System.Drawing.Imaging.ColorMatrix]::new($mat)
+                    $ia = [System.Drawing.Imaging.ImageAttributes]::new()
+                    $ia.SetColorMatrix($cm)
+                    $dstG.DrawImage($drawSrc, [System.Drawing.Rectangle]::new(0, 0, $newW, $newH), 0, 0, [int]$w, [int]$h, [System.Drawing.GraphicsUnit]::Pixel, $ia)
+                    $dstG.Dispose()
+                    $dstG = $null
+
+                    $memStream = [System.IO.MemoryStream]::new()
+                    $dstBmp.Save($memStream, [System.Drawing.Imaging.ImageFormat]::Png)
+                    $memStream.Position = 0
+                    $preprocessed = $true
+                } elseif ($hasAlpha) {
+                    # Flatten transparent PNG onto opaque white (no invert/upscale) so WinRT OcrEngine sees black text instead of black-on-black.
+                    $flatBmp = [System.Drawing.Bitmap]::new([int]$w, [int]$h, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+                    $flatG = [System.Drawing.Graphics]::FromImage($flatBmp)
+                    $flatG.Clear([System.Drawing.Color]::White)
+                    $flatG.DrawImage($srcBmp, [System.Drawing.Rectangle]::new(0, 0, [int]$w, [int]$h), 0, 0, [int]$w, [int]$h, [System.Drawing.GraphicsUnit]::Pixel)
+                    $flatG.Dispose()
+                    $flatG = $null
+
+                    $memStream = [System.IO.MemoryStream]::new()
+                    $flatBmp.Save($memStream, [System.Drawing.Imaging.ImageFormat]::Png)
+                    $memStream.Position = 0
+                }
+            }
+        } finally {
+            if ($null -ne $ia) { $ia.Dispose() }
+            if ($null -ne $dstG) { $dstG.Dispose() }
+            if ($null -ne $dstBmp) { $dstBmp.Dispose() }
+            if ($null -ne $flatG) { $flatG.Dispose() }
+            if ($null -ne $flatBmp) { $flatBmp.Dispose() }
+            if ($null -ne $srcBmp) { $srcBmp.Dispose() }
         }
+    } catch {
+        if ($null -ne $memStream) { $memStream.Dispose(); $memStream = $null }
+        $preprocessed = $false
     }
-} finally {
-    if ($null -ne $bitmap) { $bitmap.Dispose() }
-    if ($null -ne $stream) { $stream.Dispose() }
+
+    $fs = $null
+    $ras = $null
+    $bitmap = $null
+    try {
+        if ($null -ne $memStream) {
+            $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($memStream)
+        } else {
+            $fs = [System.IO.File]::OpenRead($imgPath)
+            $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
+        }
+        $decoder = AwaitWinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = AwaitWinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+
+        $availLangs = @()
+        $availTags = @()
+        try {
+            $availLangs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
+            foreach ($l in $availLangs) {
+                if ($null -ne $l -and $l.LanguageTag) { $availTags += [string]$l.LanguageTag }
+            }
+        } catch {
+            $availLangs = @()
+            $availTags = @()
+        }
+
+        $engine = $null
+        $warning = ''
+        if ($reqLang) {
+            try {
+                $langObj = [Windows.Globalization.Language]::new($reqLang)
+                $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj)
+            } catch {
+                $engine = $null
+            }
+            if ($null -eq $engine -and $availLangs.Count -gt 0) {
+                $reqLower = $reqLang.ToLowerInvariant()
+                foreach ($cand in $availLangs) {
+                    $ctag = [string]$cand.LanguageTag
+                    if ($ctag.ToLowerInvariant() -eq $reqLower -or $ctag.ToLowerInvariant().StartsWith($reqLower + '-')) {
+                        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($cand)
+                        if ($null -ne $engine) { break }
+                    }
+                }
+            }
+            if ($null -eq $engine) {
+                $availStr = if ($availTags.Count -gt 0) { $availTags -join ', ' } else { 'none' }
+                $warning = "Requested OCR language '$reqLang' is unavailable (installed: $availStr); fell back to default. Install via PowerShell (Admin): Add-WindowsCapability -Online -Name Language.OCR~~~$reqLang~0.0.1.0"
+            }
+        }
+        if ($null -eq $engine) {
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        }
+        if ($null -eq $engine -and $availLangs.Count -gt 0) {
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($availLangs[0])
+        }
+        if ($null -eq $engine) {
+            throw 'No Windows OCR language pack available'
+        }
+
+        $effLang = ''
+        if ($null -ne $engine.RecognizerLanguage -and $engine.RecognizerLanguage.LanguageTag) {
+            $effLang = [string]$engine.RecognizerLanguage.LanguageTag
+        }
+        $res = AwaitWinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        $lines = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $res -and $null -ne $res.Lines) {
+            foreach ($line in $res.Lines) {
+                $lines.Add([string]$line.Text)
+            }
+        }
+        $outObj = [ordered]@{
+            ok = $true
+            text = ($lines -join "`n")
+            language = $effLang
+            available_languages = @($availTags)
+            warning = $warning
+            preprocessed = [bool]$preprocessed
+        }
+        [Console]::Out.WriteLine(($outObj | ConvertTo-Json -Compress -Depth 4))
+    } finally {
+        if ($null -ne $bitmap) { $bitmap.Dispose() }
+        if ($null -ne $ras) { $ras.Dispose() }
+        if ($null -ne $fs) { $fs.Dispose() }
+        if ($null -ne $memStream) { $memStream.Dispose() }
+    }
+} catch {
+    $ex = $_.Exception
+    while ($null -ne $ex -and $null -ne $ex.InnerException) {
+        $ex = $ex.InnerException
+    }
+    $msg = if ($null -ne $ex -and $ex.Message) { [string]$ex.Message } else { ($_ | Out-String) }
+    $msg = ($msg -replace '[\r\n]+', ' ').Trim()
+    if (-not $msg) { $msg = 'Windows OCR failed' }
+    [Console]::Error.WriteLine($msg)
+    exit 1
 }
 """.strip()
 
@@ -109,6 +366,9 @@ guard let image = NSImage(contentsOfFile: imgPath),
 let req = VNRecognizeTextRequest()
 req.recognitionLevel = .accurate
 req.usesLanguageCorrection = true
+if let reqLang = ProcessInfo.processInfo.environment["GEMBRIDGE_OCR_LANG"], !reqLang.isEmpty {
+    req.recognitionLanguages = [reqLang]
+}
 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 try handler.perform([req])
 for obs in (req.results ?? []) {
@@ -181,6 +441,73 @@ def validate_vision_api_key(raw: Any, *, strict: bool = False) -> str:
             raise ValueError("vision_api_key must be a single-line string (<= 512 chars)")
         return ""
     return val
+
+
+def validate_ocr_lang(raw: Any, *, strict: bool = False) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if not _OCR_LANG_RE.fullmatch(val):
+        if strict:
+            raise ValueError(
+                f"Invalid ocr_lang: {raw!r} (expected BCP-47 tag like 'en-US' or 'zh-Hans-CN')"
+            )
+        return ""
+    return val
+
+
+def _windows_ocr_env_keys() -> frozenset[str]:
+    cfg_keys = getattr(cfg, "WINDOWS_CORE_ENV_KEYS", _FALLBACK_WINDOWS_CORE_ENV_KEYS)
+    return frozenset(str(k).upper() for k in cfg_keys) | _FALLBACK_WINDOWS_CORE_ENV_KEYS
+
+
+def _clean_ocr_stderr(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        cleaned = code_tools.clean_terminal_output(raw)
+    except Exception:
+        cleaned = _CLIXML_TAG_FALLBACK_RE.sub(" ", raw)
+    if "#< CLIXML" in cleaned or "#<CLIXML" in cleaned or "<Obj " in cleaned or "<Objs" in cleaned:
+        cleaned = _CLIXML_TAG_FALLBACK_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _normalize_cjk_latin_ocr(text: str) -> str:
+    if not text:
+        return ""
+    out = _CJK_OCR_DOT_RE.sub(".", text)
+    out = _CJK_OCR_COLON_RE.sub(":", out)
+    out = _CJK_OCR_SCHEME_SLASH_RE.sub("://", out)
+    return out
+
+
+def _map_bcp47_to_tesseract(lang: str) -> str:
+    low = lang.strip().lower()
+    if not low:
+        return ""
+    if low in _BCP47_TO_TESSERACT:
+        return _BCP47_TO_TESSERACT[low]
+    parts = low.split("-")
+    if len(parts) >= 2:
+        prefix2 = f"{parts[0]}-{parts[1]}"
+        if prefix2 in _BCP47_TO_TESSERACT:
+            return _BCP47_TO_TESSERACT[prefix2]
+    if parts[0] in _BCP47_TO_TESSERACT:
+        return _BCP47_TO_TESSERACT[parts[0]]
+    if len(parts[0]) == 3 and parts[0].isalpha():
+        return parts[0]
+    return parts[0]
+
+
+def _append_meta_warning(meta_out: dict[str, Any] | None, warning: str) -> None:
+    if not isinstance(meta_out, dict):
+        return
+    msg = (warning or "").strip()
+    if not msg:
+        return
+    prev = str(meta_out.get("ocr_warning") or "").strip()
+    meta_out["ocr_warning"] = f"{prev}; {msg}" if prev else msg
 
 
 def _cap_vision_text(text: str, limit: int = MAX_VISION_OUTPUT_CHARS) -> str:
@@ -378,22 +705,35 @@ def run_local_os_ocr(
     *,
     timeout_sec: float = OCR_TIMEOUT_SEC,
     subprocess_run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    lang: str | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Run built-in offline OS OCR (Windows.Media.Ocr, macOS Vision, or tesseract). Returns `(text, engine)`."""
     runner = subprocess_run or subprocess.run
     resolved = str(image_path.resolve())
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" else 0
 
+    raw_lang = str(lang).strip() if lang is not None else ""
+    if not raw_lang:
+        raw_lang = os.environ.get("TASK_GATEWAY_OCR_LANG", "").strip()
+    eff_req_lang = ""
+    if raw_lang:
+        eff_req_lang = validate_ocr_lang(raw_lang, strict=False)
+        if not eff_req_lang:
+            _append_meta_warning(
+                meta_out,
+                "Invalid ocr_lang (expected BCP-47 tag like 'en-US' or 'zh-Hans-CN'); fell back to default OCR language.",
+            )
+
     if os.name == "nt":
         ps_bin = shutil.which("powershell.exe") or shutil.which("powershell")
         if ps_bin:
             enc = base64.b64encode(_WINDOWS_WINRT_OCR_PS.encode("utf-16le")).decode("ascii")
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if k.upper() in ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "COMSPEC")
-            }
+            allowed_keys = _windows_ocr_env_keys()
+            env = {k: v for k, v in os.environ.items() if k.upper() in allowed_keys}
             env["GEMBRIDGE_OCR_IMG"] = resolved
+            if eff_req_lang:
+                env["GEMBRIDGE_OCR_LANG"] = eff_req_lang
             try:
                 proc = runner(
                     [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
@@ -413,8 +753,38 @@ def run_local_os_ocr(
                     ) from exc
             else:
                 if proc.returncode == 0:
-                    return _cap_vision_text(proc.stdout or ""), "windows_media_ocr"
-                err_msg = (proc.stderr or proc.stdout or "").strip()
+                    raw_out = (proc.stdout or "").strip()
+                    ocr_text = raw_out
+                    eff_lang_tag = ""
+                    if raw_out.startswith("{") and raw_out.endswith("}"):
+                        try:
+                            payload = json.loads(raw_out)
+                        except Exception:
+                            payload = None
+                        if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                            ocr_text = payload["text"]
+                            lang_val = payload.get("language")
+                            if isinstance(lang_val, str) and lang_val.strip():
+                                eff_lang_tag = lang_val.strip()
+                                if isinstance(meta_out, dict):
+                                    meta_out["ocr_language"] = eff_lang_tag
+                            avail_raw = payload.get("available_languages")
+                            if isinstance(meta_out, dict):
+                                if isinstance(avail_raw, list):
+                                    meta_out["ocr_available_languages"] = [
+                                        str(x).strip() for x in avail_raw if str(x).strip()
+                                    ]
+                                elif isinstance(avail_raw, str) and avail_raw.strip():
+                                    meta_out["ocr_available_languages"] = [avail_raw.strip()]
+                                if isinstance(payload.get("preprocessed"), bool):
+                                    meta_out["ocr_preprocessed"] = payload["preprocessed"]
+                            warn_val = payload.get("warning")
+                            if isinstance(warn_val, str) and warn_val.strip():
+                                _append_meta_warning(meta_out, warn_val)
+                    if eff_lang_tag.lower().startswith(("zh", "ja", "ko")) or "．" in ocr_text or "：" in ocr_text:
+                        ocr_text = _normalize_cjk_latin_ocr(ocr_text)
+                    return _cap_vision_text(ocr_text), "windows_media_ocr"
+                err_msg = _clean_ocr_stderr(proc.stderr or proc.stdout or "")
                 # Fall through to tesseract if installed on Windows and WinRT failed (e.g. WebP codec missing)
                 tess = shutil.which("tesseract")
                 if not tess:
@@ -423,13 +793,23 @@ def run_local_os_ocr(
             tess = shutil.which("tesseract")
             if not tess:
                 raise RuntimeError("Neither powershell.exe nor tesseract is available for local OCR")
-        return _run_tesseract(tess, resolved, timeout_sec=timeout_sec, runner=runner, creationflags=creationflags)
+        return _run_tesseract(
+            tess,
+            resolved,
+            timeout_sec=timeout_sec,
+            runner=runner,
+            creationflags=creationflags,
+            lang=eff_req_lang or None,
+            meta_out=meta_out,
+        )
 
     if sys.platform == "darwin":
         swift_bin = shutil.which("swift")
         if swift_bin:
             env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")}
             env["GEMBRIDGE_OCR_IMG"] = resolved
+            if eff_req_lang:
+                env["GEMBRIDGE_OCR_LANG"] = eff_req_lang
             proc = runner(
                 [swift_bin, "-e", _MACOS_VISION_OCR_SWIFT],
                 env=env,
@@ -440,16 +820,34 @@ def run_local_os_ocr(
                 timeout=timeout_sec,
             )
             if proc.returncode == 0:
+                if isinstance(meta_out, dict) and eff_req_lang:
+                    meta_out["ocr_language"] = eff_req_lang
                 return _cap_vision_text(proc.stdout or ""), "apple_vision_ocr"
             tess = shutil.which("tesseract")
             if not tess:
-                err_msg = (proc.stderr or proc.stdout or "").strip()
+                err_msg = _clean_ocr_stderr(proc.stderr or proc.stdout or "")
                 raise RuntimeError(f"Apple Vision OCR failed: {err_msg[:220] or f'exit {proc.returncode}'}")
-            return _run_tesseract(tess, resolved, timeout_sec=timeout_sec, runner=runner, creationflags=0)
+            return _run_tesseract(
+                tess,
+                resolved,
+                timeout_sec=timeout_sec,
+                runner=runner,
+                creationflags=0,
+                lang=eff_req_lang or None,
+                meta_out=meta_out,
+            )
 
     tess = shutil.which("tesseract")
     if tess:
-        return _run_tesseract(tess, resolved, timeout_sec=timeout_sec, runner=runner, creationflags=0)
+        return _run_tesseract(
+            tess,
+            resolved,
+            timeout_sec=timeout_sec,
+            runner=runner,
+            creationflags=0,
+            lang=eff_req_lang or None,
+            meta_out=meta_out,
+        )
     raise RuntimeError("Local OCR unavailable (install tesseract on Linux, or use Windows 10/11 / macOS built-in OCR)")
 
 
@@ -460,9 +858,14 @@ def _run_tesseract(
     timeout_sec: float,
     runner: Callable[..., subprocess.CompletedProcess[str]],
     creationflags: int,
+    lang: str | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
+    base_argv = [tess_bin, resolved_path, "stdout", "--psm", "6"]
+    tess_lang = _map_bcp47_to_tesseract(lang) if lang else ""
+    argv = [*base_argv, "-l", tess_lang] if tess_lang else base_argv
     proc = runner(
-        [tess_bin, resolved_path, "stdout", "--psm", "6"],
+        argv,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -470,9 +873,28 @@ def _run_tesseract(
         timeout=timeout_sec,
         creationflags=creationflags,
     )
+    if proc.returncode != 0 and tess_lang:
+        # Gracefully fall back to tesseract default language if requested traineddata is missing
+        fallback_proc = runner(
+            base_argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=creationflags,
+        )
+        if fallback_proc.returncode == 0:
+            _append_meta_warning(
+                meta_out,
+                f"Requested OCR language '{lang}' (tesseract '{tess_lang}') is unavailable; fell back to tesseract default.",
+            )
+            return _cap_vision_text(fallback_proc.stdout or ""), "tesseract"
     if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or "").strip()
+        err_msg = _clean_ocr_stderr(proc.stderr or proc.stdout or "")
         raise RuntimeError(f"tesseract failed: {err_msg[:220] or f'exit {proc.returncode}'}")
+    if isinstance(meta_out, dict) and tess_lang:
+        meta_out["ocr_language"] = lang or tess_lang
     return _cap_vision_text(proc.stdout or ""), "tesseract"
 
 
@@ -487,6 +909,7 @@ def analyze_image_fallback(
     api_key: str = "",
     question: str | None = None,
     force_ocr: bool = False,
+    ocr_lang: str | None = None,
     redact_fn: Callable[[str], str] | None = None,
     timeout_sec: float = DEFAULT_VISION_TIMEOUT_SEC,
     opener: Any = None,
@@ -497,7 +920,7 @@ def analyze_image_fallback(
 
     Returns a dict subset of:
       - vision_provider, vision_model, vision_description (for gemini/openai)
-      - ocr_engine, ocr_text (for ocr / force_ocr)
+      - ocr_engine, ocr_text, ocr_language, ocr_warning, ocr_preprocessed (for ocr / force_ocr)
       - vision_error (redacted short string on failure; never raises)
     """
     scrub = redact_fn or (lambda s: s)
@@ -506,12 +929,30 @@ def analyze_image_fallback(
         return {}
     try:
         if eff_provider == "ocr":
-            ocr_text, engine = run_local_os_ocr(image_path, subprocess_run=subprocess_run)
-            return {
+            ocr_meta: dict[str, Any] = {}
+            try:
+                ocr_text, engine = run_local_os_ocr(
+                    image_path,
+                    subprocess_run=subprocess_run,
+                    lang=ocr_lang,
+                    meta_out=ocr_meta,
+                )
+            except TypeError:
+                if ocr_lang is not None:
+                    raise
+                ocr_text, engine = run_local_os_ocr(image_path, subprocess_run=subprocess_run)
+            res: dict[str, Any] = {
                 "vision_provider": "ocr",
                 "ocr_engine": engine,
                 "ocr_text": scrub(ocr_text),
             }
+            if ocr_meta.get("ocr_language"):
+                res["ocr_language"] = str(ocr_meta["ocr_language"])
+            if ocr_meta.get("ocr_warning"):
+                res["ocr_warning"] = scrub(str(ocr_meta["ocr_warning"]))
+            if ocr_meta.get("ocr_preprocessed") is True:
+                res["ocr_preprocessed"] = True
+            return res
         prompt = _build_prompt(question)
         if eff_provider == "gemini":
             desc, used_model = _call_gemini_vision(

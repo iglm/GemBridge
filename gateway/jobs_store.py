@@ -109,11 +109,32 @@ def _get_or_create_job_event(ctx: GatewayContext, job_id: str) -> threading.Even
         return ev
 
 
+def _get_job_async_waiters_locked(
+    ctx: GatewayContext,
+) -> dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]]:
+    """Return lazily initialized loop-aware asyncio.Event waiter registry (caller MUST hold ctx.jobs_lock)."""
+    waiters = getattr(ctx, "_job_async_waiters", None)
+    if waiters is None:
+        waiters = {}
+        setattr(ctx, "_job_async_waiters", waiters)
+    return waiters
+
+
 def _signal_job_event(ctx: GatewayContext, job_id: str) -> None:
     with ctx.jobs_lock:
         ev = ctx.job_events.get(job_id)
-    if ev is not None:
+        if ev is None:
+            ev = threading.Event()
+            ctx.job_events[job_id] = ev
         ev.set()
+        waiters_map = getattr(ctx, "_job_async_waiters", None)
+        pending = list(waiters_map.pop(job_id, ())) if waiters_map is not None else []
+    for loop, aev in pending:
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(aev.set)
+        except RuntimeError:
+            pass
 
 
 async def _wait_for_job_done(
@@ -122,25 +143,58 @@ async def _wait_for_job_done(
     wait_sec: float,
     disc_req: Request,
 ) -> None:
-    """Wait event-driven on a job's completion threading.Event (wakes <1ms on finish/cancel)."""
+    """Zero-thread event-driven wait on job completion via loop-aware asyncio.Event (wakes <1ms)."""
     if wait_sec <= 0.0:
         return
     deadline = time.monotonic() + wait_sec
-    ev = _get_or_create_job_event(ctx, job_id)
-    while not ctx.shutdown_event.is_set():
+    loop = asyncio.get_running_loop()
+    aev = asyncio.Event()
+    waiter = (loop, aev)
+
+    with ctx.jobs_lock:
+        ev = ctx.job_events.get(job_id)
+        if ev is None:
+            ev = threading.Event()
+            ctx.job_events[job_id] = ev
+        if len(ctx.job_events) > 256:
+            stale = [
+                jid
+                for jid, e in ctx.job_events.items()
+                if e.is_set() and jid not in ctx.running_procs and jid != job_id
+            ]
+            for jid in stale[:128]:
+                ctx.job_events.pop(jid, None)
         if ev.is_set():
             return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            return
-        try:
-            if await disc_req.is_disconnected():
+        waiters_map = _get_job_async_waiters_locked(ctx)
+        waiters_map.setdefault(job_id, set()).add(waiter)
+
+    try:
+        while not ctx.shutdown_event.is_set():
+            if ev.is_set() or aev.is_set():
                 return
-        except Exception:
-            pass
-        signaled = await asyncio.to_thread(ev.wait, min(0.5, remaining))
-        if signaled:
-            return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            try:
+                if await disc_req.is_disconnected():
+                    return
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(aev.wait(), timeout=min(0.5, remaining))
+                return
+            except asyncio.TimeoutError:
+                continue
+    finally:
+        with ctx.jobs_lock:
+            waiters_map = getattr(ctx, "_job_async_waiters", None)
+            if waiters_map is not None:
+                bucket = waiters_map.get(job_id)
+                if bucket is not None:
+                    bucket.discard(waiter)
+                    if not bucket:
+                        waiters_map.pop(job_id, None)
 
 
 def _db_exec(

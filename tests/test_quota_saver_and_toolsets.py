@@ -159,11 +159,11 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
             }
             try:
                 async def _run() -> None:
-                    # 1. Default overview reports Full mode + valid token_budget
+                    # 1. Default overview reports Full mode + auto_compact_large_outputs=True + valid token_budget
                     st_ov, ov = await _asgi_request(app, "GET", "/_local/api/overview")
                     self.assertEqual(st_ov, 200)
                     self.assertEqual(ov["disabled_toolsets"], [])
-                    self.assertFalse(ov["auto_compact_large_outputs"])
+                    self.assertTrue(ov["auto_compact_large_outputs"])
                     tb_full = ov["token_budget"]
                     self.assertGreater(tb_full["schema_est_tokens"], 0)
                     self.assertTrue(tb_full["top_schema_tools"])
@@ -283,6 +283,24 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
                 asyncio.run(_run())
             finally:
                 _close_app_ctx(app)
+
+            # Verify explicit TASK_GATEWAY_AUTO_COMPACT=0 disables auto-compact cleanly
+            app_off = task_gateway.create_app(
+                home_dir=root / "home_ac_off",
+                env_overrides={
+                    "TASK_GATEWAY_TOKEN": tok,
+                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                    "TASK_GATEWAY_SECURITY_PROFILE": "power",
+                    "TASK_GATEWAY_AUTO_COMPACT": "0",
+                },
+            )
+            try:
+                self.assertFalse(app_off.state.ctx.runtime.is_auto_compact_enabled())
+                st_off, ov_off = asyncio.run(_asgi_request(app_off, "GET", "/_local/api/overview"))
+                self.assertEqual(st_off, 200)
+                self.assertFalse(ov_off["auto_compact_large_outputs"])
+            finally:
+                _close_app_ctx(app_off)
 
     def test_03_safe_auto_compact_threshold_redaction_and_lossless_code_reads(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_ac_") as td:
@@ -586,7 +604,7 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
             )
             try:
                 ctx = app.state.ctx
-                # Seed 4 enabled direct servers with 3, 4, 5, and 6 cached tools
+                # Seed 4 enabled direct servers with 6, 8, 10, and 14 cached tools
                 fake_tools = lambda n: [
                     {
                         "name": f"t{i}",
@@ -601,7 +619,7 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
                     for i in range(n)
                 ]
                 with ctx.mcp_hub._config_lock:
-                    for srv_name, cnt in (("s_tiny", 3), ("s_small", 4), ("s_five", 5), ("s_heavy", 6)):
+                    for srv_name, cnt in (("s_tiny", 6), ("s_small", 8), ("s_ten", 10), ("s_heavy", 14)):
                         ctx.mcp_hub._servers[srv_name] = {
                             "name": srv_name,
                             "command": sys.executable,
@@ -630,20 +648,20 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
                         headers=ui_headers,
                     )
                     self.assertEqual(st_opt, 200, opt)
-                    self.assertEqual(opt["threshold"], 5)
-                    self.assertEqual(opt["max_direct_total"], 10)
+                    self.assertEqual(opt["threshold"], 12)
+                    self.assertEqual(opt["max_direct_total"], 20)
                     modes = {s["name"]: s["mode"] for s in opt["summary"]["servers"]}
-                    # 3 + 4 = 7 <= 10 stay direct; 5 (7+5=12>10) and 6 (>5) spill to catalog
+                    # 6 + 8 = 14 <= 20 stay direct; 10 (14+10=24>20) and 14 (>12) spill to catalog
                     self.assertEqual(modes["s_tiny"], "direct")
                     self.assertEqual(modes["s_small"], "direct")
-                    self.assertEqual(modes["s_five"], "catalog")
+                    self.assertEqual(modes["s_ten"], "catalog")
                     self.assertEqual(modes["s_heavy"], "catalog")
 
                     # Verify catalog-folded tools are reported separately and do NOT inflate per-turn native schema savings
                     st_ov, ov = await _asgi_request(app, "GET", "/_local/api/overview")
                     self.assertEqual(st_ov, 200)
                     tb0 = ov["token_budget"]
-                    self.assertEqual(tb0["hub_catalog_folded_tools"], 11)
+                    self.assertEqual(tb0["hub_catalog_folded_tools"], 24)
                     self.assertGreater(tb0["hub_catalog_folded_est_tokens"], 0)
                     self.assertGreater(tb0["schema_saved_per_turn_tokens"], 3000)
                     self.assertLess(tb0["schema_saved_per_turn_tokens"], 8000)

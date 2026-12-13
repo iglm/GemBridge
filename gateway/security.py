@@ -13,12 +13,14 @@ import asyncio
 import collections
 from dataclasses import dataclass
 import fnmatch
+import gzip
 import hmac
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any
 
@@ -320,6 +322,208 @@ class _SetupGateMiddleware:
                 await resp(scope, receive, send)
                 return
         await self.app(scope, receive, send)
+
+
+_GZIP_ALLOWED_MIMES = frozenset(
+    {
+        "application/json",
+        "application/javascript",
+        "text/javascript",
+        "text/css",
+        "text/plain",
+    }
+)
+_GZIP_NO_BODY_STATUSES = frozenset({202, 204, 304})
+
+
+def _is_breach_excluded_path(path: str) -> bool:
+    """BREACH (CVE-2013-3587) & SSE denylist: never compress secrets/CSRF/HTML/event streams."""
+    return (
+        path == "/ui"
+        or path.startswith("/ui/")
+        or path == "/oauth"
+        or path.startswith("/oauth/")
+        or path == "/_local/api/token"
+        or path.startswith("/_local/api/token/")
+        or path == "/_local/api/auth"
+        or path.startswith("/_local/api/auth/")
+        or path == "/_local/oauth"
+        or path.startswith("/_local/oauth/")
+        or path == "/_local/api/events"
+    )
+
+
+def _accepts_gzip_rfc9110(raw_headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...]) -> bool:
+    """Strict RFC 9110 Accept-Encoding parser requiring explicit `gzip` with q > 0."""
+    ae_parts: list[str] = []
+    for k_raw, v_raw in raw_headers:
+        if k_raw.lower() == b"accept-encoding":
+            val = v_raw.decode("latin-1", errors="ignore").strip()
+            if val:
+                ae_parts.append(val)
+    if not ae_parts:
+        return False
+
+    saw_gzip_positive = False
+    for raw_val in ae_parts:
+        for item in raw_val.split(","):
+            seg = item.strip()
+            if not seg:
+                continue
+            pieces = [p.strip() for p in seg.split(";")]
+            coding = pieces[0].lower()
+            if coding != "gzip":
+                continue
+            q_val = 1.0
+            for param in pieces[1:]:
+                if "=" not in param:
+                    continue
+                pk, pv = param.split("=", 1)
+                if pk.strip().lower() == "q":
+                    try:
+                        q_val = float(pv.strip())
+                    except ValueError:
+                        q_val = 0.0
+                    break
+            if q_val <= 0.0 or not (q_val == q_val):  # reject 0, negative, NaN
+                return False
+            saw_gzip_positive = True
+    return saw_gzip_positive
+
+
+class SafeGZipMiddleware:
+    """BREACH-safe, SSE-safe single-shot ASGI gzip middleware for GemBridge.
+
+    Enforces all 5 red-team invariants:
+    (a) Never compresses /oauth/*, /_local/api/token, /_local/api/auth/*, /_local/oauth/*, or /ui HTML.
+    (b) Single-shot guard: passes through untouched if more_body=True, text/event-stream,
+        status in (202, 204, 304) or <200, method == HEAD, or Content-Encoding already set.
+    (c) Strict RFC 9110 Accept-Encoding (gzip with q > 0), >= 1024 B threshold, allowlisted MIME,
+        gzip.compress(..., compresslevel=4).
+    (d) Atomic header rewrite: updates Content-Length, appends Accept-Encoding to Vary,
+        weakens strong ETag `"..."` -> `W/"..."`.
+    """
+
+    def __init__(self, app: Any, *, minimum_size: int = 1024, compresslevel: int = 4) -> None:
+        self.app = app
+        self.minimum_size = max(1, int(minimum_size))
+        self.compresslevel = max(1, min(9, int(compresslevel)))
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if str(scope.get("method") or "").upper() == "HEAD":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        if _is_breach_excluded_path(path):
+            await self.app(scope, receive, send)
+            return
+        if not _accepts_gzip_rfc9110(scope.get("headers") or ()):
+            await self.app(scope, receive, send)
+            return
+
+        start_msg: dict[str, Any] | None = None
+        passthrough = False
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal start_msg, passthrough
+            if passthrough:
+                await send(message)
+                return
+
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status = int(message.get("status", 200))
+                if status < 200 or status in _GZIP_NO_BODY_STATUSES:
+                    passthrough = True
+                    await send(message)
+                    return
+
+                content_type = ""
+                has_content_encoding = False
+                for k_raw, v_raw in message.get("headers") or ():
+                    k_low = k_raw.lower()
+                    if k_low == b"content-encoding" and v_raw.strip():
+                        has_content_encoding = True
+                        break
+                    if k_low == b"content-type":
+                        content_type = v_raw.decode("latin-1", errors="ignore")
+
+                mime = content_type.split(";", 1)[0].strip().lower()
+                if has_content_encoding or mime.startswith("text/event-stream") or mime not in _GZIP_ALLOWED_MIMES:
+                    passthrough = True
+                    await send(message)
+                    return
+
+                start_msg = message
+                return
+
+            if mtype == "http.response.body":
+                if start_msg is None:
+                    await send(message)
+                    return
+                saved_start = start_msg
+                start_msg = None
+                body = bytes(message.get("body") or b"")
+                more_body = bool(message.get("more_body", False))
+                if more_body or len(body) < self.minimum_size:
+                    passthrough = True
+                    await send(saved_start)
+                    await send(message)
+                    return
+
+                gz_body = gzip.compress(body, compresslevel=self.compresslevel)
+                new_headers: list[tuple[bytes, bytes]] = []
+                vary_parts: list[str] = []
+                for k_raw, v_raw in saved_start.get("headers") or ():
+                    k_low = k_raw.lower()
+                    if k_low == b"content-length":
+                        continue
+                    if k_low == b"vary":
+                        v_str = v_raw.decode("latin-1", errors="ignore").strip()
+                        if v_str:
+                            vary_parts.append(v_str)
+                        continue
+                    if k_low == b"etag":
+                        v_str = v_raw.decode("latin-1", errors="ignore").strip()
+                        if v_str and not v_str.startswith(("W/", "w/")):
+                            v_raw = f"W/{v_str}".encode("latin-1")
+                        new_headers.append((k_raw, v_raw))
+                        continue
+                    new_headers.append((k_raw, v_raw))
+
+                existing_vary = {
+                    tok.strip().lower()
+                    for part in vary_parts
+                    for tok in part.split(",")
+                    if tok.strip()
+                }
+                if "accept-encoding" not in existing_vary:
+                    vary_parts.append("Accept-Encoding")
+                new_headers.append((b"vary", ", ".join(vary_parts).encode("latin-1")))
+                new_headers.append((b"content-encoding", b"gzip"))
+                new_headers.append((b"content-length", str(len(gz_body)).encode("ascii")))
+
+                rewritten_start = {**saved_start, "headers": new_headers}
+                passthrough = True
+                await send(rewritten_start)
+                await send({"type": "http.response.body", "body": gz_body, "more_body": False})
+                return
+
+            if start_msg is not None:
+                saved = start_msg
+                start_msg = None
+                passthrough = True
+                await send(saved)
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
+        if start_msg is not None:
+            saved = start_msg
+            start_msg = None
+            await send(saved)
 
 
 def _sanitize_args_for_audit(ctx: GatewayContext, args: list[str]) -> list[str]:
@@ -803,6 +1007,13 @@ def get_caller_identity(request: Request) -> CallerIdentity:
 async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
     if ctx.runtime.is_setup_required():
         return False, _setup_required_response(ctx)
+    state = getattr(request, "state", None)
+    if (
+        state is not None
+        and getattr(state, "_gembridge_pre_authenticated", False)
+        and isinstance(getattr(state, "caller_identity", None), CallerIdentity)
+    ):
+        return True, None
     ip = _client_ip(ctx, request)
     now = time.monotonic()
     bearer_tok = _extract_bearer_token(request.headers.get("authorization", ""))
@@ -941,27 +1152,7 @@ async def _read_json_body(request: Request, max_bytes: int = MAX_REQUEST_BODY_BY
 
 
 def _is_link_or_junction(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
-        pass
-    is_junc = getattr(path, "is_junction", None)
-    if callable(is_junc):
-        try:
-            if is_junc():
-                return True
-        except OSError:
-            pass
-    if os.name == "nt":
-        try:
-            st = os.lstat(path)
-            tag = getattr(st, "st_reparse_tag", 0)
-            if tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT):
-                return True
-        except OSError:
-            pass
-    return False
+    return cfg.is_link_or_junction(path)
 
 
 def _validate_raw_path_hygiene(raw_path: str) -> str:
@@ -1008,34 +1199,105 @@ def _check_pre_resolve_links(
             f"Refusing symlink/junction path: {cleaned}",
             hint="Target the canonical path inside the allowed workspace root without symlinks or junctions.",
         )
-    if not Path(cleaned).is_absolute():
-        cur = eff_root
-        for seg in cleaned.replace("\\", "/").split("/"):
+
+    def _walk_logical_from_root(root: Path, segs: list[str]) -> None:
+        cur = root
+        for seg in segs:
             if not seg or seg == ".":
                 continue
+            if seg == "..":
+                cur = cur.parent
+                continue
+            cur = cur / seg
+            if _is_link_or_junction(cur):
+                raise GatewayPermissionError(
+                    f"Refusing symlink/junction ancestor: {cleaned}",
+                    hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
+                )
+
+    if not Path(cleaned).is_absolute():
+        raw_segs = [seg for seg in cleaned.replace("\\", "/").split("/") if seg and seg != "."]
+        # 1) Raw walk: catches `existing_symlink/../other` before `..` collapses.
+        cur = eff_root
+        for seg in raw_segs:
             cur = cur / seg
             if seg != ".." and _is_link_or_junction(cur):
                 raise GatewayPermissionError(
                     f"Refusing symlink/junction ancestor: {cleaned}",
                     hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
                 )
+        # 2) Logical normalized walk: catches `nonexistent/../existing_symlink[/...]` where raw lstat
+        # gets ENOENT on `nonexistent` while Path.resolve(strict=False) collapses `..` and follows the link.
+        if ".." in raw_segs:
+            logical_segs: list[str] = []
+            for seg in raw_segs:
+                if seg == "..":
+                    if logical_segs and logical_segs[-1] != "..":
+                        logical_segs.pop()
+                    else:
+                        logical_segs.append("..")
+                else:
+                    logical_segs.append(seg)
+            _walk_logical_from_root(eff_root, logical_segs)
     else:
         try:
-            norm_ws = os.path.normcase(str(eff_root))
-            norm_ws_prefix = norm_ws if norm_ws.endswith(os.sep) else (norm_ws + os.sep)
-            norm_cand = os.path.normcase(os.path.normpath(str(cand)))
-            if norm_cand.startswith(norm_ws_prefix):
-                rel_tail = os.path.normpath(str(cand))[len(str(eff_root)) :].lstrip("\\/")
-                cur = eff_root
-                for seg in rel_tail.replace("\\", "/").split("/"):
-                    if not seg or seg == ".":
-                        continue
-                    cur = cur / seg
+            eff_root_key = cfg._canonical_key(eff_root, already_resolved=True)
+            eff_root_prefix = eff_root_key if eff_root_key.endswith(os.sep) else (eff_root_key + os.sep)
+
+            # 1) Raw segment check below eff_root when `..` is present (catches `ws/existing_symlink/../real`)
+            raw_cand_str = str(cand).replace("/", os.sep)
+            raw_eff_str = str(eff_root).replace("/", os.sep).rstrip(os.sep)
+            if os.path.normcase(raw_cand_str).startswith(os.path.normcase(raw_eff_str) + os.sep):
+                raw_tail = raw_cand_str[len(raw_eff_str) + 1 :]
+                raw_tail_segs = [seg for seg in raw_tail.replace("\\", "/").split("/") if seg and seg != "."]
+                if ".." in raw_tail_segs:
+                    cur = eff_root
+                    for seg in raw_tail_segs:
+                        cur = cur / seg
+                        if seg != ".." and _is_link_or_junction(cur):
+                            raise GatewayPermissionError(
+                                f"Refusing symlink/junction ancestor: {cleaned}",
+                                hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
+                            )
+
+            # 2) Normalized absolute path walk (catches `ws/nonexistent/../existing_symlink[/...]`,
+            # `\\?\` prefixes, APFS NFD/case variants, and external symlinks pointing into workspace).
+            norm_cand_p = Path(os.path.normpath(str(cand)))
+            if _is_link_or_junction(norm_cand_p):
+                raise GatewayPermissionError(
+                    f"Refusing symlink/junction path: {cleaned}",
+                    hint="Target the canonical path inside the allowed workspace root without symlinks or junctions.",
+                )
+            norm_cand_key = cfg._canonical_key(norm_cand_p, already_resolved=True)
+            if norm_cand_key.startswith(eff_root_prefix):
+                cur = norm_cand_p
+                while True:
+                    cur_key = cfg._canonical_key(cur, already_resolved=True)
+                    if cur_key == eff_root_key or cur == cur.parent:
+                        break
                     if _is_link_or_junction(cur):
                         raise GatewayPermissionError(
                             f"Refusing symlink/junction ancestor: {cleaned}",
                             hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
                         )
+                    cur = cur.parent
+            elif norm_cand_key != eff_root_key:
+                cur = norm_cand_p
+                while cur != cur.parent:
+                    if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                        cur = cur.parent
+                        continue
+                    cur_key = cfg._canonical_key(cur, already_resolved=True)
+                    if cur_key == eff_root_key:
+                        break
+                    if _is_link_or_junction(cur):
+                        raise GatewayPermissionError(
+                            f"Refusing symlink/junction ancestor: {cleaned}",
+                            hint="Target the canonical path inside the allowed workspace root without traversing symlinks or junctions.",
+                        )
+                    cur = cur.parent
+        except GatewayPermissionError:
+            raise
         except OSError:
             pass
 
@@ -1050,9 +1312,25 @@ def _is_sensitive_path(
     rel_posix: str,
     *,
     base_root: Path | None = None,
+    resolved_already: bool = False,
 ) -> bool:
     # Steel-wall control-plane isolation even when broad drive/home roots are enabled
-    if cfg._paths_same_or_inside(resolved, ctx.home_dir):
+    home_key = getattr(ctx, "_home_dir_canon_key", "")
+    home_src = getattr(ctx, "_home_dir_canon_src", None)
+    if not home_key or (home_src is not None and home_src != ctx.home_dir):
+        home_key = cfg._canonical_key(ctx.home_dir)
+        try:
+            setattr(ctx, "_home_dir_canon_key", home_key)
+            setattr(ctx, "_home_dir_canon_src", ctx.home_dir)
+        except Exception:
+            pass
+    if cfg._paths_same_or_inside(
+        resolved,
+        ctx.home_dir,
+        candidate_resolved=resolved_already,
+        excluded_resolved=True,
+        excluded_key=home_key,
+    ):
         return True
     if _is_os_protected_system_path(resolved):
         return True
@@ -1209,7 +1487,7 @@ def resolve_workspace_path_with_root(
         ) from exc
 
     rel_posix = rel.as_posix() if str(rel) != "." else ""
-    if _is_sensitive_path(ctx, resolved, rel_posix, base_root=base_root):
+    if _is_sensitive_path(ctx, resolved, rel_posix, base_root=base_root, resolved_already=True):
         raise GatewayPermissionError(
             f"Access denied for sensitive path: {raw_path}",
             hint="Secret files, credential stores, and .git internals are blocked from direct file access.",

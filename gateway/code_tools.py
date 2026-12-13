@@ -15,12 +15,16 @@ import ast
 import difflib
 import fnmatch
 import html
+import inspect
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Any, Callable
 import xml.etree.ElementTree as ET
+
+from . import config as cfg
 
 _BRACE_RE = re.compile(r"\{([^{}]+)\}")
 
@@ -482,17 +486,44 @@ def glob_workspace_files(
     max_results: int = 200,
     max_scanned: int = 15000,
     timeout_s: float = 10.0,
-    is_sensitive_fn: Callable[[Path, str], bool],
+    is_sensitive_fn: Callable[..., bool],
     is_link_fn: Callable[[Path], bool],
     skip_dirs: frozenset[str],
     rel_prefix: str = "",
 ) -> tuple[list[str], bool]:
-    """Bounded recursive filename/path glob search strictly inside root."""
+    """Bounded recursive filename/path glob search strictly inside root using os.scandir()."""
     negate, variants, has_slash = _compile_glob_variants(pattern)
     deadline = time.monotonic() + timeout_s
     matches: list[str] = []
     scanned = 0
     truncated = False
+
+    try:
+        root_res = root.resolve(strict=False)
+        base_res = base_dir.resolve(strict=False)
+        base_rel_obj = base_res.relative_to(root_res)
+    except (OSError, ValueError):
+        return [], False
+    base_rel_root = "" if str(base_rel_obj) == "." else base_rel_obj.as_posix()
+
+    pass_resolved_already = False
+    try:
+        sig = inspect.signature(is_sensitive_fn)
+        if "resolved_already" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            pass_resolved_already = True
+    except (TypeError, ValueError):
+        pass
+
+    is_default_link_fn = (
+        is_link_fn is None
+        or is_link_fn is cfg.is_link_or_junction
+        or (
+            getattr(is_link_fn, "__name__", "") == "_is_link_or_junction"
+            and getattr(is_link_fn, "__module__", "").endswith(".security")
+        )
+    )
 
     def _fmt(rel_posix: str) -> str:
         return f"{rel_prefix}/{rel_posix}" if (rel_prefix and rel_posix) else (rel_prefix or rel_posix)
@@ -502,47 +533,65 @@ def glob_workspace_files(
         hit = any(fnmatch.fnmatch(c, v) for v in variants for c in cands)
         return (not hit) if negate else hit
 
-    stack: list[Path] = [base_dir]
+    stack: list[tuple[Path, str, str]] = [(base_res, base_rel_root, "")]
     while stack:
         if truncated or scanned >= max_scanned or time.monotonic() >= deadline:
             truncated = True
             break
-        cur = stack.pop()
+        cur, cur_rel_root, cur_rel_base = stack.pop()
+        raw_items: list[tuple[bool, bool, str, os.DirEntry[str]]] = []
         try:
-            children = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    is_link = cfg.is_stat_link_or_junction(st)
+                    is_dir = (not is_link) and stat.S_ISDIR(st.st_mode)
+                    is_reg = (not is_link) and stat.S_ISREG(st.st_mode)
+                    raw_items.append((is_dir, is_reg, ent.name, ent))
         except OSError:
             continue
-        subdirs: list[Path] = []
-        for child in children:
+        raw_items.sort(key=lambda item: (not item[0], item[2].lower()))
+        subdirs: list[tuple[Path, str, str]] = []
+        for is_dir, is_reg, name, _ent in raw_items:
             if scanned >= max_scanned or time.monotonic() >= deadline:
                 truncated = True
                 break
             scanned += 1
-            if is_link_fn(child):
+            if not is_dir and not is_reg:
+                # Symlinks, NTFS junctions, FIFOs, sockets, device nodes skipped
                 continue
-            c_res = child.resolve(strict=False)
-            try:
-                c_rel_root = c_res.relative_to(root).as_posix()
-                c_rel_base = c_res.relative_to(base_dir).as_posix()
-            except ValueError:
+            child = cur / name
+            if not is_default_link_fn and is_link_fn(child):
                 continue
-            if is_sensitive_fn(c_res, c_rel_root):
+            if is_dir and name.lower() in skip_dirs:
                 continue
-            if child.is_dir():
-                if child.name.lower() in skip_dirs:
+            c_rel_root = f"{cur_rel_root}/{name}" if cur_rel_root else name
+            c_rel_base = f"{cur_rel_base}/{name}" if cur_rel_base else name
+            if pass_resolved_already:
+                sensitive = is_sensitive_fn(child, c_rel_root, resolved_already=True)
+            else:
+                sensitive = is_sensitive_fn(child, c_rel_root)
+            if sensitive:
+                continue
+            if is_dir:
+                subdirs.append((child, c_rel_root, c_rel_base))
+            elif is_reg:
+                # Test pattern match BEFORE os.lstat(child).st_nlink > 1
+                # (NEVER read DirEntry.stat().st_nlink on Windows — it is always 0!)
+                if not _matches(name, c_rel_base, c_rel_root):
                     continue
-                subdirs.append(child)
-            elif child.is_file():
                 try:
-                    if os.stat(child).st_nlink > 1:
+                    if os.lstat(child).st_nlink > 1:
                         continue
                 except OSError:
                     continue
-                if _matches(child.name, c_rel_base, c_rel_root):
-                    if len(matches) >= max_results:
-                        truncated = True
-                        break
-                    matches.append(_fmt(c_rel_root))
+                if len(matches) >= max_results:
+                    truncated = True
+                    break
+                matches.append(_fmt(c_rel_root))
         if truncated:
             break
         for sd in reversed(subdirs):

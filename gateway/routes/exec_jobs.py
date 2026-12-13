@@ -54,19 +54,90 @@ from ..security import (
     resolve_effective_profile,
     resolve_workspace_path_with_root,
 )
+from .. import verify_and_compact
 from ..verify_and_compact import MAX_COMPACT_OUTPUT_CHARS
 from ._common import (
     _compact_command_output,
     _parse_bool_flag,
-    _record_auto_activity,
+    _record_auto_activity_async,
     require_write_access,
 )
 
+_AUTO_COMPACT_THRESHOLD_CHARS = 12000
 _AUTO_COMPACT_EXEMPT_SHELL_RE = re.compile(
-    r"^\s*(?:git\s+(?:(?:-C|-c)\s+\S+\s+)*(?:diff|show|log|blame|grep|status|ls-files)\b|rg\b)",
+    r"^\s*"
+    r"(?:(?:cd|chdir|pushd|set-location)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*)*"
+    r"(?:&\s*)?"
+    r"(?:"
+    r"git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks|-P|-C[^\s;&|]+|(?:-C|-c)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+))\s+)*(?:diff|show|log|blame|grep|status|ls-files)\b"
+    r"|gh(?:\.exe)?\s+pr\s+diff\b"
+    r"|diff(?:\.exe)?\b"
+    r"|rg(?:\.exe)?\b"
+    r")",
     re.IGNORECASE,
 )
 _SYNC_SEM_DISCONNECT_POLL_S = 0.25
+_MISSING_SAFE_EXEC_RE = re.compile(r"Executable for '([^']+)'")
+
+
+def _missing_exec_runtime_hint(err_msg: str) -> str:
+    """Return a concise JIT hint when `_find_safe_exec` raises RuntimeError for a missing executable."""
+    m = _MISSING_SAFE_EXEC_RE.search(err_msg or "")
+    if not m:
+        return ""
+    label = m.group(1).strip().lower()
+    if label == "go":
+        return "Install Go and ensure 'go' is on system PATH outside WORKSPACE_ROOT."
+    if label == "cargo":
+        return "Install Rust/Cargo and ensure 'cargo' is on system PATH outside WORKSPACE_ROOT."
+    if label in ("npm", "bun"):
+        return f"Install {label} and ensure '{label}' is on system PATH outside WORKSPACE_ROOT."
+    if label == "git":
+        return "Install Git and ensure 'git' is on system PATH outside WORKSPACE_ROOT."
+    if label == "rg":
+        return "Install ripgrep (rg) or use files_search which falls back to built-in Python search."
+    return (
+        f"Install '{m.group(1).strip()}' and ensure it is available on system PATH outside WORKSPACE_ROOT "
+        "(project-local workspace executables are excluded for safety)."
+    )
+
+
+async def _is_client_disconnected(req: Any) -> bool:
+    fn = getattr(req, "is_disconnected", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(await fn())
+    except Exception:
+        return False
+
+
+def _preserved_compact_stderr(
+    out_s: str,
+    err_s: str,
+    *,
+    exit_code: int,
+    max_chars: int,
+) -> str:
+    """Keep bounded stderr visible on failing commands when it carries error info not already in stdout."""
+    if exit_code == 0:
+        return ""
+    err_clean = (err_s or "").strip()
+    if not err_clean:
+        return ""
+    if err_clean in (out_s or ""):
+        return ""
+    cap = max(300, min(2000, max_chars // 2))
+    if len(err_clean) <= cap:
+        return err_clean
+    prefix = "... [stderr head omitted]\n"
+    tail = err_clean[-(cap - len(prefix)) :]
+    # Avoid slicing inside a [REDACTED...] token at the tail boundary.
+    close_idx = tail.find("]")
+    open_idx = tail.find("[REDACTED")
+    if close_idx >= 0 and (open_idx < 0 or close_idx < open_idx):
+        tail = tail[close_idx + 1 :].lstrip()
+    return prefix + tail
 
 
 @contextlib.asynccontextmanager
@@ -152,74 +223,97 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                 status_code=400,
             )
         timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
-        cwd_resolved, rel_cwd, base_root, root_prefix = resolve_workspace_path_with_root(
-            ctx, str(body.get("cwd", ".")), must_exist=True, reject_links=True
-        )
-        if not cwd_resolved.is_dir():
-            return _error_json(ctx, 400, "cwd is not a directory")
-        if root_prefix and _get_mount_mode(ctx, root_prefix) == "ro":
-            raise GatewayPermissionError(
-                f"Mount {root_prefix} is read-only (:ro); shell execution is blocked there",
-                hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run shell commands inside it.",
-            )
-        argv = _build_shell_argv(ctx, command)
-
+        cwd_raw = str(body.get("cwd", "."))
         caller = get_caller_identity(request)
+
+        def _prep_shell() -> tuple[Any, str, Any, str, list[str], dict[str, str]] | None:
+            cwd_res, rel_c, b_root, r_pref = resolve_workspace_path_with_root(
+                ctx, cwd_raw, must_exist=True, reject_links=True
+            )
+            if not cwd_res.is_dir():
+                return None
+            if r_pref and _get_mount_mode(ctx, r_pref) == "ro":
+                raise GatewayPermissionError(
+                    f"Mount {r_pref} is read-only (:ro); shell execution is blocked there",
+                    hint=f"Switch {r_pref} to Read-Write (:rw) in /ui -> Workspace to run shell commands inside it.",
+                )
+            cmd_argv = _build_shell_argv(ctx, command)
+            env_sh = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=b_root, caller_author=caller.author)
+            return cwd_res, rel_c, b_root, r_pref, cmd_argv, env_sh
+
+        prep_sh = await asyncio.to_thread(_prep_shell)
+        if prep_sh is None:
+            return _error_json(ctx, 400, "cwd is not a directory")
+        cwd_resolved, rel_cwd, _base_root, _root_prefix, argv, env_shell = prep_sh
+
         t0 = time.monotonic()
         async with _acquire_sync_semaphore(ctx, request):
             rc, out_b, err_b = await asyncio.to_thread(
                 _run_sync_proc,
                 argv,
                 cwd_resolved,
-                _safe_subprocess_env(ctx, for_internal_tool=False, base_root=base_root, caller_author=caller.author),
+                env_shell,
                 timeout_sec,
                 max_buf_bytes=ctx.max_sync_proc_buf_bytes,
             )
         elapsed = round(time.monotonic() - t0, 2)
-        out_s, tr1 = _format_proc_output(ctx, out_b)
-        err_s, tr2 = _format_proc_output(ctx, err_b)
         explicit_compact = "compact" in body and body.get("compact") is not None
-        raw_total_chars = len(out_s) + len(err_s)
-        auto_compacted = False
-        if explicit_compact:
-            compact_flag = _parse_bool_flag(body.get("compact"), False)
-        elif (
-            ctx.runtime.is_auto_compact_enabled()
-            and raw_total_chars > 8000
-            and not _AUTO_COMPACT_EXEMPT_SHELL_RE.match(command)
-        ):
-            compact_flag = True
-            auto_compacted = True
-        else:
-            compact_flag = False
-        shell_resp: dict[str, Any] = {
-            "ok": rc == 0,
-            "cwd": rel_cwd,
-            "exit_code": rc,
-            "elapsed_sec": elapsed,
-            "truncated": bool(tr1 or tr2),
-            "stdout": out_s,
-            "stderr": err_s,
-        }
-        if compact_flag:
-            default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
-            max_c = max(300, min(16000, int(body.get("max_compact_chars", default_mc) or default_mc)))
-            comp = _compact_command_output(out_s, err_s, tool="shell", exit_code=rc, max_chars=max_c)
-            summary_text = comp["summary"]
-            if auto_compacted and comp["compacted"]:
-                summary_text = (
-                    f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
-                    "rerun with compact=false for full output]"
+        explicit_compact_val = _parse_bool_flag(body.get("compact"), False) if explicit_compact else False
+        raw_max_compact_chars = body.get("max_compact_chars")
+
+        def _postprocess_shell() -> tuple[dict[str, Any], list[str]]:
+            out_s, tr1 = _format_proc_output(ctx, out_b)
+            err_s, tr2 = _format_proc_output(ctx, err_b)
+            raw_total_chars = len(out_s) + len(err_s)
+            auto_compacted = False
+            if explicit_compact:
+                compact_flag = explicit_compact_val
+            elif (
+                ctx.runtime.is_auto_compact_enabled()
+                and raw_total_chars > _AUTO_COMPACT_THRESHOLD_CHARS
+                and not _AUTO_COMPACT_EXEMPT_SHELL_RE.match(command)
+            ):
+                compact_flag = True
+                auto_compacted = True
+            else:
+                compact_flag = False
+            resp_local: dict[str, Any] = {
+                "ok": rc == 0,
+                "cwd": rel_cwd,
+                "exit_code": rc,
+                "elapsed_sec": elapsed,
+                "truncated": bool(tr1 or tr2),
+                "stdout": out_s,
+                "stderr": err_s,
+            }
+            if compact_flag:
+                default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
+                max_c = max(300, min(16000, int(raw_max_compact_chars or default_mc)))
+                comp = _compact_command_output(out_s, err_s, tool="shell", exit_code=rc, max_chars=max_c)
+                summary_text = comp["summary"]
+                if auto_compacted and comp["compacted"]:
+                    summary_text = (
+                        f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
+                        "rerun with compact=false for full output]"
+                    )
+                resp_local["stdout"] = summary_text
+                resp_local["stderr"] = _preserved_compact_stderr(
+                    out_s, err_s, exit_code=rc, max_chars=max_c
                 )
-            shell_resp["stdout"] = summary_text
-            shell_resp["stderr"] = ""
-            shell_resp["compacted"] = comp["compacted"]
-            shell_resp["framework"] = comp["framework"]
-            shell_resp["saved_pct"] = comp["saved_pct"]
-            shell_resp["original_chars"] = comp["original_chars"]
-            if auto_compacted:
-                shell_resp["auto_compacted"] = True
-        sanitized_cmd = _sanitize_args_for_audit(ctx, [command])
+                resp_local["compacted"] = comp["compacted"]
+                resp_local["framework"] = comp["framework"]
+                resp_local["saved_pct"] = comp["saved_pct"]
+                resp_local["original_chars"] = comp["original_chars"]
+                if auto_compacted:
+                    resp_local["auto_compacted"] = True
+            if rc != 0:
+                fail_hint = verify_and_compact.infer_exec_failure_hint("shell", rc, out_s, err_s)
+                if fail_hint:
+                    resp_local["hint"] = fail_hint
+            sanitized = _sanitize_args_for_audit(ctx, [command])
+            return resp_local, sanitized
+
+        shell_resp, sanitized_cmd = await asyncio.to_thread(_postprocess_shell)
         audit_event(
             ctx,
             ip,
@@ -234,9 +328,9 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                 "elapsed_s": elapsed,
             },
         )
-        _record_auto_activity(
+        await _record_auto_activity_async(
             ctx,
-            get_caller_identity(request),
+            caller,
             "shell",
             rel_paths=[rel_cwd] if rel_cwd and rel_cwd != "." else [],
             summary=f"shell({rel_cwd}) rc={rc}: {command[:120]}",
@@ -281,35 +375,43 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
             if w_err is not None:
                 return w_err
         timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
-        cwd_resolved, _rel_cwd, base_root, root_prefix = resolve_workspace_path_with_root(
-            ctx, str(body.get("cwd", ".")), must_exist=True
-        )
-        if not cwd_resolved.is_dir():
-            return _error_json(ctx, 400, "cwd is not a directory")
-        if not is_ro_call and root_prefix and _get_mount_mode(ctx, root_prefix) == "ro":
-            raise GatewayPermissionError(
-                f"Mount {root_prefix} is read-only (:ro); mutating tool '{tool}' is blocked there",
-                hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run '{tool}' inside it.",
-            )
-        argv, effective_cwd, effective_root = _build_allowlisted_argv(
-            ctx,
-            tool,
-            args,
-            cwd_resolved,
-            base_root=base_root,
-            root_prefix=root_prefix,
-            effective_profile=eff_profile,
-        )
-        rel_eff = _format_display_rel(ctx, effective_cwd)
-
+        cwd_raw = str(body.get("cwd", "."))
         caller = get_caller_identity(request)
-        env_exec = _safe_subprocess_env(
-            ctx,
-            for_internal_tool=tool in ("session_sync", "wt"),
-            base_root=effective_root,
-            caller_author=caller.author,
-        )
-        repo_merge = extract_wt_merge_repo_from_argv(argv) if tool == "wt" else None
+
+        def _prep_exec() -> tuple[list[str], Any, str, dict[str, str], Any] | None:
+            cwd_res, _rel_c, b_root, r_pref = resolve_workspace_path_with_root(
+                ctx, cwd_raw, must_exist=True
+            )
+            if not cwd_res.is_dir():
+                return None
+            if not is_ro_call and r_pref and _get_mount_mode(ctx, r_pref) == "ro":
+                raise GatewayPermissionError(
+                    f"Mount {r_pref} is read-only (:ro); mutating tool '{tool}' is blocked there",
+                    hint=f"Switch {r_pref} to Read-Write (:rw) in /ui -> Workspace to run '{tool}' inside it.",
+                )
+            cmd_argv, eff_cwd, eff_root = _build_allowlisted_argv(
+                ctx,
+                tool,
+                args,
+                cwd_res,
+                base_root=b_root,
+                root_prefix=r_pref,
+                effective_profile=eff_profile,
+            )
+            rel_e = _format_display_rel(ctx, eff_cwd)
+            env_e = _safe_subprocess_env(
+                ctx,
+                for_internal_tool=tool in ("session_sync", "wt"),
+                base_root=eff_root,
+                caller_author=caller.author,
+            )
+            r_merge = extract_wt_merge_repo_from_argv(cmd_argv) if tool == "wt" else None
+            return cmd_argv, eff_cwd, rel_e, env_e, r_merge
+
+        prep_ex = await asyncio.to_thread(_prep_exec)
+        if prep_ex is None:
+            return _error_json(ctx, 400, "cwd is not a directory")
+        argv, effective_cwd, rel_eff, env_exec, repo_merge = prep_ex
 
         def _run_exec_sync() -> tuple[int, bytes, bytes]:
             if repo_merge is not None:
@@ -333,75 +435,93 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
         async with _acquire_sync_semaphore(ctx, request):
             rc, out_b, err_b = await asyncio.to_thread(_run_exec_sync)
         elapsed = round(time.monotonic() - t0, 2)
-        out_s, tr1 = _format_proc_output(ctx, out_b)
-        if tool == "rg" and out_s:
-            out_s = filter_rg_sensitive_output(ctx, effective_cwd, out_s)
-        err_s, tr2 = _format_proc_output(ctx, err_b)
-        _EXEMPT_GIT_SUBS = frozenset({"diff", "show", "log", "blame", "grep", "status", "ls-files"})
-        _git_sub = ""
-        if tool == "git":
-            i_g = 0
-            while i_g < len(args):
-                tok_g = str(args[i_g]).strip()
-                if tok_g in ("-C", "-c") and i_g + 1 < len(args):
-                    i_g += 2
-                    continue
-                if tok_g.startswith("-"):
-                    i_g += 1
-                    continue
-                _git_sub = tok_g.lower()
-                break
-        exempt_exec = (tool == "rg") or (tool == "git" and _git_sub in _EXEMPT_GIT_SUBS)
         explicit_compact = "compact" in body and body.get("compact") is not None
-        raw_total_chars = len(out_s) + len(err_s)
-        auto_compacted = False
-        if explicit_compact:
-            compact_flag = _parse_bool_flag(body.get("compact"), False)
-        elif (not exempt_exec) and ctx.runtime.is_auto_compact_enabled() and raw_total_chars > 8000:
-            compact_flag = True
-            auto_compacted = True
-        else:
-            compact_flag = False
-        exec_resp: dict[str, Any] = {
-            "ok": rc == 0,
-            "tool": tool,
-            "cwd": rel_eff,
-            "exit_code": rc,
-            "elapsed_sec": elapsed,
-            "truncated": bool(tr1 or tr2),
-            "stdout": out_s,
-            "stderr": err_s,
-        }
-        if compact_flag:
-            default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
-            max_c = max(300, min(16000, int(body.get("max_compact_chars", default_mc) or default_mc)))
-            comp = _compact_command_output(out_s, err_s, tool=tool, exit_code=rc, max_chars=max_c)
-            summary_text = comp["summary"]
-            if auto_compacted and comp["compacted"]:
-                summary_text = (
-                    f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
-                    "rerun with compact=false for full output]"
+        explicit_compact_val = _parse_bool_flag(body.get("compact"), False) if explicit_compact else False
+        raw_max_compact_chars = body.get("max_compact_chars")
+
+        def _postprocess_exec() -> tuple[dict[str, Any], list[str]]:
+            out_s, tr1 = _format_proc_output(ctx, out_b)
+            if tool == "rg" and out_s:
+                out_s = filter_rg_sensitive_output(ctx, effective_cwd, out_s)
+            err_s, tr2 = _format_proc_output(ctx, err_b)
+            _EXEMPT_GIT_SUBS = frozenset({"diff", "show", "log", "blame", "grep", "status", "ls-files"})
+            _git_sub = ""
+            if tool == "git":
+                i_g = 0
+                while i_g < len(args):
+                    tok_g = str(args[i_g]).strip()
+                    if tok_g in ("-C", "-c") and i_g + 1 < len(args):
+                        i_g += 2
+                        continue
+                    if tok_g.startswith("-"):
+                        i_g += 1
+                        continue
+                    _git_sub = tok_g.lower()
+                    break
+            exempt_exec = (tool == "rg") or (tool == "git" and _git_sub in _EXEMPT_GIT_SUBS)
+            raw_total_chars = len(out_s) + len(err_s)
+            auto_compacted = False
+            if explicit_compact:
+                compact_flag = explicit_compact_val
+            elif (
+                (not exempt_exec)
+                and ctx.runtime.is_auto_compact_enabled()
+                and raw_total_chars > _AUTO_COMPACT_THRESHOLD_CHARS
+            ):
+                compact_flag = True
+                auto_compacted = True
+            else:
+                compact_flag = False
+            resp_local: dict[str, Any] = {
+                "ok": rc == 0,
+                "tool": tool,
+                "cwd": rel_eff,
+                "exit_code": rc,
+                "elapsed_sec": elapsed,
+                "truncated": bool(tr1 or tr2),
+                "stdout": out_s,
+                "stderr": err_s,
+            }
+            if compact_flag:
+                default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
+                max_c = max(300, min(16000, int(raw_max_compact_chars or default_mc)))
+                comp = _compact_command_output(out_s, err_s, tool=tool, exit_code=rc, max_chars=max_c)
+                summary_text = comp["summary"]
+                if auto_compacted and comp["compacted"]:
+                    summary_text = (
+                        f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
+                        "rerun with compact=false for full output]"
+                    )
+                resp_local["stdout"] = summary_text
+                resp_local["stderr"] = _preserved_compact_stderr(
+                    out_s, err_s, exit_code=rc, max_chars=max_c
                 )
-            exec_resp["stdout"] = summary_text
-            exec_resp["stderr"] = ""
-            exec_resp["compacted"] = comp["compacted"]
-            exec_resp["framework"] = comp["framework"]
-            exec_resp["saved_pct"] = comp["saved_pct"]
-            exec_resp["original_chars"] = comp["original_chars"]
-            if auto_compacted:
-                exec_resp["auto_compacted"] = True
+                resp_local["compacted"] = comp["compacted"]
+                resp_local["framework"] = comp["framework"]
+                resp_local["saved_pct"] = comp["saved_pct"]
+                resp_local["original_chars"] = comp["original_chars"]
+                if auto_compacted:
+                    resp_local["auto_compacted"] = True
+            if rc != 0:
+                fail_hint = verify_and_compact.infer_exec_failure_hint(tool, rc, out_s, err_s)
+                if fail_hint:
+                    resp_local["hint"] = fail_hint
+            sanitized_a = _sanitize_args_for_audit(ctx, args)
+            return resp_local, sanitized_a
+
+        exec_resp, sanitized_args = await asyncio.to_thread(_postprocess_exec)
         audit_event(
             ctx,
             ip,
             "POST",
             "/v1/exec",
             200,
-            {"tool": tool, "cwd": rel_eff, "args": _sanitize_args_for_audit(ctx, args), "rc": rc, "elapsed_s": elapsed},
+            {"tool": tool, "cwd": rel_eff, "args": sanitized_args, "rc": rc, "elapsed_s": elapsed},
         )
         if tool in ("pytest", "python_check", "go_test", "cargo_check", "npm_test", "bun_test", "wt") or (
-            tool == "git" and not _is_tool_call_readonly(tool, args)
+            tool == "git" and not is_ro_call
         ):
-            _record_auto_activity(
+            await _record_auto_activity_async(
                 ctx,
                 caller,
                 "wt" if tool == "wt" else "exec",
@@ -425,11 +545,13 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
     except PermissionError as e:
         audit_event(ctx, ip, "POST", "/v1/exec", 403, {"error": str(e)})
         return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Check GET /v1/spec for allowed tools and flags."))
+    except RuntimeError as e:
+        return _error_json(ctx, 400, str(e), hint=_missing_exec_runtime_hint(str(e)))
     except Exception as e:
         return _error_json(ctx, 400, str(e))
 
 
-async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONResponse:
+async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
     ok, err = await _check_auth_async(ctx, request)
     if not ok:
         assert err is not None
@@ -544,6 +666,8 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
         if wait_sec > 0.0:
             disc_req = request.scope.get("_orig_request") or request
             await _wait_for_job_done(ctx, job_id, wait_sec, disc_req)
+            if await _is_client_disconnected(disc_req):
+                return Response(status_code=499)
             row = await asyncio.to_thread(_db_exec, ctx, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
             if row:
                 raw_jargs = json.loads(row.pop("args_json", "[]"))
@@ -578,6 +702,16 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                     row["framework"] = comp["framework"]
                     row["saved_pct"] = comp["saved_pct"]
                     row["original_chars"] = comp["original_chars"]
+                j_rc = row.get("exit_code")
+                if done and isinstance(j_rc, int) and j_rc != 0:
+                    fail_hint = verify_and_compact.infer_exec_failure_hint(
+                        str(row.get("tool") or tool),
+                        j_rc,
+                        out_s_val,
+                        err_s_val,
+                    )
+                    if fail_hint:
+                        row["hint"] = fail_hint
                 resp_payload: dict[str, Any] = {
                     "ok": True,
                     "job_id": job_id,
@@ -587,6 +721,8 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                 }
                 if not done:
                     resp_payload["hint"] = next_hint
+                elif row.get("hint"):
+                    resp_payload["hint"] = row["hint"]
                 return JSONResponse(resp_payload, status_code=200 if done else 202)
         return JSONResponse(
             {"ok": True, "job_id": job_id, "status": "queued", "poll_url": f"/jobs/{job_id}", "hint": next_hint},
@@ -597,6 +733,8 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
     except PermissionError as e:
         audit_event(ctx, ip, "POST", "/jobs", 403, {"error": str(e)})
         return _error_json(ctx, 403, str(e), hint=getattr(e, "hint", "Check GET /v1/spec for allowed tools and flags."))
+    except RuntimeError as e:
+        return _error_json(ctx, 400, str(e), hint=_missing_exec_runtime_hint(str(e)))
     except Exception as e:
         return _error_json(ctx, 400, str(e))
 
@@ -625,7 +763,7 @@ async def handle_jobs_list(ctx: GatewayContext, request: Request) -> JSONRespons
     return JSONResponse({"ok": True, "count": len(merged), "jobs": merged})
 
 
-async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse:
+async def handle_jobs_get(ctx: GatewayContext, request: Request) -> Response:
     ok, err = await _check_auth_async(ctx, request)
     if not ok:
         assert err is not None
@@ -668,6 +806,8 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse
             wait_sec=wait_sec,
             disconnect_check=disc_req.is_disconnected,
         )
+        if wait_sec > 0.0 and await _is_client_disconnected(disc_req):
+            return Response(status_code=499)
         if hub_row is None:
             return _error_json(ctx, 404, f"Unknown job_id: {job_id}")
         full_stdout = hub_row.get("stdout") if isinstance(hub_row.get("stdout"), str) else ""
@@ -695,6 +835,8 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse
     if wait_sec > 0.0 and row["status"] in ("queued", "running"):
         disc_req = request.scope.get("_orig_request") or request
         await _wait_for_job_done(ctx, job_id, wait_sec, disc_req)
+        if await _is_client_disconnected(disc_req):
+            return Response(status_code=499)
         row = await asyncio.to_thread(_db_exec, ctx, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
         if not row:
             return _error_json(ctx, 404, f"Unknown job_id: {job_id}")
@@ -772,7 +914,20 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse
         row["framework"] = comp["framework"]
         row["saved_pct"] = comp["saved_pct"]
         row["original_chars"] = comp["original_chars"]
-    return JSONResponse({"ok": True, "job": row})
+    j_rc = row.get("exit_code")
+    if row["status"] not in ("queued", "running") and isinstance(j_rc, int) and j_rc != 0:
+        fail_hint = verify_and_compact.infer_exec_failure_hint(
+            str(row.get("tool") or ""),
+            j_rc,
+            full_stdout,
+            full_stderr,
+        )
+        if fail_hint:
+            row["hint"] = fail_hint
+    resp_get: dict[str, Any] = {"ok": True, "job": row}
+    if row.get("hint"):
+        resp_get["hint"] = row["hint"]
+    return JSONResponse(resp_get)
 
 
 async def handle_jobs_cancel(ctx: GatewayContext, request: Request) -> JSONResponse:

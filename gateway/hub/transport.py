@@ -22,7 +22,7 @@ MAX_TOOLS_LIST_PAGES = 10
 MIN_SECRET_REDACT_LEN = 8
 
 DEFAULT_CALL_TIMEOUT_SEC = 300.0
-DEFAULT_SYNC_GRACE_SEC = 40.0
+DEFAULT_SYNC_GRACE_SEC = 25.0
 MAX_HUB_CALL_TIMEOUT_SEC = 600.0
 DEFAULT_PROBE_TIMEOUT_SEC = 30.0
 DEFAULT_INIT_TIMEOUT_SEC = 20.0
@@ -93,6 +93,7 @@ class _ServerRuntime:
     generation: int = 0
     crash_recorded_gen: int = 0
     config_fp: str = ""
+    launch_fp: str = ""
     server_info: dict[str, Any] = field(default_factory=dict)
     protocol_version: str = ""
 

@@ -22,6 +22,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -31,6 +32,7 @@ from typing import Any, Callable
 _SAFE_CP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_IO_REPARSE_TAG_SURROGATE_MASK = 0x20000000
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 _MAX_PATTERN_LEN = 256
@@ -98,28 +100,21 @@ def _resolve_backup_file(cp_dir: Path, backup_rel: str) -> Path:
     return bf_res
 
 
+def is_stat_link_or_junction(st: os.stat_result) -> bool:
+    """Return True if stat_result represents a symlink, NTFS junction, or WSL/LX surrogate reparse point."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        return bool((getattr(st, "st_reparse_tag", 0) or 0) & _IO_REPARSE_TAG_SURROGATE_MASK)
+    return False
+
+
 def _is_link_or_junction(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
+        st = os.lstat(path)
     except OSError:
-        pass
-    is_junc = getattr(path, "is_junction", None)
-    if callable(is_junc):
-        try:
-            if is_junc():
-                return True
-        except OSError:
-            pass
-    if os.name == "nt":
-        try:
-            st = os.lstat(path)
-            tag = getattr(st, "st_reparse_tag", 0)
-            if tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT):
-                return True
-        except OSError:
-            pass
-    return False
+        return False
+    return is_stat_link_or_junction(st)
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, private_posix: bool = False) -> None:
@@ -187,6 +182,8 @@ class CheckpointStore:
         self._sensitive_filter = sensitive_filter
         self._lock = threading.Lock()
         self._meta_index: dict[str, tuple[float, int]] | None = None
+        # Per-entry summary cache keyed by cp_id -> ((st_mtime_ns, st_size, st_ino), summary_dict)
+        self._summary_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
         self.root_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             try:
@@ -274,6 +271,7 @@ class CheckpointStore:
             shutil.rmtree(path, ignore_errors=True)
             if self._meta_index is not None:
                 self._meta_index.pop(cid, None)
+            self._summary_cache.pop(cid, None)
             total_bytes -= sz
             remaining.pop(idx)
 
@@ -396,16 +394,28 @@ class CheckpointStore:
                         norm = os.path.normcase(str(abs_p))
                         if norm not in seen_paths:
                             seen_paths.add(norm)
-                            entries.append(
-                                {
-                                    "abs_path": str(abs_p),
-                                    "display_path": disp,
-                                    "kind": "created",
-                                    "backup_rel": "",
-                                    "size": 0,
-                                    "truncated": False,
-                                }
-                            )
+                            created_dirs: list[str] = []
+                            cur_dir = abs_p.parent
+                            while cur_dir != cur_dir.parent:
+                                if os.path.lexists(cur_dir):
+                                    break
+                                if eff_sensitive is not None and eff_sensitive(cur_dir):
+                                    break
+                                if self._path_validator is not None and not self._path_validator(cur_dir):
+                                    break
+                                created_dirs.append(str(cur_dir))
+                                cur_dir = cur_dir.parent
+                            created_entry: dict[str, Any] = {
+                                "abs_path": str(abs_p),
+                                "display_path": disp,
+                                "kind": "created",
+                                "backup_rel": "",
+                                "size": 0,
+                                "truncated": False,
+                            }
+                            if created_dirs:
+                                created_entry["created_dirs"] = created_dirs
+                            entries.append(created_entry)
                     elif pre_b is not None or abs_p.is_file():
                         _snapshot_regular_file(abs_p, disp, "modified", pre_b)
                     elif abs_p.is_dir():
@@ -470,34 +480,74 @@ class CheckpointStore:
                     "files": entries,
                     "display_paths": [e["display_path"] for e in entries[:50]],
                 }
+                meta_p = cp_dir / "meta.json"
                 _atomic_write_bytes(
-                    cp_dir / "meta.json",
+                    meta_p,
                     json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
                     private_posix=True,
                 )
                 if self._meta_index is not None:
                     self._meta_index[cp_id] = (created_at, total_bytes)
+                summary = self._summarize(meta)
+                try:
+                    mst = os.stat(meta_p)
+                    self._summary_cache[cp_id] = ((mst.st_mtime_ns, mst.st_size, mst.st_ino), summary)
+                except OSError:
+                    self._summary_cache.pop(cp_id, None)
                 self._prune_locked(keep_id=cp_id)
-                return self._summarize(meta)
+                return {**summary, "files": list(summary["files"])}
             except Exception:
                 shutil.rmtree(cp_dir, ignore_errors=True)
                 raise
 
     def list_checkpoints(self, limit: int = 30) -> list[dict[str, Any]]:
-        """List newest checkpoints first (summary metadata only)."""
+        """List newest checkpoints first (summary metadata only) via os.scandir + mtime_ns stat cache."""
         cap = max(1, min(200, int(limit)))
         with self._lock:
             if not self.root_dir.is_dir():
+                self._summary_cache.clear()
                 return []
-            metas: list[dict[str, Any]] = []
-            for child in self.root_dir.iterdir():
-                if not child.is_dir():
-                    continue
-                meta = self._read_meta(child)
-                if meta is not None:
-                    metas.append(meta)
-            metas.sort(key=lambda m: (float(m.get("created_at", 0.0) or 0.0), str(m.get("id", ""))), reverse=True)
-            return [self._summarize(m) for m in metas[:cap]]
+            summaries: list[dict[str, Any]] = []
+            present: set[str] = set()
+            try:
+                with os.scandir(self.root_dir) as it:
+                    for ent in it:
+                        try:
+                            if not ent.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        cid = ent.name
+                        present.add(cid)
+                        meta_path = os.path.join(ent.path, "meta.json")
+                        try:
+                            mst = os.stat(meta_path)
+                        except OSError:
+                            self._summary_cache.pop(cid, None)
+                            continue
+                        sig = (mst.st_mtime_ns, mst.st_size, mst.st_ino)
+                        cached = self._summary_cache.get(cid)
+                        if cached is not None and cached[0] == sig:
+                            s_cached = cached[1]
+                            summaries.append({**s_cached, "files": list(s_cached["files"])})
+                            continue
+                        meta = self._read_meta(Path(ent.path))
+                        if meta is None:
+                            self._summary_cache.pop(cid, None)
+                            continue
+                        summary = self._summarize(meta)
+                        self._summary_cache[cid] = (sig, summary)
+                        summaries.append({**summary, "files": list(summary["files"])})
+            except OSError:
+                return []
+            stale = [k for k in self._summary_cache if k not in present]
+            for k in stale:
+                self._summary_cache.pop(k, None)
+            summaries.sort(
+                key=lambda s: (float(s.get("created_at", 0.0) or 0.0), str(s.get("id", ""))),
+                reverse=True,
+            )
+            return summaries[:cap]
 
     def diff_checkpoint(
         self,
@@ -671,6 +721,7 @@ class CheckpointStore:
             restored: list[str] = []
             removed: list[str] = []
             skipped: list[str] = []
+            created_dirs_to_prune: list[tuple[Path, Path]] = []
 
             # Pass 2: execute restore
             for entry in entries:
@@ -686,8 +737,19 @@ class CheckpointStore:
                         if target_p.is_file():
                             target_p.unlink()
                             removed.append(disp)
+                            raw_cdirs = entry.get("created_dirs")
+                            if isinstance(raw_cdirs, list):
+                                for raw_d in raw_cdirs:
+                                    if isinstance(raw_d, str) and raw_d:
+                                        created_dirs_to_prune.append((Path(raw_d), target_p))
                         else:
                             skipped.append(disp)
+                    elif not target_p.exists():
+                        raw_cdirs = entry.get("created_dirs")
+                        if isinstance(raw_cdirs, list):
+                            for raw_d in raw_cdirs:
+                                if isinstance(raw_d, str) and raw_d:
+                                    created_dirs_to_prune.append((Path(raw_d), target_p))
                     continue
 
                 if kind == "deleted_dir":
@@ -706,12 +768,47 @@ class CheckpointStore:
                 _atomic_write_bytes(target_p, raw, private_posix=False)
                 restored.append(disp)
 
+            # Prune newly created empty ancestor directories strictly bottom-up via os.rmdir (never rmtree).
+            if created_dirs_to_prune:
+                valid_dirs: dict[str, Path] = {}
+                for cand_d, owner_target in created_dirs_to_prune:
+                    try:
+                        owner_anc = {
+                            os.path.normcase(os.path.normpath(str(anc)))
+                            for anc in owner_target.parents
+                        }
+                        d_norm = os.path.normcase(os.path.normpath(str(cand_d)))
+                        if d_norm not in owner_anc:
+                            continue
+                        if validator is not None and not validator(cand_d):
+                            continue
+                        if d_norm not in valid_dirs:
+                            valid_dirs[d_norm] = cand_d
+                    except OSError:
+                        continue
+                for cand_d in sorted(valid_dirs.values(), key=lambda p: len(p.parts), reverse=True):
+                    try:
+                        if not os.path.lexists(cand_d) or _is_link_or_junction(cand_d):
+                            continue
+                        if _has_link_or_junction_ancestor(cand_d):
+                            continue
+                        if cand_d.is_dir():
+                            os.rmdir(cand_d)
+                    except OSError:
+                        pass
+
             meta["restored_at"] = time.time()
+            meta_p = cp_dir / "meta.json"
             _atomic_write_bytes(
-                cp_dir / "meta.json",
+                meta_p,
                 json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
                 private_posix=True,
             )
+            try:
+                mst = os.stat(meta_p)
+                self._summary_cache[cp_id] = ((mst.st_mtime_ns, mst.st_size, mst.st_ino), self._summarize(meta))
+            except OSError:
+                self._summary_cache.pop(cp_id, None)
             return {
                 "ok": True,
                 "id": cp_id,
@@ -723,7 +820,10 @@ class CheckpointStore:
 
 
 _PARTIAL_SECRET_TAIL_RE = re.compile(
-    r"(?:gh[pousr]_|sk-[A-Za-z0-9]|AIza|AKIA|xox[baprs]-|tskey-|pypi-|Bearer\s+\S|(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY)\s*[=:])",
+    r"(?:gh[pousr]_|github_pat_|sk-[A-Za-z0-9]|[sr]k_(?:live|test)_|AIza|AKIA|ASIA|xox[baprs]-|"
+    r"lagk_|tskey-|hf_|glpat-|gsk_|whsec_|pypi-|npm_|eyJ|-----BEGIN|__Secure-|"
+    r"\b(?:Bearer|Basic)(?:\s+|$)|(?:Set-)?Cookie(?:\\?[\"'])?\s*[:=]|"
+    r"(?:x-api-key|TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY)(?:\\?[\"'])?\s*[=:])",
     re.IGNORECASE,
 )
 

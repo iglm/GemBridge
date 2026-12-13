@@ -28,6 +28,7 @@ from ..file_ops import (
     _spec_collect_ports,
     _spec_collect_runtime,
     _spec_collect_tree,
+    collect_entry_docs_excerpt,
 )
 from ..project_identity import (
     collect_entry_docs_metadata,
@@ -118,14 +119,15 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = tuple(snap.get("disabled_toolsets") or ())
-    active_search_engine = "python" if (ctx.search_engine_pref == "python" or not _call_find_rg_exec(ctx)) else "rg"
+    has_rg = False if ctx.search_engine_pref == "python" else bool(await asyncio.to_thread(_call_find_rg_exec, ctx))
+    active_search_engine = "rg" if has_rg else "python"
     endpoints: dict[str, str] = {
         "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
-        "GET /v1/spec": "Authenticated API specification & limits (optional ?include=tree,git,runtime,ports,hub,memory&path=...&project=...)",
+        "GET /v1/spec": "Authenticated API specification & limits (optional ?include=tree,git,runtime,ports,hub,memory,docs&path=...&project=...)",
         "GET /v1/files/list": "Query params: path (default '.' or '@mount/...'), depth (1..4)",
         "POST /v1/files/glob": "JSON: {pattern, path='.', max_results=200} -> fast recursive filename/path glob",
         "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50, output_mode='content', context_lines=0, case_sensitive=true}",
-        "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline', ...}], max_total_chars=60000} -> 1..8 concurrent queries in 1 roundtrip",
+        "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline'|'list'|'read'|'git', ...}], max_total_chars=60000} -> 1..8 concurrent read-only queries in 1 roundtrip",
         "POST /v1/files/outline": "JSON: {path, max_symbols=200} -> zero-dep AST/regex code symbol & heading outline",
         "POST /v1/files/read": f"JSON: {{path, start_line=1, end_line=350, line_numbers=false}} -> returns has_more & next_start_line (up to {ctx.max_read_lines} lines)",
         "POST /v1/files/read_batch": f"JSON: {{items:[{{path, start_line=1, end_line=200, line_numbers?}}], line_numbers=false}} -> read up to 10 slices / {ctx.max_batch_read_total_lines} total lines",
@@ -257,9 +259,15 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     ws = snap["workspace_root"]
     path_raw = (request.query_params.get("path") or "").strip()
     if path_raw:
-        try:
-            target_dir, target_rel, target_base_root, target_root_prefix = resolve_workspace_path_with_root(
+        def _resolve_spec_path() -> tuple[Any, str, Any, str, bool]:
+            t_dir, t_rel, t_base, t_pref = resolve_workspace_path_with_root(
                 ctx, path_raw, must_exist=True, reject_links=True
+            )
+            return t_dir, t_rel, t_base, t_pref, t_dir.is_dir()
+
+        try:
+            target_dir, target_rel, target_base_root, target_root_prefix, is_dir_ok = await asyncio.to_thread(
+                _resolve_spec_path
             )
         except PermissionError as e:
             return _error_json(
@@ -269,7 +277,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
             return _error_json(ctx, 404, str(e))
         except Exception as e:
             return _error_json(ctx, 400, str(e))
-        if not target_dir.is_dir():
+        if not is_dir_ok:
             return _error_json(ctx, 400, "Target path is not a directory")
         spec_payload["scoped_path"] = target_rel
     else:
@@ -308,7 +316,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     include_raw = (request.query_params.get("include") or "").strip()
     if include_raw:
         requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
-        valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory")
+        valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory", "docs")
         wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
         try:
             tree_max = max(10, min(120, int(request.query_params.get("tree_max_entries", "60"))))
@@ -350,6 +358,11 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
                         return {"ok": True, "enabled": False, "collab": collab_sum}
 
                     data = await asyncio.wait_for(asyncio.to_thread(_collect_memory_sec), timeout=2.5)
+                elif sec_name == "docs":
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(collect_entry_docs_excerpt, ctx, entry_docs, 2500),
+                        timeout=2.5,
+                    )
                 else:
                     return sec_name, {"ok": False, "error": f"Unknown section: {sec_name}"}
                 return sec_name, data
@@ -746,10 +759,14 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
     path_raw = (qp.get("path") or "").strip()
     resume_target_rel = ""
     if path_raw:
-        try:
-            r_dir, resume_target_rel, _rb, _rp = resolve_workspace_path_with_root(
+        def _resolve_resume_path() -> tuple[str, bool]:
+            r_dir, r_rel, _rb, _rp = resolve_workspace_path_with_root(
                 ctx, path_raw, must_exist=True, reject_links=True
             )
+            return r_rel, r_dir.is_dir()
+
+        try:
+            resume_target_rel, is_dir_r = await asyncio.to_thread(_resolve_resume_path)
         except PermissionError as e:
             return _error_json(
                 ctx, 403, str(e), hint=getattr(e, "hint", "Check path stays inside WORKSPACE_ROOT.")
@@ -758,7 +775,7 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
             return _error_json(ctx, 404, str(e))
         except Exception as e:
             return _error_json(ctx, 400, str(e))
-        if not r_dir.is_dir():
+        if not is_dir_r:
             return _error_json(ctx, 400, "Target path is not a directory")
     try:
         stale_after_sec = _parse_stale_after_sec_param(qp)

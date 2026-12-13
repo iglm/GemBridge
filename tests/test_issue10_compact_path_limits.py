@@ -476,6 +476,7 @@ class TestIssue10CompactPathLimits(unittest.TestCase):
                     "TASK_GATEWAY_SECURITY_PROFILE": "power",
                     "TASK_GATEWAY_MAX_READ_LINES": "1200",
                     "TASK_GATEWAY_MAX_OUTPUT_CHARS": "60000",
+                    "TASK_GATEWAY_AUTO_COMPACT": "0",
                 },
             )
             app_lo = task_gateway.create_app(

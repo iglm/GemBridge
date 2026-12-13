@@ -18,19 +18,19 @@ if TYPE_CHECKING:
 MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "workspace_spec",
-        "description": "Return workspace root, OS/shell dialect, search engine, tools, and limits; pass include for 1-shot orientation.",
+        "description": "Return workspace root, shell dialect, search engine, tools, limits; pass include for 1-shot orientation.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include": {
                     "type": "array",
-                    "maxItems": 6,
-                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory"]},
-                    "description": "Concurrent sections: tree, git, runtime, ports, hub, memory.",
+                    "maxItems": 7,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "docs"]},
+                    "description": "Sections: tree, git, runtime, ports, hub, memory, docs.",
                 },
                 "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
-                "path": {"type": "string", "description": "Optional subdir or @mount to scope tree/git/memory."},
-                "project": {"type": "string", "description": "Scope name for memory section."},
+                "path": {"type": "string", "description": "Subdir or @mount to scope tree/git/memory."},
+                "project": {"type": "string", "description": "Scope for memory section."},
             },
             "additionalProperties": False,
         },
@@ -38,7 +38,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_list",
-        "description": "List files and directories inside workspace or @mount (skips git internals, secrets, caches, build dirs).",
+        "description": "List files and dirs in workspace or @mount (skips .git, secrets, caches, build dirs).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -51,11 +51,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_glob",
-        "description": "Recursively match workspace or @mount paths by glob pattern while skipping git internals, secrets, and build dirs.",
+        "description": "Match workspace or @mount paths by glob (skips .git, secrets, build dirs).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Glob e.g. '**/*.py' or 'src/**/*.{ts,tsx}'."},
+                "pattern": {"type": "string", "description": "e.g. '**/*.py' or 'src/**/*.{ts,tsx}'."},
                 "path": {"type": "string", "default": "."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
             },
@@ -66,11 +66,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search",
-        "description": "Search workspace text files by regex (rg or Python fallback); prefer files_search_batch for multiple queries.",
+        "description": "Search workspace files by regex (rg/Python); prefer files_search_batch for multiple queries.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Regex pattern."},
+                "pattern": {"type": "string", "description": "Regex."},
                 "path": {"type": "string", "default": "."},
                 "glob": {"type": "string", "default": ""},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
@@ -85,7 +85,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search_batch",
-        "description": "Run 1 to 8 concurrent workspace search, glob, or outline queries in one MCP roundtrip with shared budget.",
+        "description": "Run 1-8 concurrent read ops (search, glob, outline, list, read, git) in one MCP roundtrip with shared budget.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -96,10 +96,17 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "type": {"type": "string", "enum": ["search", "glob", "outline"], "default": "search"},
+                            "type": {"type": "string", "enum": ["search", "glob", "outline", "list", "read", "git"], "default": "search"},
                             "pattern": {"type": "string"},
                             "path": {"type": "string", "default": "."},
                             "glob": {"type": "string", "default": ""},
+                            "depth": {"type": "integer", "minimum": 1, "maximum": 4},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
+                            "symbol": {"type": "string"},
+                            "known_etag": {"type": "string"},
+                            "line_numbers": {"type": "boolean"},
+                            "args": {"type": "array", "items": {"type": "string"}},
                             "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
                             "max_symbols": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
                             "case_sensitive": {"type": "boolean"},
@@ -114,11 +121,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["queries"],
             "additionalProperties": False,
         },
-        "annotations": {"title": "Batch Search/Glob/Outline", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "annotations": {"title": "Batch Read/Search/Git", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "files_outline",
-        "description": "Extract classes, functions, methods, headings, or keys with exact line numbers before reading large files.",
+        "description": "Extract classes, functions, headings, or keys with line numbers before reading large files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -132,16 +139,16 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read",
-        "description": "Read a text line slice or exact symbol inside workspace or @mount (up to 800 lines/call; paginated, lossless, redacted).",
+        "description": "Read text line slice or symbol in workspace/@mount (<=800 lines/call; paginated, lossless, redacted).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "symbol": {"type": "string", "description": "Optional class/function/heading name."},
+                "symbol": {"type": "string", "description": "Class/function/heading name."},
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1},
-                "line_numbers": {"type": "boolean", "default": False, "description": "Prefix lines with 'L<n>: '."},
-                "known_etag": {"type": "string", "description": "Optional ETag from a prior files_read; unchanged slices return a receipt without content."},
+                "line_numbers": {"type": "boolean", "default": False, "description": "Prefix 'L<n>: '."},
+                "known_etag": {"type": "string", "description": "Prior files_read ETag; unchanged returns receipt only."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -150,7 +157,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_batch",
-        "description": "Read up to 10 workspace file slices or symbols in one roundtrip (2000 lines total budget, lossless, secret-redacted).",
+        "description": "Read up to 10 workspace file slices or symbols in 1 RTT (2000 lines budget, lossless, redacted).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -180,14 +187,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_image",
-        "description": "Read a workspace or @mount image (PNG/JPEG/WebP/GIF, <=4 MiB) as MCP image content plus dimensions; supports ocr=true and /ui vision fallback.",
+        "description": "Read workspace/@mount image (PNG/JPEG/WebP/GIF, <=4 MiB) with dims; supports ocr=true and /ui vision.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "question": {"type": "string", "description": "Question for configured vision fallback."},
-                "describe": {"type": "boolean", "description": "Force/skip configured vision fallback."},
-                "ocr": {"type": "boolean", "default": False, "description": "Run local offline OS OCR (zero API key)."},
+                "question": {"type": "string", "description": "Vision fallback question."},
+                "describe": {"type": "boolean", "description": "Force/skip vision fallback."},
+                "ocr": {"type": "boolean", "default": False, "description": "Local offline OS OCR."},
+                "ocr_lang": {"type": "string", "description": "OCR BCP-47 lang (en-US)."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -196,11 +204,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_patch",
-        "description": "Apply exact surgical edits to one file (path+edits) or atomically across up to 20 files (files), with optional inline verify and rollback_on_fail.",
+        "description": "Apply surgical edits or create_if_missing on 1 or <=20 files atomically, with inline verify and rollback_on_fail.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Single-file relative or '@mount/...' path."},
+                "path": {"type": "string", "description": "Relative or '@mount/...' path."},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
@@ -215,11 +223,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "additionalProperties": False,
                     },
                 },
+                "create_if_missing": {"type": "boolean"},
+                "content": {"type": "string"},
                 "files": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 20,
-                    "description": "Multi-file atomic batch (up to 20 files).",
+                    "description": "Atomic batch (<=20 files).",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -238,15 +248,17 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                     "additionalProperties": False,
                                 },
                             },
+                            "create_if_missing": {"type": "boolean"},
+                            "content": {"type": "string"},
                         },
-                        "required": ["path", "edits"],
+                        "required": ["path"],
                         "additionalProperties": False,
                     },
                 },
-                "verify": {"description": "Post-patch check: command string (e.g. 'pytest -q') or {tool, args, cwd}."},
+                "verify": {"description": "Post-patch check: cmd string, {tool,args,cwd}, or 1-3 check array."},
                 "verify_cwd": {"type": "string", "default": "."},
                 "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-                "rollback_on_fail": {"type": "boolean", "default": False, "description": "Auto-restore pre-patch checkpoint if verify fails."},
+                "rollback_on_fail": {"type": "boolean", "default": False, "description": "Restore checkpoint if verify fails."},
                 "compact": {"type": "boolean", "default": True},
                 "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
@@ -256,7 +268,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_write",
-        "description": "Create or overwrite a UTF-8 text file inside workspace (<=2 MiB; set overwrite=true). Prefer files_patch for edits; avoid >2 parallel large writes.",
+        "description": "Create or overwrite UTF-8 workspace file (<=2 MiB; overwrite=true); prefer files_patch; avoid >2 parallel large writes.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -271,7 +283,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_move",
-        "description": "Move or rename a file or directory inside workspace (jailed src/dst; refuses overwriting dirs or protected files).",
+        "description": "Move or rename a file or dir inside workspace (jailed; refuses overwriting dirs or protected files).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -286,7 +298,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_delete",
-        "description": "Delete a file, empty dir (allow_empty_dir=true), or directory tree (recursive=true, auto-checkpointed) inside workspace.",
+        "description": "Delete workspace file, empty dir (allow_empty_dir=true), or tree (recursive=true, checkpointed).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -319,7 +331,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "exec_tool",
-        "description": "Run a short allowlisted tool (<=30s): git (guarded push in Power mode), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt; use job_submit for >15s.",
+        "description": "Run allowlisted tool (<=30s): git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt; use job_submit >15s.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -330,7 +342,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-                "compact": {"type": "boolean", "default": False, "description": "Compact verbose test/build output."},
+                "compact": {"type": "boolean", "default": False, "description": "Compact verbose output."},
                 "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["tool"],
@@ -340,7 +352,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit a long-running allowlisted command asynchronously (<=600s); pass wait_sec=25 (0..25) to long-poll instead of sleeping.",
+        "description": "Submit async allowlisted command (<=600s); pass wait_sec=15..25 to long-poll instead of sleeping.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -362,7 +374,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live status and redacted output of an async job (wait_sec up to 25 with SSE, clamped to 15 on non-streaming POST /mcp); supports offset deltas and compact=true.",
+        "description": "Poll live status and redacted output of an async job (wait_sec<=25 SSE / <=15 POST); supports offsets and compact.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -506,14 +518,14 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
     "name": "shell_exec",
-    "description": "Run a short workspace-jailed shell command (<=30s, Power mode only, sanitized env & redacted output); use job_submit(tool='shell') for >15s.",
+    "description": "Run short workspace-jailed shell command (<=30s, Power mode, redacted); use job_submit(tool='shell') >15s.",
     "inputSchema": {
         "type": "object",
         "properties": {
             "command": {"type": "string"},
             "cwd": {"type": "string", "default": "."},
             "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-            "compact": {"type": "boolean", "default": False, "description": "Post-redaction output compaction (default false is lossless)."},
+            "compact": {"type": "boolean", "default": False, "description": "Compact output post-redaction."},
             "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
         },
         "required": ["command"],
@@ -1104,13 +1116,13 @@ def build_effective_tool_defs(
         tname = td.get("name")
         if tname == "files_read":
             td["description"] = (
-                f"Read a text line slice or exact symbol inside workspace or @mount (up to {eff_max_read_lines} lines/call; "
+                f"Read text line slice or symbol in workspace/@mount (<={eff_max_read_lines} lines/call; "
                 "paginated, lossless, redacted)."
             )
         elif tname == "files_read_batch":
             td["description"] = (
-                f"Read up to 10 workspace file slices or symbols in one roundtrip ({eff_max_batch_lines} lines total budget, "
-                "lossless, secret-redacted)."
+                f"Read up to 10 workspace file slices or symbols in 1 RTT ({eff_max_batch_lines} lines budget, "
+                "lossless, redacted)."
             )
         elif tname == "job_status":
             tail_prop = td.get("inputSchema", {}).get("properties", {}).get("tail_chars")

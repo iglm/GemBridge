@@ -900,7 +900,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         port=port,
                     )
                     self.assertEqual(st_mc, 200)
-                    sc = (mc_res.get("result") or {}).get("structuredContent") or {}
+                    mc_result = mc_res.get("result") or {}
+                    sc = mc_result.get("structuredContent") or json.loads(mc_result["content"][0]["text"])
                     self.assertEqual(sc["item"]["author"], "gemini-pro1")
 
                     # Single-grant revoke_grant(fam1) INSTANTLY returns 401 on fam1 while sparing fam2 (200)
@@ -1031,7 +1032,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     )
                     self.assertEqual(st_res, 200)
                     self.assertFalse((res_mcp.get("result") or {}).get("isError"), res_mcp)
-                    bundle = (res_mcp.get("result") or {}).get("structuredContent") or {}
+                    res_mcp_obj = res_mcp.get("result") or {}
+                    bundle = res_mcp_obj.get("structuredContent") or json.loads(res_mcp_obj["content"][0]["text"])
                     self.assertIsNotNone(bundle.get("latest_handoff"))
                     self.assertEqual(bundle["latest_handoff"]["author"], "gemini-pro1")
                     self.assertIn("Step 1 done", bundle["latest_handoff"]["body"])
@@ -1769,7 +1771,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         app, tok_b, "collab_board", {"action": "resume"}, port=port
                     )
                     self.assertEqual(st_res, 200)
-                    sc = (res_rpc.get("result") or {}).get("structuredContent") or {}
+                    rpc_obj = res_rpc.get("result") or {}
+                    sc = rpc_obj.get("structuredContent") or json.loads(rpc_obj["content"][0]["text"])
                     act_list = sc.get("recent_activity") or []
                     self.assertGreaterEqual(len(act_list), 1)
                     self.assertEqual(act_list[-1]["author"], "gemini-pro1")
@@ -1920,8 +1923,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     self.assertIn("delegated to external memory MCP", instr2)
                     self.assertIn("magpie-memory", instr2)
                     self.assertIn("collab_board", instr2)
-                    self.assertNotIn("include=['tree','git','runtime','ports','hub','memory']", instr2)
-                    self.assertIn("include=['tree','git','runtime','ports','hub']", instr2)
+                    self.assertNotIn("include=['tree','git','runtime','hub','memory','docs']", instr2)
+                    self.assertIn("include=['tree','git','runtime','hub','docs']", instr2)
                     self.assertNotIn("when calling memory tools", instr2)
                     self.assertIn("auto-promote to background hub_* jobs", instr2)
 

@@ -37,7 +37,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 try:
@@ -50,11 +50,11 @@ except Exception:
         from . import config as _cfg  # type: ignore[no-redef]
         from .oauth_i18n import render_hub_oauth_callback_html  # type: ignore[no-redef]
     except Exception:
-        _PKG_VERSION = "0.11.3"
+        _PKG_VERSION = "0.12.0"
         _cfg = None  # type: ignore[assignment]
         render_hub_oauth_callback_html = None  # type: ignore[assignment]
 
-UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.3")
+UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.12.0")
 
 _PROXY_HEADERS = (
     "x-forwarded-for",
@@ -99,6 +99,121 @@ _BRACKET_HOST_RE = re.compile(r"^\[([^\]]+)\](?::([0-9]{1,5}))?$")
 _NO_STORE = {"Cache-Control": "no-store"}
 _MAX_UI_JSON_BYTES = 1024 * 1024  # 1 MiB cap for local UI JSON POST bodies
 _ACTIVE_UI_CSRF = ""
+
+UI_SSE_MAX_SUBSCRIBERS = 16
+UI_SSE_QUEUE_MAXSIZE = 8
+UI_SSE_KEEPALIVE_SEC = 15.0
+UI_SSE_DEBOUNCE_SEC = 0.15
+
+
+def _strip_weak_etag(tag: str) -> str:
+    s = tag.strip()
+    if len(s) >= 2 and s[:2] in ("W/", "w/"):
+        s = s[2:].strip()
+    return s
+
+
+def _etag_matches_if_none_match(etag: str, raw_header: str | None) -> bool:
+    """RFC 9110 weak ETag match supporting '*', comma-separated tags, strong '\"...\"', and weak 'W/\"...\"'."""
+    if not raw_header:
+        return False
+    cand_norm = _strip_weak_etag(etag)
+    if not cand_norm:
+        return False
+    for part in raw_header.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok == "*":
+            return True
+        if _strip_weak_etag(tok) == cand_norm:
+            return True
+    return False
+
+
+class UiEventBroadcaster:
+    """Thread-safe bounded SSE notification broadcaster for `/ui` (`GET /_local/api/events`)."""
+
+    def __init__(
+        self,
+        *,
+        max_subscribers: int = UI_SSE_MAX_SUBSCRIBERS,
+        queue_maxsize: int = UI_SSE_QUEUE_MAXSIZE,
+    ) -> None:
+        self.max_subscribers = max(1, int(max_subscribers))
+        self.queue_maxsize = max(1, int(queue_maxsize))
+        self._lock = threading.Lock()
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None]]] = []
+
+    def _prune_closed_locked(self) -> None:
+        if not self._subscribers:
+            return
+        self._subscribers = [(lp, q) for lp, q in self._subscribers if not lp.is_closed()]
+
+    @staticmethod
+    def _push_drop_oldest(q: asyncio.Queue[str | None], item: str | None) -> None:
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+    def _enqueue_on_loop(
+        self,
+        lp: asyncio.AbstractEventLoop,
+        q: asyncio.Queue[str | None],
+        item: str | None,
+    ) -> None:
+        if lp.is_closed():
+            return
+        try:
+            lp.call_soon_threadsafe(self._push_drop_oldest, q, item)
+        except RuntimeError:
+            pass
+
+    def subscribe(self) -> asyncio.Queue[str | None]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=self.queue_maxsize)
+        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None]]] = []
+        with self._lock:
+            self._prune_closed_locked()
+            while len(self._subscribers) >= self.max_subscribers:
+                evicted.append(self._subscribers.pop(0))
+            self._subscribers.append((loop, q))
+        for ev_lp, ev_q in evicted:
+            self._enqueue_on_loop(ev_lp, ev_q, None)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[str | None]) -> None:
+        with self._lock:
+            self._subscribers = [(lp, sub_q) for lp, sub_q in self._subscribers if sub_q is not q]
+
+    def subscriber_count(self) -> int:
+        with self._lock:
+            self._prune_closed_locked()
+            return len(self._subscribers)
+
+    def notify(self, reason: str = "state") -> int:
+        clean_reason = str(reason or "state").strip()[:64] or "state"
+        with self._lock:
+            self._prune_closed_locked()
+            targets = list(self._subscribers)
+        for lp, q in targets:
+            self._enqueue_on_loop(lp, q, clean_reason)
+        return len(targets)
+
+    def close_all(self) -> None:
+        with self._lock:
+            targets = list(self._subscribers)
+            self._subscribers.clear()
+        for lp, q in targets:
+            self._enqueue_on_loop(lp, q, None)
 
 
 def get_active_ui_csrf() -> str:
@@ -802,11 +917,18 @@ def build_local_ui_routes(
     ui_allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
     ui_allowed_hosts: tuple[str, ...] = (),
     guard_out: list[UiAccessGuard] | None = None,
+    ui_events: UiEventBroadcaster | None = None,
+    shutdown_event: asyncio.Event | None = None,
+    sse_keepalive_sec: float = UI_SSE_KEEPALIVE_SEC,
+    sse_debounce_sec: float = UI_SSE_DEBOUNCE_SEC,
 ) -> list[Route]:
     """Build Local Control Center & local/LAN control API routes."""
     global _ACTIVE_UI_CSRF
     ui_csrf = secrets.token_urlsafe(32)
     _ACTIVE_UI_CSRF = ui_csrf
+    broadcaster = ui_events if ui_events is not None else UiEventBroadcaster()
+    keepalive_s = max(0.05, float(sse_keepalive_sec))
+    debounce_s = max(0.0, float(sse_debounce_sec))
     # Eagerly warm asset assembly cache so missing/corrupt assets fail fast at startup.
     _get_assembled_template()
 
@@ -957,7 +1079,124 @@ def build_local_ui_routes(
         if blocked is not None:
             return blocked
         data = await _invoke_cb(get_overview)
-        return JSONResponse(data, headers=_NO_STORE)
+        raw_bytes = json.dumps(
+            data,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:32]}"'
+        if _etag_matches_if_none_match(etag, request.headers.get("if-none-match")):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "no-store"},
+            )
+        return Response(
+            content=raw_bytes,
+            status_code=200,
+            media_type="application/json",
+            headers={"ETag": etag, "Cache-Control": "no-store"},
+        )
+
+    async def handle_events(request: Request) -> Response:
+        blocked, _peer_str, mode = _guard_local(request, require_csrf=False)
+        if blocked is not None:
+            return blocked
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return JSONResponse(
+                {"ok": False, "error": "Cross-site event stream forbidden", "error_code": "csrf_invalid"},
+                status_code=403,
+                headers=_NO_STORE,
+            )
+
+        q = broadcaster.subscribe()
+
+        async def _event_stream():
+            try:
+                yield ": connected\n\n"
+                while True:
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        break
+                    if await request.is_disconnected():
+                        break
+                    if mode == "lan" and ui_guard.get_valid_session(request) is None:
+                        break
+                    get_task = asyncio.create_task(q.get())
+                    wait_tasks: list[asyncio.Task[Any]] = [get_task]
+                    shut_task: asyncio.Task[Any] | None = None
+                    if shutdown_event is not None:
+                        shut_task = asyncio.create_task(shutdown_event.wait())
+                        wait_tasks.append(shut_task)
+                    done: set[asyncio.Task[Any]] = set()
+                    try:
+                        done, pending = await asyncio.wait(
+                            wait_tasks,
+                            timeout=keepalive_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for t in pending:
+                            t.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    except BaseException:
+                        for t in wait_tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*wait_tasks, return_exceptions=True)
+                        raise
+
+                    if shut_task is not None and shut_task in done:
+                        break
+                    if get_task not in done:
+                        if await request.is_disconnected():
+                            break
+                        if mode == "lan" and ui_guard.get_valid_session(request) is None:
+                            break
+                        yield ": ping\n\n"
+                        continue
+
+                    reason = get_task.result()
+                    if reason is None:
+                        break
+
+                    # Coalesce burst mutations (~150ms) into a single SSE refresh event
+                    if debounce_s > 0.0:
+                        deadline = time.monotonic() + debounce_s
+                        while True:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            if shutdown_event is not None and shutdown_event.is_set():
+                                reason = None
+                                break
+                            try:
+                                next_reason = await asyncio.wait_for(q.get(), timeout=rem)
+                            except asyncio.TimeoutError:
+                                break
+                            if next_reason is None:
+                                reason = None
+                                break
+                            reason = next_reason
+                        if reason is None:
+                            break
+
+                    payload = json.dumps({"reason": reason}, separators=(",", ":"))
+                    yield f"event: refresh\ndata: {payload}\n\n"
+            except asyncio.CancelledError:
+                raise
+            finally:
+                broadcaster.unsubscribe(q)
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store, no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def handle_pause(request: Request) -> Response:
         blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
@@ -969,6 +1208,7 @@ def build_local_ui_routes(
         paused = bool((body or {}).get("paused", False))
         cur = await _invoke_cb(set_writes_paused, paused)
         audit_event(peer_str, "POST", "/_local/api/pause", 200, {"writes_paused": bool(cur)})
+        broadcaster.notify("pause")
         return JSONResponse({"ok": True, "writes_paused": bool(cur)}, headers=_NO_STORE)
 
     async def handle_token(request: Request) -> Response:
@@ -1010,7 +1250,10 @@ def build_local_ui_routes(
         except (TypeError, ValueError):
             accepts_peer = False
         res = await (_invoke_cb(cancel_job, jid, peer_str) if accepts_peer else _invoke_cb(cancel_job, jid))
-        return _result_response(res, default_error_status=404)
+        resp = _result_response(res, default_error_status=404)
+        if resp.status_code < 400:
+            broadcaster.notify("job")
+        return resp
 
     async def handle_revoke_oauth(request: Request) -> Response:
         blocked, peer_str, _mode = _guard_local(request, require_csrf=True)
@@ -1018,6 +1261,7 @@ def build_local_ui_routes(
             return blocked
         revoked = await _invoke_cb(revoke_all_oauth)
         audit_event(peer_str, "POST", "/_local/api/oauth/revoke", 200, {"revoked_tokens": revoked})
+        broadcaster.notify("oauth")
         return JSONResponse({"ok": True, "revoked_tokens": revoked}, headers=_NO_STORE)
 
     async def handle_update_config(request: Request) -> Response:
@@ -1043,6 +1287,8 @@ def build_local_ui_routes(
         if "security_profile" in payload:
             audit_meta["security_profile"] = str(payload["security_profile"])
         audit_event(peer_str, "POST", "/_local/api/config", resp.status_code, audit_meta)
+        if resp.status_code < 400:
+            broadcaster.notify("config")
         return resp
 
     async def handle_browse_fs(request: Request) -> Response:
@@ -1082,6 +1328,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/procs/{proc_id}/write", resp.status_code, {"proc_id": proc_id, "ctrl_c": send_ctrl_c})
+        if resp.status_code < 400:
+            broadcaster.notify("proc")
         return resp
 
     async def handle_stop_proc(request: Request) -> Response:
@@ -1096,6 +1344,8 @@ def build_local_ui_routes(
         res = await _invoke_cb(stop_proc, proc_id)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/procs/{proc_id}/stop", resp.status_code, {"proc_id": proc_id})
+        if resp.status_code < 400:
+            broadcaster.notify("proc")
         return resp
 
     async def handle_diff_checkpoint(request: Request) -> Response:
@@ -1126,6 +1376,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/checkpoints/{cp_id}/restore", resp.status_code, {"cp_id": cp_id})
+        if resp.status_code < 400:
+            broadcaster.notify("checkpoint")
         return resp
 
     async def handle_hub_discover(request: Request) -> Response:
@@ -1156,6 +1408,8 @@ def build_local_ui_routes(
         resp = _result_response(res, default_error_status=400)
         names = payload.get("names") if isinstance(payload.get("names"), list) else []
         audit_event(peer_str, "POST", "/_local/api/hub/import", resp.status_code, {"names": [str(x) for x in names[:20]]})
+        if resp.status_code < 400:
+            broadcaster.notify("hub")
         return resp
 
     async def handle_hub_upsert(request: Request) -> Response:
@@ -1217,6 +1471,8 @@ def build_local_ui_routes(
                     str(s.get("name") or "") for s in res["servers"][:5] if isinstance(s, dict)
                 )
         audit_event(peer_str, "POST", "/_local/api/hub/upsert", resp.status_code, {"name": audit_name, "mode": req_mode})
+        if resp.status_code < 400:
+            broadcaster.notify("hub")
         return resp
 
     async def handle_hub_toggle(request: Request) -> Response:
@@ -1238,6 +1494,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/toggle", resp.status_code, {"name": name, "keys": sorted(payload.keys())})
+        if resp.status_code < 400:
+            broadcaster.notify("hub")
         return resp
 
     async def handle_hub_refresh(request: Request) -> Response:
@@ -1256,6 +1514,7 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/refresh", resp.status_code, {"name": name})
+        broadcaster.notify("hub")
         return resp
 
     async def handle_hub_delete(request: Request) -> Response:
@@ -1274,6 +1533,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/delete", resp.status_code, {"name": name})
+        if resp.status_code < 400:
+            broadcaster.notify("hub")
         return resp
 
     async def handle_hub_batch(request: Request) -> Response:
@@ -1293,6 +1554,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         audit_event(peer_str, "POST", "/_local/api/hub/batch", resp.status_code, {"action": str(payload.get("action", ""))[:40]})
+        if resp.status_code < 400:
+            broadcaster.notify("hub")
         return resp
 
     async def handle_hub_oauth_start(request: Request) -> Response:
@@ -1311,6 +1574,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/oauth/start", resp.status_code, {"name": name})
+        if resp.status_code < 400:
+            broadcaster.notify("hub_oauth")
         return resp
 
     async def handle_hub_oauth_clear(request: Request) -> Response:
@@ -1329,6 +1594,8 @@ def build_local_ui_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event(peer_str, "POST", f"/_local/api/hub/{name}/oauth/clear", resp.status_code, {"name": name})
+        if resp.status_code < 400:
+            broadcaster.notify("hub_oauth")
         return resp
 
     async def handle_hub_oauth_callback(request: Request) -> Response:
@@ -1352,6 +1619,7 @@ def build_local_ui_routes(
         except Exception as exc:
             status_code, msg = 502, f"OAuth callback error ({type(exc).__name__})."
         audit_event(peer_str, "GET", "/_local/oauth/callback", status_code, {"ok": status_code == 200})
+        broadcaster.notify("hub_oauth")
         if callable(render_hub_oauth_callback_html):
             body = render_hub_oauth_callback_html(
                 status_code,
@@ -1383,6 +1651,7 @@ def build_local_ui_routes(
         Route("/_local/api/auth/login", handle_auth_login, methods=["POST"]),
         Route("/_local/api/auth/logout", handle_auth_logout, methods=["POST"]),
         Route("/_local/api/overview", handle_overview, methods=["GET"]),
+        Route("/_local/api/events", handle_events, methods=["GET"]),
         Route("/_local/api/pause", handle_pause, methods=["POST"]),
         Route("/_local/api/token", handle_token, methods=["POST"]),
         Route("/_local/api/jobs/{job_id}/output", handle_job_output, methods=["GET"]),
