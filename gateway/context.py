@@ -130,7 +130,7 @@ class RuntimeConfig:
         allow_clipboard_read: bool = False,
         builtin_memory_enabled: bool = True,
         disabled_toolsets: tuple[str, ...] = (),
-        auto_compact_large_outputs: bool = False,
+        auto_compact_large_outputs: bool = True,
         mcp_readonly_hints_all: bool = False,
         vision_provider: str = "off",
         vision_base_url: str = "",
@@ -486,6 +486,7 @@ class GatewayContext:
     overview_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     _native_overview_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict, repr=False)
     _rg_engine_cache: tuple[str, str, float, str] | None = field(default=None, repr=False)
+    _home_dir_canon_key: str = field(default="", repr=False)
 
     running_procs: dict[str, subprocess.Popen] = field(default_factory=dict)
     job_events: dict[str, threading.Event] = field(default_factory=dict)
@@ -512,6 +513,15 @@ class GatewayContext:
     _metrics_closed: bool = field(default=False, repr=False)
     _metrics_stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _metrics_thread: Any = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self._home_dir_canon_key:
+            canon_fn = getattr(cfg, "_canonical_key", None)
+            if callable(canon_fn):
+                try:
+                    self._home_dir_canon_key = str(canon_fn(self.home_dir) or "")
+                except Exception:
+                    self._home_dir_canon_key = ""
 
     def _token_stats_path(self) -> Path:
         return self.state_dir / "token_stats.json"
@@ -751,8 +761,20 @@ class GatewayContext:
         self.flush_mcp_metrics(stop=False)
         if getattr(self, "oauth_store", None) is not None and hasattr(self.oauth_store, "flush_pending_last_seen"):
             self.oauth_store.flush_pending_last_seen()
-        if getattr(self, "collab", None) is not None and hasattr(self.collab, "flush_pending_activity"):
-            self.collab.flush_pending_activity(stop=False)
+        if getattr(self, "collab", None) is not None:
+            if hasattr(self.collab, "flush_pending_activity"):
+                self.collab.flush_pending_activity(stop=False)
+            close_ro = getattr(self.collab, "_close_ro_conn_locked", None)
+            collab_lock = getattr(self.collab, "_lock", None)
+            if callable(close_ro):
+                try:
+                    if collab_lock is not None:
+                        with collab_lock:
+                            close_ro()
+                    else:
+                        close_ro()
+                except Exception:
+                    pass
         for logger in (self.log, self.audit_logger):
             for handler in list(logger.handlers):
                 try:
@@ -1506,7 +1528,8 @@ def init_context(
         init_disabled_toolsets = mcp_server.normalize_disabled_toolsets((*init_disabled_toolsets, "memory"))
     elif "memory" in init_disabled_toolsets:
         init_builtin_memory_enabled = False
-    init_auto_compact = _get_bool("TASK_GATEWAY_AUTO_COMPACT", False)
+    raw_auto_compact = get_setting("TASK_GATEWAY_AUTO_COMPACT", "1").strip().lower()
+    init_auto_compact = raw_auto_compact not in ("0", "false", "off", "no")
     init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))

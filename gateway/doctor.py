@@ -20,6 +20,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -35,7 +36,7 @@ except ImportError:
     try:
         from gateway import __version__ as _PKG_VERSION
     except ImportError:
-        _PKG_VERSION = "0.11.3"
+        _PKG_VERSION = "0.12.0"
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -119,9 +120,11 @@ def _probe_port_and_local_api(port: int, host: str = "127.0.0.1") -> tuple[str, 
     meta: dict[str, Any] = {"host": host, "port": port, "state": "free"}
     url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
     try:
+        t0 = time.perf_counter()
         with _LOOPBACK_OPENER.open(f"http://{url_host}:{port}/health", timeout=1.5) as resp:
             body = resp.read(1024).decode("utf-8", errors="replace")
             meta["health_http"] = resp.status
+            meta["health_rtt_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
             if resp.status == 200 and ("task-gateway" in body.lower() or "gembridge" in body.lower()):
                 meta["state"] = "gembridge"
                 if host in ("127.0.0.1", "::1", "localhost"):
@@ -180,7 +183,7 @@ def _check_sqlite_db(path: Path) -> tuple[str, str]:
 def _detect_rg_details(home: Path) -> dict[str, Any]:
     bin_dir = home / "bin"
     native_shim = bin_dir / ("rg.exe" if IS_WIN else "rg")
-    real_rg = cfg.find_real_rg(bin_dir)
+    real_rg = cfg.find_real_rg(bin_dir, bypass_negative_cache=True)
     shim_kind = ""
     if real_rg:
         low = real_rg.replace("\\", "/").lower()
@@ -366,16 +369,26 @@ def _probe_live_public_url(pub_url: str, *, extra_tokens: list[str] | tuple[str,
     out: list[dict[str, Any]] = []
     health_url = f"{norm_pub}/health"
     try:
+        t0 = time.perf_counter()
         code, _hdrs, _body = _http_probe_once(health_url, timeout=6.0, follow_redirects=False)
+        health_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if code == 200:
-            out.append(_mk_check("tunnel.live_probe", "pass", f"GET {health_url} -> HTTP 200"))
+            out.append(
+                _mk_check(
+                    "tunnel.live_probe",
+                    "pass",
+                    f"GET {health_url} -> HTTP 200 ({health_rtt_ms:.1f} ms)",
+                    meta={"url": health_url, "http_status": code, "rtt_ms": health_rtt_ms},
+                )
+            )
         else:
             out.append(
                 _mk_check(
                     "tunnel.live_probe",
                     "fail",
-                    f"GET {health_url} -> HTTP {code}",
+                    f"GET {health_url} -> HTTP {code} ({health_rtt_ms:.1f} ms)",
                     hint="Verify GemBridge is running and your reverse proxy forwards /health to 127.0.0.1:<port>.",
+                    meta={"url": health_url, "http_status": code, "rtt_ms": health_rtt_ms},
                 )
             )
             return out

@@ -1322,7 +1322,7 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
                     self.assertTrue(sc_ns2["has_more"])
                     self.assertEqual(sc_ns2["next_start_line"], 701)
 
-                    # 6. files_read_batch budget_exhausted=True and symbol continuation
+                    # 6. files_read_batch max-min fair water-filling budget split and symbol continuation
                     st_be, be = await _asgi_req(
                         app,
                         "POST",
@@ -1335,11 +1335,11 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
                         },
                     )
                     self.assertEqual(st_be, 200, be)
-                    self.assertEqual(be["succeeded"], 4)
-                    self.assertEqual(be["results"][3]["end_line"], 200)
-                    self.assertTrue(be["results"][3]["has_more"])
-                    self.assertFalse(be["results"][4]["ok"])
-                    self.assertIn("exhausted", be["results"][4]["error"])
+                    self.assertEqual(be["succeeded"], 5)
+                    self.assertTrue(all(it["ok"] for it in be["results"]))
+                    self.assertEqual([it["end_line"] for it in be["results"]], [400, 400, 400, 400, 400])
+                    self.assertTrue(all(it["has_more"] for it in be["results"]))
+                    self.assertLessEqual(sum(it["end_line"] for it in be["results"]), 2000)
                     self.assertIn("read_warning", be)
 
                     st_bs1, bs1 = await _asgi_req(

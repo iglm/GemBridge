@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import inspect
 import json
 import math
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.11.3")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.12.0")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 
 _GEMINI_WEB_REDIRECT_HOSTS = frozenset(
@@ -47,6 +48,43 @@ _GEMINI_WEB_REDIRECT_HOSTS = frozenset(
     }
 )
 _GEMINI_CLI_MARKERS = ("gemini-cli", "gemini cli", "gemini_cli")
+_LEGACY_STRUCTURED_CONTENT_VERSIONS = frozenset({"2024-11-05", "2025-03-26"})
+_MAX_SESSION_PROTO_VERSIONS = 256
+_WEB_AI_EXACT_HOSTS = frozenset(
+    {
+        "claude.ai",
+        "claude.com",
+        "chatgpt.com",
+        "chat.openai.com",
+        "platform.openai.com",
+        "perplexity.ai",
+        "muse.meta.com",
+        "meta.ai",
+    }
+)
+_WEB_AI_SUFFIX_HOSTS = (
+    ".claude.ai",
+    ".claude.com",
+    ".chatgpt.com",
+    ".perplexity.ai",
+    ".muse.meta.com",
+    ".meta.ai",
+)
+_LOCAL_NON_WEB_CLIENT_MARKERS = (
+    "claude desktop",
+    "claude-desktop",
+    "claude_desktop",
+    "claude-code",
+    "claude code",
+    "claude_code",
+    "claude-cli",
+    "claude cli",
+    "claude_cli",
+    "chatgpt-cli",
+    "chatgpt cli",
+    "perplexity-cli",
+    "perplexity cli",
+)
 
 
 def _get_coalesce_text_blocks_mode() -> str:
@@ -58,16 +96,31 @@ def _get_coalesce_text_blocks_mode() -> str:
     return "auto"
 
 
-def _is_gemini_web_host(raw_host: str) -> bool:
+def _get_structured_content_mode() -> str:
+    raw = str(os.environ.get("TASK_GATEWAY_MCP_STRUCTURED_CONTENT", "auto") or "auto").strip().lower()
+    if raw in ("always", "1", "true", "on"):
+        return "always"
+    if raw in ("never", "0", "false", "off"):
+        return "never"
+    return "auto"
+
+
+def _normalize_host(raw_host: str) -> str:
     h = (raw_host or "").strip().lower()
     if not h:
-        return False
+        return ""
     if h.startswith("["):
         end = h.find("]")
         h = h[1:end] if end != -1 else h
     elif h.count(":") == 1:
         h = h.rsplit(":", 1)[0]
-    h = h.rstrip(".")
+    return h.rstrip(".")
+
+
+def _is_gemini_web_host(raw_host: str) -> bool:
+    h = _normalize_host(raw_host)
+    if not h:
+        return False
     return h in _GEMINI_WEB_REDIRECT_HOSTS or h.endswith(".gemini.google.com")
 
 
@@ -76,6 +129,168 @@ def _is_gemini_web_name(raw_name: str) -> bool:
     if not low or "gemini" not in low:
         return False
     return not any(marker in low for marker in _GEMINI_CLI_MARKERS)
+
+
+def _is_web_ai_host(raw_host: str) -> bool:
+    if _is_gemini_web_host(raw_host):
+        return True
+    h = _normalize_host(raw_host)
+    if not h:
+        return False
+    return h in _WEB_AI_EXACT_HOSTS or h.endswith(_WEB_AI_SUFFIX_HOSTS)
+
+
+def _is_web_ai_name(raw_name: str) -> bool:
+    if _is_gemini_web_name(raw_name):
+        return True
+    low = (raw_name or "").strip().lower()
+    if not low:
+        return False
+    if any(marker in low for marker in _LOCAL_NON_WEB_CLIENT_MARKERS):
+        return False
+    if "claude" in low and any(tok in low for tok in ("web", "claude.ai", "claude-ai", "claude.com")):
+        return True
+    if "chatgpt" in low:
+        return True
+    if "perplexity" in low:
+        return True
+    if any(tok in low for tok in ("meta muse", "meta-muse", "meta_muse", "metamuse", "meta.ai", "meta ai")):
+        return True
+    return False
+
+
+def _remember_session_protocol_version(
+    rt: MCPServerRuntime,
+    request: Request,
+    session_id: str,
+    neg_ver: str,
+) -> None:
+    if hasattr(request, "state"):
+        request.state.mcp_protocol_version = neg_ver
+    if not session_id or not neg_ver:
+        return
+    pk = rt._session_client_principal_key(request)
+    if not pk:
+        return
+    key = (pk, session_id)
+    lock = getattr(rt, "_session_clients_lock", None)
+    if lock is not None:
+        with lock:
+            store = getattr(rt, "_session_proto_versions", None)
+            if store is None:
+                store = collections.OrderedDict()
+                setattr(rt, "_session_proto_versions", store)
+            store[key] = neg_ver
+            store.move_to_end(key)
+            while len(store) > _MAX_SESSION_PROTO_VERSIONS:
+                store.popitem(last=False)
+    else:
+        store = getattr(rt, "_session_proto_versions", None)
+        if store is None:
+            store = collections.OrderedDict()
+            setattr(rt, "_session_proto_versions", store)
+        store[key] = neg_ver
+        store.move_to_end(key)
+        while len(store) > _MAX_SESSION_PROTO_VERSIONS:
+            store.popitem(last=False)
+
+
+def forget_session_protocol_version(rt: MCPServerRuntime, session_id: str) -> None:
+    if not session_id:
+        return
+    lock = getattr(rt, "_session_clients_lock", None)
+    if lock is not None:
+        with lock:
+            store = getattr(rt, "_session_proto_versions", None)
+            if not store:
+                return
+            for k in [k for k in store if k[1] == session_id]:
+                store.pop(k, None)
+    else:
+        store = getattr(rt, "_session_proto_versions", None)
+        if not store:
+            return
+        for k in [k for k in store if k[1] == session_id]:
+            store.pop(k, None)
+
+
+def _lookup_session_protocol_version(rt: MCPServerRuntime | None, request: Request) -> str:
+    hdrs = getattr(request, "headers", None)
+    req_hdr = (hdrs.get("mcp-protocol-version") or "").strip() if hdrs is not None else ""
+    if req_hdr:
+        return req_hdr
+    req_state = getattr(request, "state", None)
+    state_ver = str(getattr(req_state, "mcp_protocol_version", "") or "").strip() if req_state is not None else ""
+    if state_ver:
+        return state_ver
+    if rt is not None and hdrs is not None:
+        raw_sid = (hdrs.get("mcp-session-id") or "").strip()
+        if raw_sid:
+            pk = rt._session_client_principal_key(request)
+            if pk:
+                key = (pk, raw_sid)
+                lock = getattr(rt, "_session_clients_lock", None)
+                if lock is not None:
+                    with lock:
+                        store = getattr(rt, "_session_proto_versions", None)
+                        if store and key in store:
+                            store.move_to_end(key)
+                            return str(store[key])
+                else:
+                    store = getattr(rt, "_session_proto_versions", None)
+                    if store and key in store:
+                        store.move_to_end(key)
+                        return str(store[key])
+    return ""
+
+
+def _should_emit_native_structured_content(
+    request: Request,
+    *,
+    rt: MCPServerRuntime | None = None,
+) -> bool:
+    """Decide whether native MCP tools emit duplicate `structuredContent` alongside `content[0].text`.
+
+    - `always`: always emit `structuredContent`.
+    - `never`: never emit duplicate `structuredContent` on native tools.
+    - `auto` (default): omit duplicate `structuredContent` for Web-AI clients (Gemini Web,
+      Claude Web, ChatGPT Web, Perplexity, Meta Muse) and pre-structuredContent protocol
+      versions (`2024-11-05`, `2025-03-26`), cutting wire payload ~50% while keeping
+      `structuredContent` intact for local SDK/CLI/test callers.
+    """
+    mode = _get_structured_content_mode()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+
+    proto_ver = _lookup_session_protocol_version(rt, request)
+    if proto_ver in _LEGACY_STRUCTURED_CONTENT_VERSIONS:
+        return False
+
+    req_state = getattr(request, "state", None)
+    caller = getattr(req_state, "caller_identity", None) if req_state is not None else None
+    if caller is not None:
+        if _is_web_ai_host(str(getattr(caller, "redirect_host", "") or "")):
+            return False
+        if _is_web_ai_name(str(getattr(caller, "client_name", "") or "")):
+            return False
+    if req_state is not None:
+        for attr in ("mcp_session_client_info_name", "mcp_session_client_name"):
+            if _is_web_ai_name(str(getattr(req_state, attr, "") or "")):
+                return False
+    hdrs = getattr(request, "headers", None)
+    if hdrs is not None:
+        for hdr_name in ("origin", "referer"):
+            raw_hdr = (hdrs.get(hdr_name) or "").strip()
+            if raw_hdr:
+                try:
+                    host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
+                except Exception:
+                    host = ""
+                if _is_web_ai_host(host):
+                    return False
+    return True
 
 
 def _should_coalesce_text_blocks(request: Request) -> bool:
@@ -221,6 +436,7 @@ async def dispatch_internal(
         caller_ident = getattr(orig_state, "caller_identity", None)
         if caller_ident is not None:
             sub_req.state.caller_identity = caller_ident
+            sub_req.state._gembridge_pre_authenticated = True
         ep_cap = getattr(orig_state, "endpoint_profile_cap", None)
         if ep_cap is not None:
             sub_req.state.endpoint_profile_cap = ep_cap
@@ -255,6 +471,9 @@ def emit_tool_metrics(
         for blk in (result.get("content") or ()):
             if isinstance(blk, dict) and isinstance(blk.get("text"), str):
                 out_chars += len(blk["text"])
+        sc_obj = result.get("structuredContent")
+        if sc_obj is not None:
+            out_chars += len(_compact_json(sc_obj))
         output_saved_chars = 0
         if isinstance(raw_data, dict):
             if raw_data.get("compacted"):
@@ -381,7 +600,7 @@ def authorize_capability(
 
     if rt.mcp_hub is not None:
         is_ro_fn = getattr(rt.mcp_hub, "is_bridged_tool_readonly", None)
-        is_hub_candidate = name in ("mcp_hub_search", "mcp_hub_call") or "__" in name
+        is_hub_candidate = name in ("mcp_hub_search", "mcp_hub_call", "mcp_hub_call_ro") or "__" in name
         if not is_hub_candidate:
             list_fn = getattr(rt.mcp_hub, "list_exposed_tools", None)
             if callable(list_fn):
@@ -548,9 +767,15 @@ async def call_mcp_tool(
                 "vision_description",
                 "ocr_engine",
                 "ocr_text",
+                "ocr_language",
+                "ocr_available_languages",
+                "ocr_warning",
+                "ocr_preprocessed",
                 "vision_error",
             ):
                 if extra_k in data and data[extra_k] is not None:
+                    if extra_k in ("ocr_language", "ocr_warning") and not str(data[extra_k]).strip():
+                        continue
                     meta[extra_k] = data[extra_k]
             if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
                 meta["note"] = (
@@ -930,10 +1155,21 @@ async def call_mcp_tool(
         if rt.mcp_hub is not None:
             call_args = dict(arguments)
             if name == "mcp_hub_search" and "include_schema" in call_args:
-                call_args["include_schema"] = bool(call_args["include_schema"])
+                if call_args["include_schema"] is not None:
+                    call_args["include_schema"] = bool(call_args["include_schema"])
+            emit_sc = _should_emit_native_structured_content(orig_request, rt=rt)
             bridge_fn = getattr(rt.mcp_hub, "handle_meta_or_bridged_call", None)
             if callable(bridge_fn):
-                res = bridge_fn(name, call_args, read_only=eff_ro, writes_paused=eff_paused)
+                bridge_kwargs: dict[str, Any] = {"read_only": eff_ro, "writes_paused": eff_paused}
+                try:
+                    sig = inspect.signature(bridge_fn)
+                    if "include_structured_content" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        bridge_kwargs["include_structured_content"] = emit_sc
+                except (TypeError, ValueError):
+                    pass
+                res = bridge_fn(name, call_args, **bridge_kwargs)
                 if inspect.isawaitable(res):
                     res = await res
                 if isinstance(res, tuple) and len(res) == 2:
@@ -971,9 +1207,10 @@ async def call_mcp_tool(
                             return out_res
                         out_res = {
                             "content": [{"type": "text", "text": _compact_json(sres)}],
-                            "structuredContent": sres,
                             "isError": False,
                         }
+                        if emit_sc:
+                            out_res["structuredContent"] = sres
                         emit_tool_metrics(rt, name, out_res, None)
                         return out_res
         return tool_err({"ok": False, "error": f"Unknown tool: {name}"})
@@ -984,7 +1221,7 @@ async def call_mcp_tool(
         "content": [{"type": "text", "text": text}],
         "isError": is_err,
     }
-    if not is_err:
+    if not is_err and _should_emit_native_structured_content(orig_request, rt=rt):
         res_out["structuredContent"] = data
     emit_tool_metrics(rt, name, res_out, data)
     return res_out
@@ -1016,6 +1253,7 @@ async def handle_jsonrpc_message(
         session_id = f"lagk_mcp_{secrets.token_hex(16)}"
         rt.remember_issued_session(session_id)
         rt.remember_session_client_name(orig_request, session_id, params)
+        _remember_session_protocol_version(rt, orig_request, session_id, neg_ver)
         st = await rt.run_in_fast_executor(rt.runtime_state)
         eff_profile = resolve_mcp_effective_profile(rt, orig_request, st)
         ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")

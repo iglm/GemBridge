@@ -11,15 +11,20 @@ close, and OS process-tree teardown.
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
+import threading
 import time
 from typing import Any, Callable, Sequence
 
+from .. import config as cfg
 from ..mcp_discovery import (
     HUB_CLIENT_NAME,
     HUB_CLIENT_VERSION,
@@ -36,28 +41,11 @@ from .transport import (
 
 log = logging.getLogger("gembridge.mcp_hub")
 
-_FALLBACK_SAFE_ENV_KEYS = frozenset(
+_FALLBACK_SAFE_ENV_KEYS = cfg.WINDOWS_CORE_ENV_KEYS | frozenset(
     {
-        "PATH",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "TEMP",
-        "TMP",
         "TMPDIR",
         "HOME",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "COMMONPROGRAMFILES",
         "USER",
-        "USERNAME",
         "LOGNAME",
         "SHELL",
         "LANG",
@@ -121,6 +109,196 @@ def _default_kill_tree(pid: int) -> None:
                 pass
 
 
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+_PR_SET_PDEATHSIG = 1
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+class _WindowsProcessJob:
+    """Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ensuring 0 orphan children on crash."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._handle: int | None = None
+        self._disabled = False
+        self._kernel32: Any = None
+
+    def _get_kernel32(self) -> Any:
+        if self._kernel32 is not None:
+            return self._kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self._kernel32 = k32
+        return k32
+
+    def _ensure_job_locked(self) -> int | None:
+        if os.name != "nt" or self._disabled:
+            return None
+        if self._handle:
+            return self._handle
+        try:
+            k32 = self._get_kernel32()
+            h_job = k32.CreateJobObjectW(None, None)
+            if not h_job:
+                err = ctypes.get_last_error()
+                log.debug("CreateJobObjectW failed (winerror=%s); falling back without Job Object", err)
+                self._disabled = True
+                return None
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(
+                h_job,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                log.debug("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (winerror=%s)", err)
+                k32.CloseHandle(h_job)
+                self._disabled = True
+                return None
+            self._handle = int(h_job)
+            return self._handle
+        except Exception as exc:
+            log.debug("Windows Job Object init failed (fail-open): %s", exc)
+            self._disabled = True
+            return None
+
+    def assign_pid(self, pid: int) -> bool:
+        """Attach `pid` to the auto-kill Job Object; fails open with debug log if restricted."""
+        if os.name != "nt" or pid <= 0:
+            return False
+        with self._lock:
+            h_job = self._ensure_job_locked()
+            if not h_job:
+                return False
+            k32 = self._kernel32
+        h_proc = None
+        try:
+            h_proc = k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, int(pid))
+            if not h_proc:
+                err = ctypes.get_last_error()
+                log.debug("OpenProcess(pid=%s) for Job Object failed (winerror=%s)", pid, err)
+                return False
+            ok = k32.AssignProcessToJobObject(h_job, h_proc)
+            if not ok:
+                err = ctypes.get_last_error()
+                log.debug(
+                    "AssignProcessToJobObject(pid=%s) failed (winerror=%s; possibly restricted outer job)",
+                    pid,
+                    err,
+                )
+                return False
+            return True
+        except Exception as exc:
+            log.debug("Windows Job Object assign_pid(%s) failed (fail-open): %s", pid, exc)
+            return False
+        finally:
+            if h_proc:
+                try:
+                    k32.CloseHandle(h_proc)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        if os.name != "nt":
+            return
+        with self._lock:
+            h_job = self._handle
+            self._handle = None
+            k32 = self._kernel32
+        if h_job and k32 is not None:
+            try:
+                k32.CloseHandle(h_job)
+            except Exception:
+                pass
+
+
+_LINUX_PRCTL_FUNC: Any = None
+if sys.platform.startswith("linux"):
+    try:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _prctl = getattr(_libc, "prctl", None)
+        if _prctl is not None:
+            _prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+            _prctl.restype = ctypes.c_int
+            _LINUX_PRCTL_FUNC = _prctl
+    except Exception:
+        _LINUX_PRCTL_FUNC = None
+
+
+def _make_linux_pdeathsig_preexec() -> Callable[[], None] | None:
+    """Build a fork-safe preexec_fn setting PR_SET_PDEATHSIG(SIGTERM) on Linux."""
+    prctl_fn = _LINUX_PRCTL_FUNC
+    if prctl_fn is None:
+        return None
+    parent_pid = os.getpid()
+    sig_val = int(signal.SIGTERM)
+
+    def _preexec() -> None:
+        try:
+            prctl_fn(_PR_SET_PDEATHSIG, sig_val, 0, 0, 0)
+            if os.getppid() != parent_pid:
+                os.kill(os.getpid(), sig_val)
+        except Exception:
+            pass
+
+    return _preexec
+
+
 class StdioTransport:
     """Asyncio subprocess stdio MCP transport implementing BaseTransport."""
 
@@ -152,6 +330,7 @@ class StdioTransport:
         self._record_crash = record_crash
         self._schedule_tools_refresh = schedule_tools_refresh
         self._ensure_reaper_running = ensure_reaper_running
+        self._win_job: _WindowsProcessJob | None = _WindowsProcessJob() if os.name == "nt" else None
 
     def is_running(self, rt: _ServerRuntime) -> bool:
         return rt.process is not None and rt.process.returncode is None
@@ -206,6 +385,24 @@ class StdioTransport:
             return str(ws)
         self._home_dir.mkdir(parents=True, exist_ok=True)
         return str(self._home_dir)
+
+    def compute_launch_fingerprint(self, server_cfg: dict[str, Any]) -> str:
+        """Hash live `(effective_cwd, workspace_root, safe_env_digest)` to detect stale warm children."""
+        try:
+            eff_cwd = self.resolve_child_cwd(server_cfg)
+        except ValueError:
+            eff_cwd = str(server_cfg.get("cwd") or "").strip()
+        ws = self._resolve_workspace_root()
+        ws_str = str(ws) if (ws is not None and ws.is_dir()) else ""
+        child_env = self.build_child_env(server_cfg)
+        env_hasher = hashlib.sha256()
+        for k, v in sorted(child_env.items()):
+            env_hasher.update(k.encode("utf-8", errors="replace"))
+            env_hasher.update(b"=")
+            env_hasher.update(v.encode("utf-8", errors="replace"))
+            env_hasher.update(b"\x00")
+        raw = f"{eff_cwd}\x00{ws_str}\x00{env_hasher.hexdigest()}".encode("utf-8", errors="replace")
+        return hashlib.sha256(raw).hexdigest()
 
     def build_roots_list(self, server_name: str) -> list[dict[str, str]]:
         """Build MCP `roots/list` entries for a child stdio server (workspace root first, never plugin install cwd)."""
@@ -399,12 +596,18 @@ class StdioTransport:
             spawn_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         else:
             spawn_kwargs["start_new_session"] = True
+            pdeath_preexec = _make_linux_pdeathsig_preexec()
+            if pdeath_preexec is not None:
+                spawn_kwargs["preexec_fn"] = pdeath_preexec
 
         try:
             proc = await asyncio.create_subprocess_exec(*argv, **spawn_kwargs)
         except Exception as exc:
             self._record_crash(rt, gen, f"Failed to spawn '{rt.name}': {exc}")
             raise
+
+        if os.name == "nt" and self._win_job is not None and proc.pid:
+            self._win_job.assign_pid(proc.pid)
 
         rt.process = proc
         rt.pid = proc.pid
@@ -610,4 +813,6 @@ class StdioTransport:
             rt.stopping = False
 
     async def close_all(self) -> None:
+        if self._win_job is not None:
+            self._win_job.close()
         return None

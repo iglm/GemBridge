@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
+### Performance
+- **End-to-End Transport, Event-Loop & Kernel Performance Overhaul (`gateway/config.py`, `gateway/security.py`, `gateway/file_ops.py`, `gateway/mcp/`, `gateway/routes/`, `gateway/exec_policy.py`, `gateway/jobs_store.py`, `gateway/collab_store.py`, `gateway/task_gateway.py`)**:
+  - Added BREACH-proof, SSE-safe `SafeGZipMiddleware` (excluding `/oauth/*`, `/_local/api/auth/*`, and `text/event-stream`) plus smart `TASK_GATEWAY_MCP_STRUCTURED_CONTENT=auto|always|never` (default `auto` omits redundant native `structuredContent` duplication for cloud web clients while preserving upstream Hub `structuredContent`), cutting wire payload bytes by **78%–85%** (`tools/list`, `files_read`, `files_read_batch`).
+  - Prewarmed workspace & runtime caches during FastAPI/Starlette lifespan (`cold initialize` **38.3x faster**: `519ms -> 13.6ms`), raised Uvicorn `timeout_keep_alive=120`, enabled `TASK_GATEWAY_AUTO_COMPACT=1` by default, and added `--tunnel-protocol auto|http2|quic` CLI flag.
+  - Replaced `Path.rglob`/multi-stat loops with `os.scandir` + single-`lstat` Windows reparse-tag link detection (`is_stat_link_or_junction`, OneDrive-safe) and offloaded path validation + secret redaction off the asyncio event loop (`files_list` **14.7x faster**, `files_glob` **5.4x faster**, pure-Python `files_search` **7.6x faster**, concurrent 64KB `files_read` max event-loop lag `240ms -> 4.8ms`).
+  - Added 32/32 per-pattern anchor-gated prefiltering in `redact_secrets` (**31x–54x faster** on clean source), 60s `find_executable_safe` + 15s `find_real_rg` negative caching (`exec_tool` gateway overhead **4.0x lower**), zero-thread `asyncio.Event` job waits, `PRAGMA data_version` cross-process lease fast-path, and `CheckpointStore` `scandir+mtime_ns` cache.
+- **MCP Hub Warm-Pool, Read-Only Meta-Tool & Zero-Jank SSE `/ui` (`gateway/hub/`, `gateway/local_ui.py`, `gateway/ui_bridge.py`, `gateway/ui_assets/`)**:
+  - Upgraded MCP Hub with demand-driven LRU stdio warm-pool (`max_warm=2`, launch-fingerprint invalidation on workspace change), Windows Job Object (`KILL_ON_JOB_CLOSE`) / Linux `PR_SET_PDEATHSIG` child cleanup, dedicated `ThreadPoolExecutor(16)` for remote HTTP transports, zip-bomb-safe gzip decoding in `net_guard`, raised `DEFAULT_SYNC_GRACE_SEC=25.0`, static `cached_tools_updated_at` timestamps, `mcp_hub_search` auto-inlining schemas when `<=6` matches, fail-closed `mcp_hub_call_ro` read-only Hub bridge, and raised `optimize_smart` thresholds (`12/20`, `<=8192c`).
+  - Added weak `ETag` + `If-None-Match` -> `304 Not Modified` on `GET /_local/api/overview`, `GET /_local/api/events` SSE incremental push (`UiEventBroadcaster`), active-tab-only DOM rendering, zero-jank open-drawer Hub updates, clickable 3-way Hub capability cards, and 6-locale Zero-Popup Speed Mode UI guidance.
+
+### Added
+- **In-Place Macro-Intent Batching & Workspace Docs Grounding (`gateway/routes/{files,state}.py`, `gateway/mcp/schemas.py`, `gateway/file_ops.py`)**:
+  - Upgraded `files_search_batch` in place to support heterogeneous `list`, `glob`, `search`, `read`, and read-only `git` ops in 1 RTT, `files_patch` to support atomic `create_if_missing + content` (256 KiB cap, rollback-safe `unlink`) and `verify[]` arrays (1..3 commands), and `workspace_spec(include="docs")` to return bounded `AGENTS.md`/`CLAUDE.md` excerpts (`<=2500` chars) while keeping native schema budgets strictly under ceiling (`core_power_24 = 19,841 <= 20,120`, `solo_lite = 13,751 <= 14,014`).
+  - Added Priority-1 `Active mounts:` and `MCP Hub:` summaries into `initialize.instructions` (`<=1,400` chars) and live RTT metrics to `gembridge doctor --live`.
+- **Optional `ocr_lang` & Zero-Dependency Dark-UI Windows OCR Enhancement (`gateway/vision_bridge.py`, `gateway/routes/files.py`, `gateway/mcp/{schemas,dispatch}.py`)**:
+  - Added strict BCP-47 `ocr_lang` parameter (plus `TASK_GATEWAY_OCR_LANG` env default) with graceful fallback and install hint (`ocr_warning`) across Windows WinRT, macOS Vision, and Tesseract.
+  - Added alpha-safe `.NET System.Drawing` dark-UI auto-enhancement (white-background compositing, `<85` luma trigger, 16MP decompression-bomb cap, 1.5x upscale) so dark UI screenshots read accurately even on Chinese Windows hosts without an installed `en-US` OCR pack.
+- **Zero-Schema-Cost Missing-Runner Failure Hints (`gateway/verify_and_compact.py`, `gateway/routes/{exec_jobs,_common}.py`)**:
+  - Added shared `infer_exec_failure_hint()` surfacing actionable recovery hints (e.g., `No module named pytest` -> stdlib `python_check(args=['unittest', ...])`, missing `ruff`/`mypy`) strictly on `exit_code != 0` across `exec_tool`, `shell_exec`, `job_status`, and inline `verify` without mutating `stdout`/`stderr`.
+
+### Fixed
+- **Tiered Secret Redaction Boundaries & Single-Line Truncation Safety (`gateway/config.py`, `gateway/exec_policy.py`, `gateway/runtime_extras.py`)**:
+  - Eliminated glued-token (`AAAAsk-proj-...`, `%3Dghp_...`, `\nsk-...`), suffix-glued (`AKIA...ZZZZ`, `lagk_...ZZZZ`), and JSON-escaped (`\"MY_API_KEY\": \"...\"`) redaction blind spots using anti-slug dual lookaheads (0 false positives on dated kebab/snake identifiers), widened `_format_proc_output` boundary redaction (`pad=2048` + raw-offset mapping), and synced 14 missing prefixes into `_PARTIAL_SECRET_TAIL_RE`.
+- **Virtual Post-Write Overlay for Inline `verify`, Symlink Hardening & Empty-Dir Rollback (`gateway/routes/_common.py`, `gateway/verify_and_compact.py`, `gateway/exec_policy.py`, `gateway/security.py`, `gateway/file_ops.py`, `gateway/runtime_extras.py`)**:
+  - Separated pre-write security confinement ($S_0$) from post-write physical existence ($S_1$) using canonical `(planned_files, planned_dirs)` across `verify_cwd` and all 10+ runner path arguments, enforced `reject_links=True` on `verify_cwd`, closed a `nonexistent/../existing_symlink` pre-resolve bypass in `security.py`, rejected intra-batch file/dir collisions, and added safe bottom-up `os.rmdir` empty-parent cleanup on rollback/checkpoint restore.
+- **Max-Min Fair Batch Budgeting & Unified Head+Tail Bounded Compactor (`gateway/routes/{files,state}.py`, `gateway/verify_and_compact.py`)**:
+  - Replaced greedy FIFO drains in `files_search_batch` and `files_read_batch` with exact Max-Min Fair Water-Filling preserving original index order (`0..N-1`), preventing early large reads from starving trailing lightweight ops, and updated trimmed `read` `end_line`/`next_start_line`/`etag` cleanly (dropping `etag` on single-line cuts to prevent `known_etag` poisoning).
+  - Unified all command compactors onto `_cap_line` + `_split_single_line_bounded` + `_join_head_tail_bounded`, guaranteeing `len(out) <= max_chars`, preserving omission markers, trailing summaries, and `stderr` behind heavy `stdout`, and never slicing `[REDACTED_SECRET]` markers mid-token.
+- **Windows OCR Shell-Bypass (`%SystemDrive%` Fix), CLIXML Elimination & Cross-Platform LF Hygiene (`gateway/vision_bridge.py`, `gateway/config.py`, `gateway/hub/stdio_transport.py`, `gateway/service.py`, `.gitattributes`)**:
+  - Bypassed `Windows.Storage.StorageFile` via `FileStream -> AsRandomAccessStream` and unified canonical `WINDOWS_CORE_ENV_KEYS` across `exec_policy`, `vision_bridge`, and `stdio_transport`, permanently preventing literal `%SystemDrive%\ProgramData\Microsoft\Windows\Caches` pollution in CWD.
+  - Eliminated PowerShell `-EncodedCommand` `#< CLIXML` stderr flooding via top-level `try/catch` `InnerException` unwrapping + UTF-8 output + `clean_terminal_output` defense-in-depth, and added root `.gitattributes` enforcing clean LF line endings across OSes.
+
 ## [0.11.3] - 2026-12-13
 
 ### Added

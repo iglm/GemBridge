@@ -22,7 +22,11 @@ def _seg_priority(seg: str, idx: int) -> int:
         return 0
     if seg.startswith(("Active handoff available", "Recent local activity detected")):
         return 0
-    if "external memory" in seg.lower() or "auto-promote to background hub_* jobs" in seg:
+    if (
+        seg.startswith(("Active mounts:", "MCP Hub:"))
+        or "external memory" in seg.lower()
+        or "auto-promote to background hub_* jobs" in seg
+    ):
         return 1
     if seg.startswith("Orient in 1 call"):
         return 2
@@ -86,7 +90,17 @@ def build_initialize_instructions(
             if al:
                 mount_labels.append(f"@{al}({md})")
     if mount_labels:
-        parts.append(f"Active mounts: {', '.join(mount_labels)}.")
+        kept_m: list[str] = []
+        m_used = 0
+        for lbl in mount_labels:
+            add_m = len(lbl) + (2 if kept_m else 0)
+            if kept_m and m_used + add_m > 140:
+                break
+            kept_m.append(lbl)
+            m_used += add_m
+        rem_m = len(mount_labels) - len(kept_m)
+        extra_m = f" +{rem_m} more" if rem_m > 0 else ""
+        parts.append(f"Active mounts: {', '.join(kept_m)}{extra_m}.")
 
     hub_text = ""
     raw_hub = st.get("hub_summary")
@@ -128,18 +142,24 @@ def build_initialize_instructions(
                 if sname:
                     descs.append(f"{sname}({smode}{f', {tcnt}t' if tcnt is not None else ''})")
             extra = f" +{len(enabled_srv) - 6} more" if len(enabled_srv) > 6 else ""
-            cat_hint = " (use mcp_hub_search/mcp_hub_call for catalog servers)" if has_cat else ""
+            cat_hint = " (catalog: mcp_hub_search + mcp_hub_call_ro/mcp_hub_call)" if has_cat else ""
             if descs:
                 hub_text = f"MCP Hub: {', '.join(descs)}{extra}{cat_hint}."
     if hub_text:
         parts.append(hub_text)
-        parts.append(
-            "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=15) or pass wait_sec=0 to mcp_hub_call."
-        )
+        if "auto-promote to background hub_* jobs" not in hub_text:
+            parts.append(
+                "Bridged MCP Hub calls >25s auto-promote to background hub_* jobs; poll job_status(wait_sec=15) or pass wait_sec=0."
+            )
 
-    spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
+    spec_includes = (
+        "['tree','git','runtime','hub','memory','docs']"
+        if eff_builtin_memory
+        else "['tree','git','runtime','hub','docs']"
+    )
     parts.append(
-        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}); read AGENTS.md/CLAUDE.md if present; files_search_batch/files_read_batch; files_outline/symbol."
+        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}) (docs=AGENTS.md/CLAUDE.md); "
+        "batch read/search/glob/outline/list/git in 1 RTT via files_search_batch or files_read_batch(symbol=...)."
     )
     ext_mem_raw = st.get("external_memory_servers")
     ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
@@ -194,8 +214,8 @@ def build_initialize_instructions(
             parts.append("READ-ONLY mode (writes/shell disabled).")
     else:
         parts.append(
-            "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
-            "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
+            "Edit with files_patch(files=[...], create_if_missing, verify=..., rollback_on_fail=true) in 1 RTT; "
+            "rollback via checkpoints_manage; run exec_tool or job_submit/job_status(wait_sec=15)."
         )
         if st.get("is_broad_workspace") and (eff_builtin_memory or eff_collab):
             target_lbl = (
@@ -207,16 +227,16 @@ def build_initialize_instructions(
                 f"Workspace is a broad drive root: pass explicit 'project:<repo>' scope to {target_lbl} (never bare drive)."
             )
         if eff_shell:
-            proc_seg = ", proc_manage(wait_sec=25, wait_pattern=...)" if eff_procs else ""
+            proc_seg = ", proc_manage(wait_sec=15, wait_pattern=...)" if eff_procs else ""
             parts.append(
-                f"Power mode: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25){proc_seg}. "
+                f"Power mode: shell_exec (<=30s), job_submit(tool='shell', wait_sec=15){proc_seg}. "
                 "NEVER run sleep; use wait_sec/wait_pattern."
             )
             d_clis = st.get("desktop_clis")
             if isinstance(d_clis, list) and "agent-desktop" in d_clis:
                 parts.append("Desktop CLI on PATH: agent-desktop (quote '@ref' in PowerShell).")
         else:
-            parts.append("NEVER run sleep; use job_submit/job_status wait_sec (<=25s).")
+            parts.append("NEVER run sleep; use job_submit/job_status(wait_sec=15).")
         if eff_desktop:
             parts.append("desktop_handoff enabled.")
 
