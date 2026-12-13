@@ -205,9 +205,11 @@ class TestHubCachedToolsRefresh(unittest.TestCase):
                     # Same tools -> zero generation churn & zero tools_changed notification, yet timestamp refreshed
                     self.assertEqual(hub2.get_tools_generation(), gen0)
                     self.assertEqual(changed, 0)
-                    age = hub2.get_ui_summary()["servers"][0]["cached_tools_age_sec"]
-                    self.assertIsNotNone(age)
-                    self.assertLess(age, 15.0)
+                    srv_summary = hub2.get_ui_summary()["servers"][0]
+                    self.assertNotIn("cached_tools_age_sec", srv_summary)
+                    updated_at = srv_summary.get("cached_tools_updated_at")
+                    self.assertIsNotNone(updated_at)
+                    self.assertLess(abs(time.time() - float(updated_at)), 15.0)
                 finally:
                     await hub2.close_all()
 

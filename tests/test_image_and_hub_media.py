@@ -649,22 +649,339 @@ class TestImageDimensionsAndHubMedia(unittest.TestCase):
                     self.assertIn("ERROR 503", ocr_meta["ocr_text"])
                     self.assertIn("ocr_text", ocr_meta["note"])
 
+                    # 4. Full MCP -> dispatch -> route -> vision_bridge ocr_lang + ocr_language/ocr_warning roundtrip
+                    def _fake_lang_ocr(
+                        _p: Path,
+                        *,
+                        lang: str | None = None,
+                        meta_out: dict[str, Any] | None = None,
+                    ) -> tuple[str, str]:
+                        if isinstance(meta_out, dict):
+                            meta_out["ocr_language"] = "zh-Hans-CN"
+                            meta_out["ocr_warning"] = (
+                                f"Requested OCR language '{lang}' is unavailable; "
+                                f"Add-WindowsCapability -Online -Name Language.OCR~~~{lang}~0.0.1.0"
+                            )
+                        return ("FALLBACK OCR OK", "windows_media_ocr")
+
+                    with mock.patch.object(vision_bridge, "run_local_os_ocr", side_effect=_fake_lang_ocr):
+                        st_ol, _hol, body_ol = await _asgi_post_json(
+                            app,
+                            "/mcp",
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 4,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "files_read_image",
+                                    "arguments": {"path": "ui.png", "ocr": True, "ocr_lang": "xx-ZZ"},
+                                },
+                            },
+                            headers=mcp_hdr,
+                        )
+                    self.assertEqual(st_ol, 200)
+                    ol_meta = json.loads(json.loads(body_ol.decode("utf-8"))["result"]["content"][0]["text"])
+                    self.assertEqual(ol_meta["ocr_text"], "FALLBACK OCR OK")
+                    self.assertEqual(ol_meta["ocr_language"], "zh-Hans-CN")
+                    self.assertIn("xx-ZZ", ol_meta["ocr_warning"])
+                    self.assertIn("Add-WindowsCapability", ol_meta["ocr_warning"])
+
             asyncio.run(_exercise())
+
+    def test_ocr_env_clixml_sanitization_lang_validation_and_tuple_contract(self) -> None:
+        # 1. Strict & non-strict BCP-47 validation
+        self.assertEqual(vision_bridge.validate_ocr_lang("en-US", strict=True), "en-US")
+        self.assertEqual(vision_bridge.validate_ocr_lang("zh-Hans-CN", strict=True), "zh-Hans-CN")
+        self.assertEqual(vision_bridge.validate_ocr_lang("ja", strict=True), "ja")
+        for bad_tag in ("not_a_tag!!!", "en; calc.exe", "../etc/passwd", "en US", "1234-US"):
+            with self.assertRaises(ValueError):
+                vision_bridge.validate_ocr_lang(bad_tag, strict=True)
+            self.assertEqual(vision_bridge.validate_ocr_lang(bad_tag, strict=False), "")
+
+        # 2. Windows PowerShell script bypasses Windows.Storage.StorageFile and suppresses CLIXML progress
+        ps_src = vision_bridge._WINDOWS_WINRT_OCR_PS
+        self.assertNotIn("StorageFile", ps_src)
+        self.assertNotIn("GetFileFromPathAsync", ps_src)
+        self.assertIn("AsRandomAccessStream", ps_src)
+        self.assertIn("$ProgressPreference = 'SilentlyContinue'", ps_src)
+
+        # 3. Defense-in-depth CLIXML cleaner strips XML progress noise while keeping error text
+        clixml_err = (
+            "#< CLIXML\n"
+            '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            '<Obj S="progress" RefId="0"><MS><S N="AV">Preparing modules for first use.</S></MS></Obj>'
+            '<S S="Error">Corrupt image header_x000D__x000A_</S></Objs>'
+        )
+        cleaned_err = vision_bridge._clean_ocr_stderr(clixml_err)
+        self.assertIn("Corrupt image header", cleaned_err)
+        self.assertNotIn("#< CLIXML", cleaned_err)
+        self.assertNotIn('<Obj S="progress">', cleaned_err)
+        self.assertNotIn("Preparing modules", cleaned_err)
+
+        # 4. Windows branch passes SYSTEMDRIVE & PROGRAMDATA, preserves 2-tuple contract,
+        # sanitizes invalid BCP-47 lang, and parses both structured JSON and plain-text stdout
+        with tempfile.TemporaryDirectory(prefix="gb_ocr_mock_") as td:
+            img = Path(td) / "mock.png"
+            img.write_bytes(_make_png(64, 64))
+            captured: list[dict[str, Any]] = []
+
+            def _fake_which(cmd: str) -> str | None:
+                if cmd in ("powershell.exe", "powershell"):
+                    return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+                return None
+
+            def _fake_run_json(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                captured.append({"argv": argv, "env": dict(kwargs.get("env") or {})})
+                payload = {
+                    "ok": True,
+                    "text": "GemBridge\n127 ． 0 ． 0 ． 1 ： 18793",
+                    "language": "zh-Hans-CN",
+                    "available_languages": ["zh-Hans-CN"],
+                    "warning": "Requested OCR language 'en-US' is unavailable; Add-WindowsCapability -Online -Name Language.OCR~~~en-US~0.0.1.0",
+                    "preprocessed": True,
+                }
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+            fake_env = {
+                "SYSTEMROOT": "C:\\Windows",
+                "SYSTEMDRIVE": "C:",
+                "PROGRAMDATA": "C:\\ProgramData",
+                "ALLUSERSPROFILE": "C:\\ProgramData",
+                "USERPROFILE": "C:\\Users\\tester",
+                "PATH": "C:\\Windows\\System32",
+                "UNRELATED_SECRET": "must_not_leak",
+            }
+            with (
+                mock.patch.object(vision_bridge.os, "name", "nt"),
+                mock.patch.dict(os.environ, fake_env, clear=True),
+                mock.patch.object(vision_bridge.shutil, "which", side_effect=_fake_which),
+            ):
+                meta: dict[str, Any] = {}
+                res = vision_bridge.run_local_os_ocr(img, subprocess_run=_fake_run_json, lang="en-US", meta_out=meta)
+                self.assertIsInstance(res, tuple)
+                self.assertEqual(len(res), 2)
+                txt, engine = res
+                self.assertEqual(engine, "windows_media_ocr")
+                self.assertIn("GemBridge", txt)
+                self.assertIn("127.0.0.1:18793", txt)
+                self.assertEqual(meta["ocr_language"], "zh-Hans-CN")
+                self.assertEqual(meta["ocr_available_languages"], ["zh-Hans-CN"])
+                self.assertTrue(meta["ocr_preprocessed"])
+                self.assertIn("Add-WindowsCapability", meta["ocr_warning"])
+                sub_env = captured[-1]["env"]
+                self.assertEqual(sub_env.get("SYSTEMDRIVE"), "C:")
+                self.assertEqual(sub_env.get("PROGRAMDATA"), "C:\\ProgramData")
+                self.assertEqual(sub_env.get("GEMBRIDGE_OCR_LANG"), "en-US")
+                self.assertNotIn("UNRELATED_SECRET", sub_env)
+
+                # Invalid BCP-47 string is NEVER forwarded to subprocess env; populates ocr_warning
+                captured.clear()
+                meta_bad: dict[str, Any] = {}
+                def _fake_run_plain(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    captured.append({"argv": argv, "env": dict(kwargs.get("env") or {})})
+                    return subprocess.CompletedProcess(argv, 0, stdout="PLAIN TEXT OK\n", stderr="")
+
+                txt_plain, eng_plain = vision_bridge.run_local_os_ocr(
+                    img, subprocess_run=_fake_run_plain, lang="bad;tag!", meta_out=meta_bad
+                )
+                self.assertEqual((txt_plain, eng_plain), ("PLAIN TEXT OK", "windows_media_ocr"))
+                self.assertNotIn("GEMBRIDGE_OCR_LANG", captured[-1]["env"])
+                self.assertIn("Invalid ocr_lang", meta_bad.get("ocr_warning", ""))
+
+                # TASK_GATEWAY_OCR_LANG env default is used when lang is omitted
+                captured.clear()
+                with mock.patch.dict(os.environ, {"TASK_GATEWAY_OCR_LANG": "ja-JP"}):
+                    vision_bridge.run_local_os_ocr(img, subprocess_run=_fake_run_plain)
+                self.assertEqual(captured[-1]["env"].get("GEMBRIDGE_OCR_LANG"), "ja-JP")
+
+                # Mock CLIXML stderr on non-zero exit produces clean RuntimeError
+                def _fake_run_clixml_err(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr=clixml_err)
+
+                with self.assertRaises(RuntimeError) as cm:
+                    vision_bridge.run_local_os_ocr(img, subprocess_run=_fake_run_clixml_err)
+                self.assertIn("Corrupt image header", str(cm.exception))
+                self.assertNotIn("#< CLIXML", str(cm.exception))
+                self.assertNotIn("<Obj", str(cm.exception))
+
+            # 5. Tesseract fallback when requested language pack is missing
+            tess_calls: list[list[str]] = []
+            def _fake_tess(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                tess_calls.append(list(argv))
+                if "-l" in argv:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Error opening data file xx.traineddata")
+                return subprocess.CompletedProcess(argv, 0, stdout="FALLBACK TESS OK\n", stderr="")
+
+            tess_meta: dict[str, Any] = {}
+            t_txt, t_eng = vision_bridge._run_tesseract(
+                "tesseract", str(img), timeout_sec=5.0, runner=_fake_tess, creationflags=0, lang="xx-ZZ", meta_out=tess_meta
+            )
+            self.assertEqual((t_txt, t_eng), ("FALLBACK TESS OK", "tesseract"))
+            self.assertEqual(len(tess_calls), 2)
+            self.assertIn("-l", tess_calls[0])
+            self.assertNotIn("-l", tess_calls[1])
+            self.assertIn("xx-ZZ", tess_meta.get("ocr_warning", ""))
+
+    def test_mcp_files_read_image_schema_and_dispatch_forward_ocr_lang_and_meta(self) -> None:
+        from gateway.mcp import dispatch as mcp_dispatch, schemas as mcp_schemas
+
+        img_schema = next(t for t in mcp_schemas.MCP_TOOL_DEFINITIONS if t["name"] == "files_read_image")
+        props = img_schema["inputSchema"]["properties"]
+        self.assertIn("ocr_lang", props)
+        self.assertEqual(props["ocr_lang"]["type"], "string")
+
+        # Verify dispatch forwards ocr_lang in json_body and preserves ocr_language/ocr_warning/ocr_preprocessed
+        captured_calls: list[dict[str, Any]] = []
+
+        async def _fake_dispatch_internal(rt: Any, orig_req: Any, handler_key: str, method: str, path: str, **kw: Any):
+            captured_calls.append({"handler_key": handler_key, "method": method, "path": path, **kw})
+            return (
+                200,
+                {
+                    "ok": True,
+                    "path": "shot.png",
+                    "mime_type": "image/png",
+                    "bytes": 64,
+                    "width": 320,
+                    "height": 180,
+                    "data_base64": base64.b64encode(_make_png(320, 180)).decode("ascii"),
+                    "vision_provider": "ocr",
+                    "ocr_engine": "windows_media_ocr",
+                    "ocr_text": "GemBridge 127.0.0.1",
+                    "ocr_language": "zh-Hans-CN",
+                    "ocr_warning": "Requested OCR language 'en-US' is unavailable",
+                    "ocr_preprocessed": True,
+                },
+            )
+
+        fake_rt = mock.MagicMock()
+        fake_rt.handlers = {"files_read_image": object()}
+        fake_rt.capability_state.return_value = {
+            "allow_shell": False,
+            "allow_desktop_handoff": False,
+            "writes_paused": False,
+            "builtin_memory_enabled": True,
+            "disabled_toolsets": [],
+            "security_profile": "readonly",
+        }
+        fake_rt.mcp_hub = None
+        fake_req = mock.MagicMock()
+        fake_req.state = mock.MagicMock(mcp_endpoint_path="/mcp", oauth_profile=None)
+
+        with mock.patch.object(mcp_dispatch, "dispatch_internal", side_effect=_fake_dispatch_internal):
+            res = asyncio.run(
+                mcp_dispatch.call_mcp_tool(
+                    fake_rt,
+                    fake_req,
+                    "files_read_image",
+                    {"path": "shot.png", "ocr": True, "ocr_lang": "en-US"},
+                )
+            )
+        self.assertFalse(res.get("isError"))
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0]["json_body"].get("ocr_lang"), "en-US")
+        meta = json.loads(res["content"][0]["text"])
+        self.assertEqual(meta["ocr_language"], "zh-Hans-CN")
+        self.assertIn("unavailable", meta["ocr_warning"])
+        self.assertTrue(meta["ocr_preprocessed"])
+        self.assertEqual(res["content"][1]["type"], "image")
 
     @unittest.skipUnless(os.name == "nt", "Windows.Media.Ocr smoke test is Windows-only")
     def test_windows_native_ocr_real_asset_smoke(self) -> None:
         repo_png = Path(__file__).resolve().parent.parent / "assets" / "console-overview-dark.png"
         if not repo_png.is_file():
             self.skipTest("Sample asset not present")
-        try:
-            txt, engine = vision_bridge.run_local_os_ocr(repo_png)
-        except RuntimeError as exc:
-            msg_low = str(exc).lower()
-            if "language pack" in msg_low or "winrt" in msg_low or "timed out" in msg_low:
-                self.skipTest(f"Windows OCR unavailable in runner: {exc}")
-            raise
-        self.assertEqual(engine, "windows_media_ocr")
-        self.assertTrue(any(tok in txt for tok in ("GemBridge", "Overview", "Workspace", "Power")), txt[:200])
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="gb_ocr_cwd_") as td:
+            td_path = Path(td)
+            os.chdir(td_path)
+            try:
+                meta: dict[str, Any] = {}
+                try:
+                    res = vision_bridge.run_local_os_ocr(repo_png, meta_out=meta)
+                except RuntimeError as exc:
+                    msg_low = str(exc).lower()
+                    if "language pack" in msg_low or "winrt" in msg_low or "timed out" in msg_low:
+                        self.skipTest(f"Windows OCR unavailable in runner: {exc}")
+                    raise
+                self.assertIsInstance(res, tuple)
+                self.assertEqual(len(res), 2)
+                txt, engine = res
+                self.assertEqual(engine, "windows_media_ocr")
+                self.assertTrue(meta.get("ocr_preprocessed"), f"Expected dark-UI auto-enhance, meta={meta!r}")
+                self.assertTrue(meta.get("ocr_language"), f"Expected ocr_language in meta={meta!r}")
+                self.assertIsInstance(meta.get("ocr_available_languages"), list)
+                for expected_tok in ("GemBridge", "127.0.0.1", "28 tools"):
+                    self.assertIn(expected_tok, txt, f"Missing {expected_tok!r} in OCR output:\n{txt[:600]}")
+                # Must NEVER create literal %SystemDrive% directory in CWD
+                self.assertFalse((td_path / "%SystemDrive%").exists())
+                self.assertEqual(list(td_path.iterdir()), [])
+            finally:
+                os.chdir(orig_cwd)
+
+    @unittest.skipUnless(os.name == "nt", "Windows.Media.Ocr real-image tests are Windows-only")
+    def test_windows_native_ocr_corrupt_transparent_and_lang_fallback(self) -> None:
+        ps_bin = os.environ.get("WINDIR", "C:\\Windows") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        with tempfile.TemporaryDirectory(prefix="gb_ocr_real_") as td:
+            td_path = Path(td)
+            # (a) Corrupt PNG produces clean non-CLIXML RuntimeError
+            corrupt_png = td_path / "corrupt.png"
+            corrupt_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            real_which = vision_bridge.shutil.which
+            with mock.patch.object(
+                vision_bridge.shutil,
+                "which",
+                side_effect=lambda cmd: None if cmd == "tesseract" else real_which(cmd),
+            ):
+                with self.assertRaises(RuntimeError) as cm_bad:
+                    vision_bridge.run_local_os_ocr(corrupt_png)
+            bad_msg = str(cm_bad.exception)
+            self.assertNotIn("#< CLIXML", bad_msg)
+            self.assertNotIn('<Obj S="progress">', bad_msg)
+            self.assertNotIn("<Objs", bad_msg)
+            self.assertTrue(bad_msg.strip())
+
+            # (c) Transparent PNG with black text is NOT inverted/erased
+            trans_png = td_path / "trans_black.png"
+            mk_ps = (
+                "Add-Type -AssemblyName System.Drawing; "
+                "$bmp = [System.Drawing.Bitmap]::new(420, 120, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb); "
+                "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+                "$g.Clear([System.Drawing.Color]::Transparent); "
+                "$font = [System.Drawing.Font]::new('Arial', 28, [System.Drawing.FontStyle]::Bold); "
+                "$g.DrawString('ALPHA 90210', $font, [System.Drawing.Brushes]::Black, 20, 30); "
+                "$bmp.Save($env:GB_TEST_OUT, [System.Drawing.Imaging.ImageFormat]::Png); "
+                "$font.Dispose(); $g.Dispose(); $bmp.Dispose()"
+            )
+            mk_env = dict(os.environ, GB_TEST_OUT=str(trans_png))
+            subprocess.run([ps_bin, "-NoProfile", "-NonInteractive", "-Command", mk_ps], env=mk_env, check=True, timeout=15)
+
+            trans_meta: dict[str, Any] = {}
+            try:
+                trans_txt, trans_eng = vision_bridge.run_local_os_ocr(trans_png, meta_out=trans_meta)
+            except RuntimeError as exc:
+                msg_low = str(exc).lower()
+                if "language pack" in msg_low or "winrt" in msg_low or "timed out" in msg_low:
+                    self.skipTest(f"Windows OCR unavailable in runner: {exc}")
+                raise
+            self.assertEqual(trans_eng, "windows_media_ocr")
+            self.assertIs(trans_meta.get("ocr_preprocessed"), False)
+            self.assertIn("ALPHA", trans_txt)
+            self.assertIn("90210", trans_txt)
+
+            # (e) Unavailable BCP-47 lang gracefully falls back with install hint; invalid BCP-47 sanitized safely
+            fb_meta: dict[str, Any] = {}
+            fb_txt, fb_eng = vision_bridge.run_local_os_ocr(trans_png, lang="xx-ZZ", meta_out=fb_meta)
+            self.assertEqual(fb_eng, "windows_media_ocr")
+            self.assertIn("ALPHA", fb_txt)
+            self.assertIn("xx-ZZ", fb_meta.get("ocr_warning", ""))
+            self.assertIn("Add-WindowsCapability -Online -Name Language.OCR~~~xx-ZZ~0.0.1.0", fb_meta.get("ocr_warning", ""))
+
+            inv_meta: dict[str, Any] = {}
+            inv_txt, inv_eng = vision_bridge.run_local_os_ocr(trans_png, lang="bad;tag!", meta_out=inv_meta)
+            self.assertEqual(inv_eng, "windows_media_ocr")
+            self.assertIn("ALPHA", inv_txt)
+            self.assertIn("Invalid ocr_lang", inv_meta.get("ocr_warning", ""))
 
 
 async def _asgi_post_json_or_get(

@@ -194,7 +194,12 @@ def _resolve_tunnel_mode(requested: str, *, configured_public_url: str = "") -> 
     return "none"
 
 
-def _start_tunnel(tunnel_mode: str, port: int) -> tuple[str, subprocess.Popen | None]:
+def _start_tunnel(
+    tunnel_mode: str,
+    port: int,
+    *,
+    tunnel_protocol: str = "http2",
+) -> tuple[str, subprocess.Popen | None]:
     """Start requested HTTPS tunnel and return (public_url, child_proc_or_None)."""
     if tunnel_mode == "quick":
         cf_bin = shutil.which("cloudflared")
@@ -210,8 +215,12 @@ def _start_tunnel(tunnel_mode: str, port: int) -> tuple[str, subprocess.Popen | 
             cf_kwargs["start_new_session"] = True
         else:
             cf_kwargs["creationflags"] = CREATE_NO_WINDOW
+        cf_cmd = [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}"]
+        proto = str(tunnel_protocol or "http2").strip().lower()
+        if proto in ("http2", "quic"):
+            cf_cmd.extend(["--protocol", proto])
         cf_proc = subprocess.Popen(
-            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--protocol", "http2"],
+            cf_cmd,
             **cf_kwargs,
         )
         url_found = threading.Event()
@@ -681,7 +690,11 @@ def _run_up(args: argparse.Namespace) -> int:
                         except ValueError:
                             cfg_pub = ""
                         t_mode = _resolve_tunnel_mode(args.tunnel, configured_public_url=cfg_pub)
-                        pub_url, cf_proc = _start_tunnel(t_mode, port)
+                        pub_url, cf_proc = _start_tunnel(
+                            t_mode,
+                            port,
+                            tunnel_protocol=getattr(args, "tunnel_protocol", "http2"),
+                        )
                         if cf_proc is not None:
                             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
                         _sync_tunnel_after_start(port, setup_tok, env_file, post_env, t_mode, pub_url)
@@ -918,7 +931,11 @@ def _run_up(args: argparse.Namespace) -> int:
             sys.stderr.write(f"[ERROR] GemBridge failed to become healthy on http://{probe_host}:{port}/health\n")
             return 1
 
-        public_url, cf_proc = _start_tunnel(tunnel_mode, port)
+        public_url, cf_proc = _start_tunnel(
+            tunnel_mode,
+            port,
+            tunnel_protocol=getattr(args, "tunnel_protocol", "http2"),
+        )
         if cf_proc is not None:
             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
         _sync_tunnel_after_start(port, token, env_file, env_map, tunnel_mode, public_url)
@@ -1101,6 +1118,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_up.add_argument("--ui-cidrs", default="", help="Comma-separated private LAN/Tailscale CIDRs allowed for /ui (used with --ui-lan)")
     p_up.add_argument("--tunnel", choices=("auto", "quick", "funnel", "none"), default="auto", help="HTTPS tunnel mode (auto respects custom --public-url, else prefers Tailscale Funnel > cloudflared)")
+    p_up.add_argument("--tunnel-protocol", choices=("auto", "http2", "quic"), default="http2", help="cloudflared quick-tunnel transport protocol (default: http2 for China/Asia UDP safety; quic avoids TCP HoL; auto lets cloudflared negotiate)")
     p_up.add_argument("--public-url", default="", help="Custom public origin behind your own reverse proxy, e.g. https://mcp.example.com (implies --tunnel none)")
     p_up.add_argument("--setup", action="store_true", help="Open loopback-only First-Run Setup Wizard at /ui (disables public tunnels)")
     p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default)")

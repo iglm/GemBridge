@@ -23,7 +23,7 @@ from ..oauth_server import (
     _resolve_public_base_url,
     _sha256_hex,
 )
-from .dispatch import SUPPORTED_MCP_VERSIONS, handle_jsonrpc_message
+from .dispatch import SUPPORTED_MCP_VERSIONS, forget_session_protocol_version, handle_jsonrpc_message
 from .schemas import _compact_json, get_tool_write_lane
 
 if TYPE_CHECKING:
@@ -1074,6 +1074,7 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
         closed = 0
         if rt.consume_issued_session(raw_sid):
             rt.forget_session_by_id(raw_sid)
+            forget_session_protocol_version(rt, raw_sid)
             closed = rt.notify_hub.close_session(f"sid:{raw_sid}", sid_only=True)
         if closed > 0:
             rt.audit_event(ip, "DELETE", ep_path, 204, {"unauth_teardown": True, "closed_streams": closed})
@@ -1099,6 +1100,7 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
     if existing_sid:
         rt.forget_session_by_id(existing_sid)
+        forget_session_protocol_version(rt, existing_sid)
         rt.consume_issued_session(existing_sid)
     closed = rt.notify_hub.close_session(existing_sid) if existing_sid else 0
     rt.audit_event(rt.client_ip(request), "DELETE", ep_path, 200, {"session_id": existing_sid, "closed_streams": closed})

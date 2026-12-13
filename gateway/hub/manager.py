@@ -12,6 +12,7 @@ pluggable `BaseTransport` implementations (`StdioTransport`, `HttpTransport`).
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import contextvars
 import hashlib
@@ -98,6 +99,48 @@ from .transport import (
 
 log = logging.getLogger("gembridge.mcp_hub")
 
+DEFAULT_MAX_WARM_STDIO = 2
+DEFAULT_BROWSER_IDLE_TIMEOUT_SEC = 180.0
+DEFAULT_OPTIMIZE_THRESHOLD = 12
+DEFAULT_OPTIMIZE_MAX_DIRECT_TOTAL = 20
+DEFAULT_OPTIMIZE_MAX_DIRECT_SCHEMA_CHARS = 8192
+AUTO_INLINE_SCHEMA_MAX_MATCHES = 6
+
+
+def _compact_input_schema(
+    schema: dict[str, Any],
+    *,
+    max_desc_chars: int = 160,
+    _depth: int = 0,
+) -> dict[str, Any]:
+    """Return a compact copy of a tool JSON inputSchema preserving all structural/typing fields."""
+    if _depth > 6 or not isinstance(schema, dict):
+        return schema if isinstance(schema, dict) else {"type": "object", "properties": {}}
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in ("$schema", "examples"):
+            continue
+        if k == "description" and isinstance(v, str):
+            s = v.strip()
+            if len(s) > max_desc_chars:
+                s = s[: max_desc_chars - 3] + "..."
+            if s:
+                out[k] = s
+        elif k == "properties" and isinstance(v, dict):
+            out[k] = {
+                str(pk): (
+                    _compact_input_schema(pv, max_desc_chars=max_desc_chars, _depth=_depth + 1)
+                    if isinstance(pv, dict)
+                    else pv
+                )
+                for pk, pv in v.items()
+            }
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _compact_input_schema(v, max_desc_chars=max_desc_chars, _depth=_depth + 1)
+        else:
+            out[k] = v
+    return out
+
 _FEDERATION_CTX: contextvars.ContextVar[tuple[tuple[str, ...], int]] = contextvars.ContextVar(
     "gembridge_federation_ctx",
     default=((), 0),
@@ -147,6 +190,8 @@ class McpHub:
         probe_timeout_sec: float = DEFAULT_PROBE_TIMEOUT_SEC,
         init_timeout_sec: float = DEFAULT_INIT_TIMEOUT_SEC,
         idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
+        browser_idle_timeout_sec: float = DEFAULT_BROWSER_IDLE_TIMEOUT_SEC,
+        max_warm_stdio: int = DEFAULT_MAX_WARM_STDIO,
         reap_interval_sec: float = DEFAULT_REAP_INTERVAL_SEC,
         grace_shutdown_sec: float = DEFAULT_GRACE_SHUTDOWN_SEC,
         cache_ttl_sec: float | None = None,
@@ -186,6 +231,8 @@ class McpHub:
         self.probe_timeout_sec = max(1.0, float(probe_timeout_sec))
         self.init_timeout_sec = max(1.0, float(init_timeout_sec))
         self.idle_timeout_sec = max(1.0, float(idle_timeout_sec))
+        self.browser_idle_timeout_sec = max(1.0, float(browser_idle_timeout_sec))
+        self.max_warm_stdio = max(0, int(max_warm_stdio))
         self.reap_interval_sec = max(0.05, float(reap_interval_sec))
         self.grace_shutdown_sec = max(0.1, float(grace_shutdown_sec))
         if cache_ttl_sec is None:
@@ -211,6 +258,7 @@ class McpHub:
         self._prewarm_attempted_at: dict[str, float] = {}
         self._prewarm_cooldown_sec: float = 300.0
         self._runtimes: dict[str, _ServerRuntime] = {}
+        self._warm_stdio_lru: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._hub_jobs: dict[str, _HubJob] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -772,11 +820,6 @@ class McpHub:
         cached_updated_at = entry.get("cached_tools_updated_at")
         if not isinstance(cached_updated_at, (int, float)) or isinstance(cached_updated_at, bool):
             cached_updated_at = None
-        cache_age_sec = (
-            max(0.0, time.time() - float(cached_updated_at))
-            if cached_updated_at is not None
-            else None
-        )
         live_tool_count = rt.last_live_tool_count if rt else None
         is_http = entry.get("transport", "stdio") == "http"
         masked_url, url_q_secrets = redact_url_secrets(entry.get("url", "")) if is_http else ("", [])
@@ -806,7 +849,6 @@ class McpHub:
             "cached_tool_count": len(cached_tools),
             "live_tool_count": live_tool_count,
             "cached_tools_updated_at": cached_updated_at,
-            "cached_tools_age_sec": cache_age_sec,
             "cached_tools_stale": (
                 live_tool_count is not None and live_tool_count != len(cached_tools)
             ),
@@ -1765,6 +1807,7 @@ class McpHub:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
             prev_entry = self._servers.pop(hub_name)
             prev_rt = self._runtimes.pop(hub_name, None)
+            self._warm_stdio_lru.pop(hub_name, None)
             self._rebuild_exposed_index_locked()
             seq, payload = self._snapshot_config_for_persist_locked()
         try:
@@ -1878,14 +1921,43 @@ class McpHub:
         self._emit_tools_changed()
         return {"ok": True, "cleared": cleared, "server": masked}
 
+    @staticmethod
+    def _estimate_tools_schema_chars(server_name: str, tools: Sequence[dict[str, Any]]) -> int:
+        items: list[dict[str, Any]] = []
+        for tdef in tools:
+            if not isinstance(tdef, dict):
+                continue
+            raw_tname = str(tdef.get("name") or "").strip()
+            if not raw_tname:
+                continue
+            desc = str(tdef.get("description") or "").strip()
+            tagged_desc = f"[{server_name}] {desc}" if desc else f"[{server_name}] {raw_tname}"
+            schema = tdef.get("inputSchema")
+            if not isinstance(schema, dict):
+                schema = {"type": "object", "properties": {}}
+            item: dict[str, Any] = {
+                "name": make_exposed_tool_name(server_name, raw_tname),
+                "description": tagged_desc,
+                "inputSchema": schema,
+            }
+            ann = tdef.get("annotations")
+            if isinstance(ann, dict) and ann:
+                item["annotations"] = ann
+            items.append(item)
+        if not items:
+            return 0
+        return len(json.dumps(items, ensure_ascii=False, separators=(",", ":")))
+
     def _optimize_modes_core(
         self,
         *,
         strategy: str = "smart",
-        threshold: int = 5,
-        max_direct_total: int = 10,
+        threshold: int = DEFAULT_OPTIMIZE_THRESHOLD,
+        max_direct_total: int = DEFAULT_OPTIMIZE_MAX_DIRECT_TOTAL,
+        max_direct_schema_chars: int = DEFAULT_OPTIMIZE_MAX_DIRECT_SCHEMA_CHARS,
     ) -> tuple[
         str,
+        int,
         int,
         int,
         list[dict[str, Any]],
@@ -1897,6 +1969,7 @@ class McpHub:
             raise ValueError(f"Invalid optimize strategy {strategy!r}")
         lim = max(1, min(100, int(threshold)))
         budget = max(lim, min(100, int(max_direct_total)))
+        max_schema = max(512, int(max_direct_schema_chars))
         changed: list[dict[str, Any]] = []
         prev_modes: list[tuple[str, dict[str, Any], str]] = []
         persist_item: tuple[int, dict[str, Any]] | None = None
@@ -1915,7 +1988,16 @@ class McpHub:
                 elif strat == "all_direct":
                     nxt = "direct"
                 else:
-                    if t_cnt > lim or (t_cnt > 0 and direct_used + t_cnt > budget):
+                    schema_chars = (
+                        self._estimate_tools_schema_chars(name, entry.get("cached_tools", []))
+                        if t_cnt > 0
+                        else 0
+                    )
+                    if (
+                        t_cnt > lim
+                        or (t_cnt > 0 and schema_chars > max_schema)
+                        or (t_cnt > 0 and direct_used + t_cnt > budget)
+                    ):
                         nxt = "catalog"
                     else:
                         nxt = "direct"
@@ -1927,7 +2009,7 @@ class McpHub:
             if changed:
                 self._rebuild_exposed_index_locked()
                 persist_item = self._snapshot_config_for_persist_locked()
-        return strat, lim, budget, changed, prev_modes, persist_item
+        return strat, lim, budget, max_schema, changed, prev_modes, persist_item
 
     def _rollback_optimize_modes_locked(
         self,
@@ -1945,14 +2027,16 @@ class McpHub:
         self,
         *,
         strategy: str = "smart",
-        threshold: int = 5,
-        max_direct_total: int = 10,
+        threshold: int = DEFAULT_OPTIMIZE_THRESHOLD,
+        max_direct_total: int = DEFAULT_OPTIMIZE_MAX_DIRECT_TOTAL,
+        max_direct_schema_chars: int = DEFAULT_OPTIMIZE_MAX_DIRECT_SCHEMA_CHARS,
     ) -> dict[str, Any]:
         """Batch-optimize server modes (`smart`, `all_catalog`, or `all_direct`) to prevent cloud tool bloat."""
-        strat, lim, budget, changed, prev_modes, persist_item = self._optimize_modes_core(
+        strat, lim, budget, max_schema, changed, prev_modes, persist_item = self._optimize_modes_core(
             strategy=strategy,
             threshold=threshold,
             max_direct_total=max_direct_total,
+            max_direct_schema_chars=max_direct_schema_chars,
         )
         if persist_item is not None:
             try:
@@ -1968,6 +2052,7 @@ class McpHub:
             "strategy": strat,
             "threshold": lim,
             "max_direct_total": budget,
+            "max_direct_schema_chars": max_schema,
             "changed_count": len(changed),
             "changed": changed,
             "summary": self.get_ui_summary(),
@@ -1977,15 +2062,17 @@ class McpHub:
         self,
         *,
         strategy: str = "smart",
-        threshold: int = 5,
-        max_direct_total: int = 10,
+        threshold: int = DEFAULT_OPTIMIZE_THRESHOLD,
+        max_direct_total: int = DEFAULT_OPTIMIZE_MAX_DIRECT_TOTAL,
+        max_direct_schema_chars: int = DEFAULT_OPTIMIZE_MAX_DIRECT_SCHEMA_CHARS,
     ) -> dict[str, Any]:
         """Async variant of `optimize_modes` persisting config off the event loop."""
         self._capture_loop()
-        strat, lim, budget, changed, prev_modes, persist_item = self._optimize_modes_core(
+        strat, lim, budget, max_schema, changed, prev_modes, persist_item = self._optimize_modes_core(
             strategy=strategy,
             threshold=threshold,
             max_direct_total=max_direct_total,
+            max_direct_schema_chars=max_direct_schema_chars,
         )
         if persist_item is not None:
             try:
@@ -2001,6 +2088,7 @@ class McpHub:
             "strategy": strat,
             "threshold": lim,
             "max_direct_total": budget,
+            "max_direct_schema_chars": max_schema,
             "changed_count": len(changed),
             "changed": changed,
             "summary": self.get_ui_summary(),
@@ -2057,7 +2145,7 @@ class McpHub:
                 for entry in self._servers.values()
                 if entry.get("enabled", False) and entry.get("mode") == "catalog"
             )
-            exposed_hub = direct_tools + (2 if catalog_count > 0 else 0)
+            exposed_hub = direct_tools + (3 if catalog_count > 0 else 0)
         return {
             "servers": servers,
             "total_bridged_tools": total_bridged,
@@ -2124,8 +2212,8 @@ class McpHub:
         Build MCP `tools/list` entries for enabled bridged servers:
         - `direct` mode: `<server>__<tool>` (<=64 chars, skips mutating tools when `read_only=True`,
           preserving collision naming identical to `_exposed_index`).
-        - `catalog` mode: if >=1 enabled server uses `catalog`, appends ONLY 2 meta-tools
-          (`mcp_hub_search` and `mcp_hub_call`); when 0 servers use `catalog`, injects 0 meta-tools.
+        - `catalog` mode: if >=1 enabled server uses `catalog`, appends 3 compact meta-tools
+          (`mcp_hub_search`, `mcp_hub_call_ro`, `mcp_hub_call`); when 0 servers use `catalog`, injects 0 meta-tools.
         """
         tools: list[dict[str, Any]] = []
         used_names: set[str] = set()
@@ -2186,40 +2274,21 @@ class McpHub:
             tools.append(
                 {
                     "name": "mcp_hub_search",
-                    "description": (
-                        "Search bridged local MCP tools by keyword or server name. "
-                        "Returns compact tool metadata (including required_args) by default; "
-                        "pass include_schema=true to inspect full JSON inputSchema before calling mcp_hub_call."
-                    ),
+                    "description": "Search catalog MCP tools by keyword/server. Auto-inlines inputSchema when <=6 matches.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Optional space-separated keywords to match against server, tool name, or description.",
-                                "default": "",
-                            },
-                            "server": {
-                                "type": "string",
-                                "description": "Optional exact MCP server name filter.",
-                                "default": "",
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": 100,
-                                "default": 25,
-                            },
+                            "query": {"type": "string", "default": ""},
+                            "server": {"type": "string", "default": ""},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
                             "include_schema": {
                                 "type": "boolean",
-                                "description": "When true, include full inputSchema for each matched tool (default false omits verbose schemas).",
-                                "default": False,
+                                "description": "Omit=auto (<=6 matches).",
                             },
                         },
                         "additionalProperties": False,
                     },
                     "annotations": {
-                        "title": "Search Bridged MCP Tools",
                         "readOnlyHint": True,
                         "destructiveHint": False,
                         "idempotentHint": True,
@@ -2229,54 +2298,51 @@ class McpHub:
             )
             tools.append(
                 {
-                    "name": "mcp_hub_call",
-                    "description": (
-                        "Invoke a bridged local MCP tool by server name, tool name, and arguments "
-                        "(call mcp_hub_search first to inspect available tools and schemas)."
-                    ),
+                    "name": "mcp_hub_call_ro",
+                    "description": "Call a read-only catalog MCP tool (rejects write tools with 403).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "server": {
-                                "type": "string",
-                                "description": "Configured MCP server name.",
-                            },
-                            "tool": {
-                                "type": "string",
-                                "description": "Original tool name exposed by that MCP server.",
-                            },
-                            "arguments": {
-                                "type": "object",
-                                "description": "Tool arguments object.",
-                                "default": {},
-                            },
-                            "wait_sec": {
-                                "type": "number",
-                                "minimum": 0,
-                                "maximum": 45,
-                                "description": (
-                                    "Optional sync wait budget (seconds, 0..45). Pass 0 to launch in background "
-                                    "immediately and poll via job_status(job_id='hub_...', wait_sec=25)."
-                                ),
-                            },
+                            "server": {"type": "string"},
+                            "tool": {"type": "string"},
+                            "arguments": {"type": "object", "default": {}},
+                            "wait_sec": {"type": "number", "minimum": 0, "maximum": 45},
+                        },
+                        "required": ["server", "tool"],
+                        "additionalProperties": False,
+                    },
+                    "annotations": {
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "openWorldHint": True,
+                    },
+                }
+            )
+            tools.append(
+                {
+                    "name": "mcp_hub_call",
+                    "description": "Call a catalog MCP tool (use mcp_hub_call_ro for reads; wait_sec=0 async).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "server": {"type": "string"},
+                            "tool": {"type": "string"},
+                            "arguments": {"type": "object", "default": {}},
+                            "wait_sec": {"type": "number", "minimum": 0, "maximum": 45},
                         },
                         "required": ["server", "tool"],
                         "additionalProperties": False,
                     },
                     "annotations": (
                         {
-                            "title": "Call Bridged MCP Tool (Read-Only)",
                             "readOnlyHint": True,
                             "destructiveHint": False,
-                            "idempotentHint": False,
                             "openWorldHint": True,
                         }
                         if read_only
                         else {
-                            "title": "Call Bridged MCP Tool",
                             "readOnlyHint": False,
                             "destructiveHint": True,
-                            "idempotentHint": False,
                             "openWorldHint": True,
                         }
                     ),
@@ -2326,7 +2392,7 @@ class McpHub:
         limit: int = 25,
         *,
         read_only: bool = False,
-        include_schema: bool = False,
+        include_schema: bool | str | None = None,
     ) -> dict[str, Any]:
         """Search enabled bridged tools across catalog and direct servers."""
         q_norm = str(query or "").strip().lower()
@@ -2336,7 +2402,10 @@ class McpHub:
             lim = max(1, min(100, int(limit)))
         except (TypeError, ValueError):
             lim = 25
-        inc_schema = bool(include_schema)
+        auto_mode = include_schema is None or (
+            isinstance(include_schema, str) and include_schema.strip().lower() == "auto"
+        )
+        explicit_inc = False if auto_mode else bool(include_schema)
 
         with self._config_lock:
             ordered = sorted(
@@ -2346,7 +2415,7 @@ class McpHub:
             snapshot = [(n, dict(c)) for n, c in ordered]
             rev_index = dict(self._reverse_exposed_index)
 
-        all_matches: list[dict[str, Any]] = []
+        raw_matches: list[tuple[str, dict[str, Any], str, bool, str, dict[str, Any]]] = []
         for srv_name, srv_cfg in snapshot:
             if not srv_cfg.get("enabled", False):
                 continue
@@ -2366,36 +2435,59 @@ class McpHub:
                 schema = tdef.get("inputSchema")
                 if not isinstance(schema, dict):
                     schema = {"type": "object", "properties": {}}
-                raw_req = schema.get("required")
-                required_args = (
-                    [str(r) for r in raw_req if isinstance(r, str)]
-                    if isinstance(raw_req, list)
-                    else []
-                )
-                disp_desc = desc
-                if not inc_schema and len(disp_desc) > 200:
-                    disp_desc = disp_desc[:197] + "..."
-                entry: dict[str, Any] = {
-                    "name": raw_tname,
-                    "tool": raw_tname,
-                    "server": srv_name,
-                    "mode": srv_cfg.get("mode", "direct"),
-                    "read_only": is_ro,
-                    "description": disp_desc,
-                    "required_args": required_args,
-                }
-                if srv_cfg.get("mode") == "direct":
-                    entry["exposed_name"] = rev_index.get((srv_name, raw_tname)) or make_exposed_tool_name(
-                        srv_name, raw_tname
-                    )
-                if inc_schema:
-                    entry["inputSchema"] = schema
-                all_matches.append(entry)
+                raw_matches.append((srv_name, srv_cfg, raw_tname, is_ro, desc, schema))
 
-        returned = all_matches[:lim]
+        exact_lookup = bool(server_filter and q_norm) and any(
+            m[2].lower() == q_norm for m in raw_matches
+        )
+        if auto_mode:
+            auto_inline_all = 0 < len(raw_matches) <= AUTO_INLINE_SCHEMA_MAX_MATCHES
+            if exact_lookup and not auto_inline_all:
+                raw_matches.sort(key=lambda m: (0 if m[2].lower() == q_norm else 1))
+            inc_schema = auto_inline_all or exact_lookup
+        else:
+            auto_inline_all = False
+            inc_schema = explicit_inc
+
+        returned: list[dict[str, Any]] = []
+        for srv_name, srv_cfg, raw_tname, is_ro, desc, schema in raw_matches[:lim]:
+            raw_req = schema.get("required")
+            required_args = (
+                [str(r) for r in raw_req if isinstance(r, str)]
+                if isinstance(raw_req, list)
+                else []
+            )
+            if explicit_inc:
+                disp_desc = desc
+                item_schema: dict[str, Any] | None = schema
+            elif auto_mode:
+                disp_desc = (desc[:197] + "...") if len(desc) > 200 else desc
+                inline_this = auto_inline_all or (exact_lookup and raw_tname.lower() == q_norm)
+                item_schema = _compact_input_schema(schema) if inline_this else None
+            else:
+                disp_desc = (desc[:197] + "...") if len(desc) > 200 else desc
+                item_schema = None
+
+            entry: dict[str, Any] = {
+                "name": raw_tname,
+                "tool": raw_tname,
+                "server": srv_name,
+                "mode": srv_cfg.get("mode", "direct"),
+                "read_only": is_ro,
+                "description": disp_desc,
+                "required_args": required_args,
+            }
+            if srv_cfg.get("mode") == "direct":
+                entry["exposed_name"] = rev_index.get((srv_name, raw_tname)) or make_exposed_tool_name(
+                    srv_name, raw_tname
+                )
+            if item_schema is not None:
+                entry["inputSchema"] = item_schema
+            returned.append(entry)
+
         return {
             "ok": True,
-            "total_matches": len(all_matches),
+            "total_matches": len(raw_matches),
             "returned": len(returned),
             "include_schema": inc_schema,
             "tools": returned,
@@ -2406,6 +2498,7 @@ class McpHub:
         arguments: dict[str, Any],
         *,
         read_only: bool,
+        include_structured_content: bool = True,
     ) -> dict[str, Any]:
         query = str(arguments.get("query") or "")
         server_filter = str(arguments.get("server") or "")
@@ -2413,7 +2506,11 @@ class McpHub:
             limit = max(1, min(100, int(arguments.get("limit", 25))))
         except (TypeError, ValueError):
             limit = 25
-        include_schema = bool(arguments.get("include_schema", False))
+        raw_inc = arguments.get("include_schema", None)
+        if raw_inc is None or (isinstance(raw_inc, str) and raw_inc.strip().lower() == "auto"):
+            include_schema: bool | None = None
+        else:
+            include_schema = bool(raw_inc)
         data = self.search_tools(
             query,
             server=server_filter,
@@ -2421,26 +2518,29 @@ class McpHub:
             read_only=read_only,
             include_schema=include_schema,
         )
-        return {
+        out: dict[str, Any] = {
             "content": [{"type": "text", "text": json.dumps(data, separators=(",", ":"), ensure_ascii=False)}],
-            "structuredContent": data,
             "isError": False,
         }
+        if include_structured_content:
+            out["structuredContent"] = data
+        return out
 
     def is_bridged_tool_readonly(self, name: str, arguments: dict[str, Any] | None = None) -> bool:
         """
         Fail-closed read-only check for dynamically exposed Hub tools and Hub meta-tools.
 
         Returns True ONLY when the resolved enabled server + cached tool definition is explicitly
-        confirmed read-only by `_is_bridged_tool_readonly(cfg, tool_def)` (or `mcp_hub_search`
-        when at least one catalog server is enabled). Unknown, disabled, uncached, or mutating
-        tools strictly return False.
+        confirmed read-only by `_is_bridged_tool_readonly(cfg, tool_def)` (or `mcp_hub_search` /
+        `mcp_hub_call_ro` when at least one catalog server is enabled, since `mcp_hub_call_ro`
+        unconditionally enforces fail-closed read-only execution). Unknown, disabled, uncached, or
+        mutating tools strictly return False.
         """
         tname = str(name or "").strip()
         if not tname:
             return False
 
-        if tname == "mcp_hub_search":
+        if tname in ("mcp_hub_search", "mcp_hub_call_ro"):
             return self._has_enabled_catalog_server()
 
         with self._config_lock:
@@ -2479,17 +2579,22 @@ class McpHub:
         *,
         read_only: bool = False,
         writes_paused: bool = False,
+        include_structured_content: bool = True,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Dispatch `mcp_hub_search`, `mcp_hub_call`, or a `direct`-mode `<server>__<tool>`."""
+        """Dispatch `mcp_hub_search`, `mcp_hub_call_ro`, `mcp_hub_call`, or a `direct`-mode `<server>__<tool>`."""
         self._capture_loop()
         args = arguments if isinstance(arguments, dict) else {}
 
         if name == "mcp_hub_search":
             if not self._has_enabled_catalog_server():
                 return False, None
-            return True, self._search_catalog_tools(args, read_only=read_only)
+            return True, self._search_catalog_tools(
+                args,
+                read_only=read_only,
+                include_structured_content=include_structured_content,
+            )
 
-        if name == "mcp_hub_call":
+        if name in ("mcp_hub_call", "mcp_hub_call_ro"):
             if not self._has_enabled_catalog_server():
                 return False, None
             srv = str(args.get("server") or "").strip()
@@ -2500,7 +2605,7 @@ class McpHub:
             if not srv or not tool or not isinstance(targs, dict):
                 return True, self._make_error_result(
                     400,
-                    "mcp_hub_call requires non-empty string 'server', 'tool', and object 'arguments'",
+                    f"{name} requires non-empty string 'server', 'tool', and object 'arguments'",
                 )
             wait_opt: float | None = None
             if "wait_sec" in args and args["wait_sec"] is not None:
@@ -2511,13 +2616,15 @@ class McpHub:
                     wait_opt = min(45.0, w_val)
                 except (TypeError, ValueError):
                     return True, self._make_error_result(400, "'wait_sec' must be a number in 0..45")
+            is_ro_meta = name == "mcp_hub_call_ro"
             res = await self.call_tool(
                 tool,
                 targs,
-                read_only=read_only,
+                read_only=True if is_ro_meta else read_only,
                 writes_paused=writes_paused,
                 server_name=srv,
                 wait_sec=wait_opt,
+                _ro_meta_call=(is_ro_meta and not read_only),
             )
             return True, res
 
@@ -2549,6 +2656,153 @@ class McpHub:
     def _build_roots_list(self, server_name: str) -> list[dict[str, str]]:
         return self._stdio_transport.build_roots_list(server_name)
 
+    def _effective_idle_timeout_sec(self, name: str, srv_cfg: dict[str, Any] | None) -> float:
+        base = self.idle_timeout_sec
+        if not isinstance(srv_cfg, dict) or srv_cfg.get("transport", "stdio") != "stdio":
+            return base
+        low_name = name.strip().lower()
+        if low_name in ("chrome-devtools", "playwright") or "chrome-devtools" in low_name or "playwright" in low_name:
+            return min(base, self.browser_idle_timeout_sec)
+        cmd_args = " ".join(
+            [str(srv_cfg.get("command") or ""), *(str(a) for a in (srv_cfg.get("args") or ()))]
+        ).lower()
+        if "chrome-devtools-mcp" in cmd_args or "@playwright/mcp" in cmd_args or "playwright-mcp" in cmd_args:
+            return min(base, self.browser_idle_timeout_sec)
+        return base
+
+    def _touch_warm_stdio_lru(self, name: str) -> None:
+        with self._config_lock:
+            entry = self._servers.get(name)
+            if (
+                entry is not None
+                and entry.get("transport", "stdio") == "stdio"
+                and not entry.get("keep_alive", False)
+            ):
+                self._warm_stdio_lru[name] = time.monotonic()
+                self._warm_stdio_lru.move_to_end(name)
+            else:
+                self._warm_stdio_lru.pop(name, None)
+
+    def _discard_warm_stdio_lru(self, name: str) -> None:
+        with self._config_lock:
+            self._warm_stdio_lru.pop(name, None)
+
+    async def _stop_if_evictable_warm(self, name: str) -> bool:
+        """Stop an idle non-keep_alive warm stdio runtime under `lifecycle_lock` without interrupting RPCs."""
+        rt = self._runtimes.get(name)
+        if rt is None:
+            self._discard_warm_stdio_lru(name)
+            return False
+        async with rt.lifecycle_lock:
+            if rt.transport != "stdio" or not rt.is_running():
+                self._discard_warm_stdio_lru(name)
+                return False
+            with self._config_lock:
+                srv_cfg = self._servers.get(name)
+                keep_alive = bool(srv_cfg.get("keep_alive", False)) if srv_cfg else False
+            if keep_alive:
+                self._discard_warm_stdio_lru(name)
+                return False
+            if rt.pending or rt.active_calls > 0:
+                return False
+            await self._terminate_process(rt)
+            return True
+
+    async def _evict_warm_stdio_excess(self, *, exclude: str | None = None) -> list[str]:
+        """Evict oldest idle non-keep_alive warm stdio servers whenever running warm count exceeds `max_warm_stdio`."""
+        with self._config_lock:
+            for nm in list(self._warm_stdio_lru.keys()):
+                rt_i = self._runtimes.get(nm)
+                cfg_i = self._servers.get(nm)
+                if (
+                    rt_i is None
+                    or rt_i.transport != "stdio"
+                    or not rt_i.is_running()
+                    or (cfg_i is not None and cfg_i.get("keep_alive", False))
+                ):
+                    self._warm_stdio_lru.pop(nm, None)
+            lru_order = list(self._warm_stdio_lru.keys())
+
+        excess = len(lru_order) - self.max_warm_stdio
+        if excess <= 0:
+            return []
+        evicted: list[str] = []
+        for nm in lru_order:
+            if self.max_warm_stdio > 0 and exclude and nm == exclude:
+                continue
+            try:
+                stopped = await self._stop_if_evictable_warm(nm)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("Warm-pool LRU eviction failed for %s: %s", nm, exc)
+                stopped = False
+            if stopped:
+                evicted.append(nm)
+                excess -= 1
+                if excess <= 0:
+                    break
+        return evicted
+
+    async def invalidate_workspace_runtimes(self, *, force_all_stdio: bool = False) -> list[str]:
+        """Stop idle stdio runtimes whose workspace/env `launch_fp` drifted or that sit in the warm-pool."""
+        self._capture_loop()
+        stopped: list[str] = []
+        for name, rt in list(self._runtimes.items()):
+            if rt.transport != "stdio" or not rt.is_running():
+                continue
+            srv_cfg = self._get_server_cfg_snapshot(name)
+            cur_fp = self._stdio_transport.compute_launch_fingerprint(srv_cfg) if srv_cfg is not None else ""
+            keep_alive = bool(srv_cfg.get("keep_alive", False)) if srv_cfg is not None else False
+            drifted = srv_cfg is None or rt.launch_fp != cur_fp
+            if not (force_all_stdio or drifted or not keep_alive):
+                continue
+            async with rt.lifecycle_lock:
+                if rt.transport != "stdio" or not rt.is_running():
+                    continue
+                if rt.pending or rt.active_calls > 0:
+                    # Preserve active RPC; stale rt.launch_fp forces clean restart on next call
+                    continue
+                await self._terminate_process(rt)
+                stopped.append(name)
+        return stopped
+
+    def schedule_invalidate_workspace_runtimes(self) -> bool:
+        """Thread-safe trigger for `ui_bridge.py` when `workspace_root` or `security_profile` changes."""
+        if self._closed:
+            return False
+        has_running_stdio = any(
+            rt.transport == "stdio" and rt.is_running()
+            for rt in list(self._runtimes.values())
+        )
+        if not has_running_stdio:
+            return False
+
+        cur_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            cur_loop = asyncio.get_running_loop()
+            if self._loop is None or self._loop.is_closed():
+                self._loop = cur_loop
+        except RuntimeError:
+            cur_loop = None
+
+        target_loop = self._loop if (self._loop is not None and not self._loop.is_closed()) else None
+        if cur_loop is not None and (target_loop is None or target_loop is cur_loop):
+            cur_loop.create_task(
+                self.invalidate_workspace_runtimes(),
+                name="mcp-hub-invalidate-workspace",
+            )
+            return True
+
+        if target_loop is not None and target_loop.is_running():
+            coro = self.invalidate_workspace_runtimes()
+            try:
+                target_loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+                return True
+            except RuntimeError:
+                coro.close()
+        return False
+
     def _ensure_reaper_running(self) -> None:
         if self._closed:
             return
@@ -2577,7 +2831,8 @@ class McpHub:
                         continue
                     if rt.pending or rt.active_calls > 0:
                         continue
-                    if rt.last_used > 0 and (now - rt.last_used) >= self.idle_timeout_sec:
+                    eff_idle = self._effective_idle_timeout_sec(name, srv_cfg)
+                    if rt.last_used > 0 and (now - rt.last_used) >= eff_idle:
                         to_reap.append(name)
                 for name in to_reap:
                     try:
@@ -2586,6 +2841,12 @@ class McpHub:
                         return
                     except Exception as exc:
                         log.debug("Idle reap failed for %s: %s", name, exc)
+                try:
+                    await asyncio.shield(self._evict_warm_stdio_excess())
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    log.debug("Warm-pool LRU reap failed: %s", exc)
         except asyncio.CancelledError:
             return
 
@@ -2645,6 +2906,8 @@ class McpHub:
 
     async def _terminate_process(self, rt: _ServerRuntime) -> None:
         """Delegate teardown to the active runtime's transport."""
+        self._discard_warm_stdio_lru(rt.name)
+        rt.launch_fp = ""
         transport = self._transports.get(rt.transport) or self._stdio_transport
         await transport.stop(rt)
 
@@ -2675,13 +2938,15 @@ class McpHub:
                 return False
             with self._config_lock:
                 srv_cfg = self._servers.get(name)
-                keep_alive = bool(srv_cfg.get("keep_alive", False)) if srv_cfg else False
+                srv_cfg_copy = dict(srv_cfg) if isinstance(srv_cfg, dict) else None
+                keep_alive = bool(srv_cfg_copy.get("keep_alive", False)) if srv_cfg_copy else False
             if keep_alive:
                 return False
             if rt.pending or rt.active_calls > 0:
                 return False
             now = time.monotonic()
-            if rt.last_used <= 0 or (now - rt.last_used) < self.idle_timeout_sec:
+            eff_idle = self._effective_idle_timeout_sec(name, srv_cfg_copy)
+            if rt.last_used <= 0 or (now - rt.last_used) < eff_idle:
                 return False
             await self._terminate_process(rt)
             return True
@@ -3008,13 +3273,24 @@ class McpHub:
 
         transport_kind = str(srv_cfg.get("transport", "stdio") or "stdio").strip().lower()
         transport = self._get_transport(transport_kind)
+        launch_fp = (
+            self._stdio_transport.compute_launch_fingerprint(srv_cfg)
+            if transport_kind == "stdio"
+            else ""
+        )
         rt = self._get_runtime(name)
         async with rt.lifecycle_lock:
             if reset_circuit:
                 rt.restart_timestamps.clear()
                 rt.circuit_open_until = 0.0
 
-            if rt.transport == transport_kind and transport.is_running(rt) and rt.initialized and rt.config_fp == fp:
+            if (
+                rt.transport == transport_kind
+                and transport.is_running(rt)
+                and rt.initialized
+                and rt.config_fp == fp
+                and (transport_kind != "stdio" or rt.launch_fp == launch_fp)
+            ):
                 rt.last_used = time.monotonic()
                 rt.loop = loop
                 if acquire_call:
@@ -3042,6 +3318,7 @@ class McpHub:
             rt.initialized = False
             rt.auth_required = False
             rt.config_fp = fp
+            rt.launch_fp = launch_fp
             rt.last_error = ""
 
             try:
@@ -3073,7 +3350,8 @@ class McpHub:
         *,
         timeout_sec: float | None = None,
         auto_catalog: bool = False,
-        auto_catalog_threshold: int = 5,
+        auto_catalog_threshold: int = DEFAULT_OPTIMIZE_THRESHOLD,
+        auto_catalog_max_schema_chars: int = DEFAULT_OPTIMIZE_MAX_DIRECT_SCHEMA_CHARS,
     ) -> dict[str, Any]:
         """
         Probe a configured MCP server: start temporarily (or reuse running), send
@@ -3111,6 +3389,11 @@ class McpHub:
                 raise KeyError(f"Server '{hub_name}' was deleted during probe")
             current_mtime = await asyncio.to_thread(self._entry_source_mtime, srv_cfg_snap)
 
+            schema_chars = (
+                self._estimate_tools_schema_chars(hub_name, normalized)
+                if auto_catalog and normalized
+                else 0
+            )
             persist_item: tuple[int, dict[str, Any]] | None = None
             rollback_info: dict[str, Any] | None = None
             with self._config_lock:
@@ -3118,7 +3401,10 @@ class McpHub:
                     raise KeyError(f"Server '{hub_name}' was deleted during probe")
                 entry = self._servers[hub_name]
                 previous_mode = entry.get("mode")
-                if auto_catalog and len(normalized) > max(1, int(auto_catalog_threshold)):
+                if auto_catalog and (
+                    len(normalized) > max(1, int(auto_catalog_threshold))
+                    or (len(normalized) > 0 and schema_chars > max(512, int(auto_catalog_max_schema_chars)))
+                ):
                     if previous_mode != "catalog":
                         auto_switched = True
                 cache_changed, persist_item, rollback_info = self._prepare_replace_cached_tools_locked(
@@ -3159,7 +3445,7 @@ class McpHub:
                 "cached_tool_count": masked["cached_tool_count"],
                 "live_tool_count": len(normalized),
                 "cache_changed": cache_changed,
-                "cached_tools_age_sec": masked["cached_tools_age_sec"],
+                "cached_tools_updated_at": masked.get("cached_tools_updated_at"),
                 "auto_switched_catalog": auto_switched,
                 "server_info": self._redact_value(rt.server_info, extra_secrets),
                 "server": masked,
@@ -3246,7 +3532,8 @@ class McpHub:
         *,
         concurrency: int = 4,
         auto_catalog: bool = False,
-        auto_catalog_threshold: int = 5,
+        auto_catalog_threshold: int = DEFAULT_OPTIMIZE_THRESHOLD,
+        auto_catalog_max_schema_chars: int = DEFAULT_OPTIMIZE_MAX_DIRECT_SCHEMA_CHARS,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         """Probe multiple configured MCP servers concurrently with bounded parallelism."""
@@ -3265,6 +3552,7 @@ class McpHub:
                     timeout_sec=timeout_sec,
                     auto_catalog=auto_catalog,
                     auto_catalog_threshold=auto_catalog_threshold,
+                    auto_catalog_max_schema_chars=auto_catalog_max_schema_chars,
                 )
 
         results = await asyncio.gather(*(_one(n) for n in target_names), return_exceptions=False) if target_names else []
@@ -3505,6 +3793,7 @@ class McpHub:
         server_name: str | None = None,
         timeout_sec: float | None = None,
         wait_sec: float | None = None,
+        _ro_meta_call: bool = False,
     ) -> dict[str, Any]:
         """
         Invoke a bridged MCP tool with lazy startup, write/read-only gating, redaction,
@@ -3542,6 +3831,13 @@ class McpHub:
         # Gate mutating calls BEFORE starting a cold server
         if read_only or writes_paused:
             if not _is_bridged_tool_readonly(cfg_copy, tool_def):
+                if _ro_meta_call:
+                    return self._make_error_result(
+                        403,
+                        f"mcp_hub_call_ro only permits confirmed read-only tools; '{resolved_server}/{raw_tool}' is blocked (use mcp_hub_call for mutating tools)",
+                        server=resolved_server,
+                        tool=raw_tool,
+                    )
                 if read_only:
                     return self._make_error_result(
                         403,
@@ -3573,6 +3869,8 @@ class McpHub:
                 spawned_now = False
                 try:
                     rt, _, spawned_now = await self._ensure_started(resolved_server, acquire_call=True)
+                    if cfg_copy.get("transport", "stdio") == "stdio":
+                        self._touch_warm_stdio_lru(resolved_server)
                     resp = await self._send_rpc(
                         rt,
                         "tools/call",
@@ -3614,6 +3912,10 @@ class McpHub:
                 finally:
                     if rt is not None:
                         rt.active_calls = max(0, rt.active_calls - 1)
+
+            if cfg_copy.get("transport", "stdio") == "stdio" and not self._closed:
+                self._touch_warm_stdio_lru(resolved_server)
+                await self._evict_warm_stdio_excess(exclude=resolved_server)
 
             if "error" in resp:
                 err_obj = resp["error"]

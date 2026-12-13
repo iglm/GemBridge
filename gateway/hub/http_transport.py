@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import functools
 import http.client
 import json
 import logging
@@ -514,7 +516,12 @@ def _send_http_once(
                 sock.settimeout(max(0.2, rem_body))
             except OSError:
                 pass
-        raw = read_bounded_response(resp, limit=MAX_HTTP_RESPONSE_BYTES if status < 400 else 8192)
+        content_enc = str(resp.getheader("Content-Encoding") or "").strip()
+        raw = read_bounded_response(
+            resp,
+            limit=MAX_HTTP_RESPONSE_BYTES if status < 400 else 8192,
+            content_encoding=content_enc,
+        )
         reusable = (
             "close" not in conn_hdr
             and not getattr(resp, "will_close", True)
@@ -761,8 +768,30 @@ class HttpTransport:
         self._get_federation_headers = get_federation_headers
         self._self_bind_port = self_bind_port
         self._self_public_url_src = self_public_url
-        # Strictly per-instance keep-alive pool (multi-app isolated!)
+        # Strictly per-instance keep-alive pool & dedicated bounded HTTP executor (multi-app isolated!)
         self._pool = _KeepAlivePool()
+        self._executor_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=16,
+            thread_name_prefix="gembridge-hub-http",
+        )
+        self._active_aborts: set[_AbortHandle] = set()
+
+    async def _run_blocking(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        with self._executor_lock:
+            executor = self._executor
+        if executor is None:
+            return await asyncio.to_thread(func, *args, **kwargs)
+        call = (
+            functools.partial(func, *args, **kwargs)
+            if kwargs
+            else (functools.partial(func, *args) if args else func)
+        )
+        try:
+            return await loop.run_in_executor(executor, call)
+        except RuntimeError:
+            return await asyncio.to_thread(func, *args, **kwargs)
 
     def _get_self_public_url(self) -> str:
         src = self._self_public_url_src
@@ -902,9 +931,11 @@ class HttpTransport:
         self_pub = self._get_self_public_url()
         fed_hdrs = self._get_federation_headers()
         abort_handle = _AbortHandle()
+        with self._executor_lock:
+            self._active_aborts.add(abort_handle)
 
         async def _post_once(hdrs_in: dict[str, str], sid_in: str) -> HttpRpcResult:
-            return await asyncio.to_thread(
+            return await self._run_blocking(
                 send_http_jsonrpc,
                 cfg["url"],
                 msg,
@@ -922,13 +953,13 @@ class HttpTransport:
             )
 
         try:
-            hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
+            hdrs = await self._run_blocking(self._build_http_headers, rt.name, cfg)
             used_auth = hdrs.get("Authorization") or hdrs.get("authorization") or ""
             used_tok = used_auth[7:].strip() if used_auth.lower().startswith("bearer ") else ""
             res = await _post_once(hdrs, sent_sid)
 
             if res.status == 401 and not self._has_explicit_auth_header(cfg):
-                refreshed = await asyncio.to_thread(
+                refreshed = await self._run_blocking(
                     self._oauth_store.refresh_access_token, rt.name, failed_token=used_tok
                 )
                 if refreshed:
@@ -944,12 +975,12 @@ class HttpTransport:
                         rt.initialized = False
                         await self._handshake(rt, cfg, timeout_sec=min(timeout_sec, self._init_timeout_sec))
                 sent_sid = rt.http_session_id
-                hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
+                hdrs = await self._run_blocking(self._build_http_headers, rt.name, cfg)
                 used_auth2 = hdrs.get("Authorization") or hdrs.get("authorization") or ""
                 used_tok2 = used_auth2[7:].strip() if used_auth2.lower().startswith("bearer ") else ""
                 res = await _post_once(hdrs, sent_sid)
                 if res.status == 401 and not self._has_explicit_auth_header(cfg):
-                    refreshed2 = await asyncio.to_thread(
+                    refreshed2 = await self._run_blocking(
                         self._oauth_store.refresh_access_token, rt.name, failed_token=used_tok2
                     )
                     if refreshed2:
@@ -973,6 +1004,9 @@ class HttpTransport:
                 except Exception:
                     pass
             raise
+        finally:
+            with self._executor_lock:
+                self._active_aborts.discard(abort_handle)
 
         if rt.generation == gen and not rt.stopping:
             if res.session_id:
@@ -1019,9 +1053,12 @@ class HttpTransport:
         msg_h: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg_h["params"] = params
-        hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg, allow_refresh=False)
+        abort_handle = _AbortHandle()
+        with self._executor_lock:
+            self._active_aborts.add(abort_handle)
         try:
-            await asyncio.to_thread(
+            hdrs = await self._run_blocking(self._build_http_headers, rt.name, cfg, allow_refresh=False)
+            await self._run_blocking(
                 send_http_jsonrpc,
                 cfg["url"],
                 msg_h,
@@ -1035,9 +1072,13 @@ class HttpTransport:
                 self_public_url=self._get_self_public_url(),
                 federation_headers=self._get_federation_headers(),
                 pool=self._pool,
+                abort_handle=abort_handle,
             )
         except Exception:
             pass
+        finally:
+            with self._executor_lock:
+                self._active_aborts.discard(abort_handle)
 
     async def stop(self, rt: _ServerRuntime) -> None:
         http_sid = rt.http_session_id
@@ -1088,11 +1129,23 @@ class HttpTransport:
                         )
 
                     try:
-                        await asyncio.to_thread(_teardown_sync)
+                        await self._run_blocking(_teardown_sync)
                     except Exception:
                         pass
         finally:
             rt.stopping = False
 
     async def close_all(self) -> None:
+        with self._executor_lock:
+            executor = self._executor
+            self._executor = None
+            aborts = list(self._active_aborts)
+            self._active_aborts.clear()
+        for ah in aborts:
+            try:
+                ah.abort()
+            except Exception:
+                pass
         await asyncio.to_thread(self._pool.close_all)
+        if executor is not None:
+            await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)

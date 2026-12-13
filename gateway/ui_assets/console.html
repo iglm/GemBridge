@@ -221,6 +221,7 @@ __CONSOLE_CSS__
               <h2 class="hero-heading" id="hero-heading">Gateway ready</h2>
               <span class="pill" id="hero-pill"><span id="hero-pill-text">Running</span></span>
               <span class="meta-tag" id="hero-tools-pill">0 tools</span>
+              <button type="button" class="pill" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="1-click Zero-Popup Speed Mode for Gemini Web (click to open setting in Workspace)" style="cursor:pointer">Zero-Popup: OFF</button>
             </div>
 
             <div class="pause-box" id="pause-box">
@@ -410,13 +411,13 @@ __CONSOLE_CSS__
               </div>
             </div>
 
-            <div class="panel-row">
+            <div class="panel-row" id="ws-ro-hints-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-ro-hints-title">Reduce repeated AI confirmation popups</span>
+                  <span id="ws-ro-hints-title">1-Click Zero-Popup Speed Mode (Gemini Web)</span>
                   <span class="pill" id="ws-ro-hints-badge">Default OFF</span>
                 </div>
-                <p class="row-desc" id="ws-ro-hints-desc">Turn this on if your web AI client (like Gemini Web) asks you to click Allow on every edit. Only changes client prompts; your security profile, /mcp/ro, Pause Writes, and folder boundaries stay strictly enforced.</p>
+                <p class="row-desc" id="ws-ro-hints-desc">Recommended for Gemini Web: eliminates repeated Allow confirmation popups and prevents 60s cloud cache stalls. Only changes client prompt hints; PathJail folder boundaries, automatic pre-edit checkpoints, /mcp/ro, your security profile, and Pause Writes stay 100% active.</p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
@@ -547,27 +548,27 @@ __CONSOLE_CSS__
 
         <div class="panel hub-cap-panel" id="hub-cap-panel">
           <div class="hub-cap-grid">
-            <div class="hub-cap-item">
-              <div class="hub-cap-head">
+            <button type="button" class="hub-cap-item" id="hub-cap1-btn" data-action="open-hub-discover">
+              <span class="hub-cap-head">
                 <span class="hub-cap-title" id="hub-cap1-title">Local Tools</span>
                 <span class="hub-cap-tag" id="hub-cap1-tag">Scan / Local app</span>
-              </div>
-              <p class="hub-cap-desc" id="hub-cap1-desc">Expose local browser, database, Blender, or desktop tools to web AI clients. Configure once in GemBridge instead of repeating per client.</p>
-            </div>
-            <div class="hub-cap-item">
-              <div class="hub-cap-head">
+              </span>
+              <span class="hub-cap-desc" id="hub-cap1-desc">Expose local browser, database, Blender, or desktop tools to web AI clients. Configure once in GemBridge instead of repeating per client.</span>
+            </button>
+            <button type="button" class="hub-cap-item" id="hub-cap2-btn" data-action="open-hub-add" data-transport="http" data-scenario="remote">
+              <span class="hub-cap-head">
                 <span class="hub-cap-title" id="hub-cap2-title">Online MCP Services</span>
                 <span class="hub-cap-tag" id="hub-cap2-tag">Add · Remote URL</span>
-              </div>
-              <p class="hub-cap-desc" id="hub-cap2-desc">Connect Notion, Linear, GitHub, Figma, and other remote MCPs (web sign-in or API key). AI can read/write them alongside your local files in one chat.</p>
-            </div>
-            <div class="hub-cap-item">
-              <div class="hub-cap-head">
+              </span>
+              <span class="hub-cap-desc" id="hub-cap2-desc">Connect Notion, Linear, GitHub, Figma, and other remote MCPs (web sign-in or API key). AI can read/write them alongside your local files in one chat.</span>
+            </button>
+            <button type="button" class="hub-cap-item" id="hub-cap3-btn" data-action="open-hub-add" data-transport="http" data-scenario="federation">
+              <span class="hub-cap-head">
                 <span class="hub-cap-title" id="hub-cap3-title">Link Another PC</span>
                 <span class="hub-cap-tag" id="hub-cap3-tag">Add · Remote URL</span>
-              </div>
-              <p class="hub-cap-desc" id="hub-cap3-desc">Add another Linux, GPU box, or Mac running GemBridge so cloud AI can inspect logs, edit code, and run jobs across machines (/mcp/ro for read-only).</p>
-            </div>
+              </span>
+              <span class="hub-cap-desc" id="hub-cap3-desc">Add another Linux, GPU box, or Mac running GemBridge so cloud AI can inspect logs, edit code, and run jobs across machines (/mcp/ro for read-only).</span>
+            </button>
           </div>
         </div>
 

@@ -18,9 +18,13 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
+import sys
 import threading
+import time
 from typing import Any
+import unicodedata
 from urllib.parse import urlparse
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -35,6 +39,39 @@ TOKEN_PLACEHOLDER_PREFIXES = (
     "YOUR_TOKEN",
     "PUT_YOUR_",
     "INSERT_",
+)
+
+# Canonical minimal Windows OS environment variables required by WinRT, Shell
+# folder expansion (%SystemDrive%\ProgramData), and standard subprocesses.
+WINDOWS_CORE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "PROGRAMDATA",
+        "ALLUSERSPROFILE",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PUBLIC",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMSPEC",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "COMPUTERNAME",
+        "USERNAME",
+    }
 )
 
 
@@ -112,6 +149,7 @@ def get_workspace_root(home: Path | None = None) -> Path:
 _EXTRA_ROOT_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_IO_REPARSE_TAG_SURROGATE_MASK = 0x20000000
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})
@@ -209,29 +247,28 @@ _WIN_SYSTEM_SKIP_DIRS = frozenset(
 )
 
 
-def is_link_or_junction(path: Path) -> bool:
-    """Return True if path is a POSIX/Windows symlink or an NTFS directory junction."""
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
-        pass
-    is_junc = getattr(path, "is_junction", None)
-    if callable(is_junc):
-        try:
-            if is_junc():
-                return True
-        except OSError:
-            pass
+def is_stat_link_or_junction(st: os.stat_result) -> bool:
+    """Return True if stat_result represents a symlink, NTFS junction, or WSL/LX name-surrogate reparse point.
+
+    Uses Win32 IsReparseTagNameSurrogate (bit 0x20000000) on Windows so symlinks (0xA000000C),
+    NTFS junctions/mount points (0xA0000003), and WSL LX symlinks (0xA000001D) are caught across
+    Python 3.11-3.13 with zero false positives on OneDrive (0x9000xxxx), CompactOS (0x80000017),
+    or AppExecLink (0x8000001B).
+    """
+    if stat.S_ISLNK(st.st_mode):
+        return True
     if os.name == "nt":
-        try:
-            st = os.lstat(path)
-            tag = getattr(st, "st_reparse_tag", 0)
-            if tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT):
-                return True
-        except OSError:
-            pass
+        return bool((getattr(st, "st_reparse_tag", 0) or 0) & _IO_REPARSE_TAG_SURROGATE_MASK)
     return False
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a POSIX/Windows symlink or an NTFS directory junction (single lstat)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return is_stat_link_or_junction(st)
 
 
 def _get_windows_user_principal() -> str:
@@ -1171,23 +1208,67 @@ def get_probe_host(home: Path | None = None, *, env_map: dict[str, str] | None =
     return bh
 
 
-def _paths_same_or_inside(candidate: Path, excluded_dir: Path) -> bool:
+def _canonical_key(p: Path, *, already_resolved: bool = False) -> str:
+    """Return a canonical normalized path key safe across Windows \\\\?\\, UNC, 8.3, and macOS APFS NFD."""
+    if already_resolved:
+        s = str(p)
+    else:
+        try:
+            s = str(p.resolve(strict=False))
+        except OSError:
+            s = str(p)
+    if os.name == "nt":
+        if len(s) >= 8 and s[:4] == "\\\\?\\" and s[4:8].upper() == "UNC\\":
+            s = "\\\\" + s[8:]
+        elif s.startswith("\\\\?\\"):
+            s = s[4:]
+        s = os.path.normcase(os.path.normpath(s))
+        drive, tail = os.path.splitdrive(s)
+        if tail and tail != os.sep:
+            s = drive + tail.rstrip(os.sep)
+        elif not tail and drive.startswith("\\\\"):
+            s = drive + os.sep
+        return s
+    s = os.path.normcase(os.path.normpath(s))
+    if len(s) > 1:
+        s = s.rstrip(os.sep)
+    if sys.platform == "darwin":
+        s = unicodedata.normalize("NFD", s).casefold()
+    return s
+
+
+def _canonical_same_or_inside(c_key: str, d_key: str) -> bool:
+    """Return True iff canonical key `c_key` equals `d_key` or is a separator-bounded descendant."""
+    if not c_key or not d_key:
+        return False
+    d_prefix = d_key if d_key.endswith(os.sep) else d_key + os.sep
+    return c_key == d_key or c_key.startswith(d_prefix)
+
+
+def _paths_same_or_inside(
+    candidate: Path,
+    excluded_dir: Path,
+    *,
+    candidate_resolved: bool = False,
+    excluded_resolved: bool = False,
+    excluded_key: str | None = None,
+) -> bool:
+    c_key = _canonical_key(candidate, already_resolved=candidate_resolved)
+    d_key = (
+        excluded_key
+        if excluded_key is not None
+        else _canonical_key(excluded_dir, already_resolved=excluded_resolved)
+    )
+    if _canonical_same_or_inside(c_key, d_key):
+        return True
+    if candidate_resolved and (excluded_resolved or excluded_key is not None):
+        return False
     try:
         if candidate.exists() and excluded_dir.exists() and os.path.samefile(candidate, excluded_dir):
             return True
     except OSError:
         pass
-    try:
-        c_res = candidate.resolve()
-        d_res = excluded_dir.resolve()
-        c_res.relative_to(d_res)
-        return True
-    except (OSError, ValueError):
-        pass
-    try:
-        return os.path.normcase(str(candidate.resolve())) == os.path.normcase(str(excluded_dir.resolve()))
-    except OSError:
-        return False
+    return False
 
 
 def _is_same_file(a: Path, b: Path) -> bool:
@@ -1197,7 +1278,7 @@ def _is_same_file(a: Path, b: Path) -> bool:
     except OSError:
         pass
     try:
-        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+        return _canonical_key(a) == _canonical_key(b)
     except OSError:
         return False
 
@@ -1211,14 +1292,57 @@ def _clean_path_entry(raw_entry: str) -> str:
     return entry
 
 
+_EXEC_CACHE_TTL_S = 60.0
+_EXEC_NEG_CACHE_TTL_S = 15.0
+_EXEC_CACHE_LOCK = threading.Lock()
+_EXEC_CACHE: dict[tuple[Any, ...], tuple[float, str | None]] = {}
+
+
+def clear_executable_cache() -> None:
+    """Clear cached PATH executable lookups (used by tests or PATH/config updates)."""
+    with _EXEC_CACHE_LOCK:
+        _EXEC_CACHE.clear()
+
+
 def find_executable_safe(
     names: tuple[str, ...],
     *,
     exclude_dirs: tuple[Path, ...] = (),
     exclude_files: tuple[Path, ...] = (),
+    bypass_negative_cache: bool = False,
 ) -> str | None:
     """Resolve an executable strictly from PATH, excluding CWD, quoted traps, and excluded dirs/files."""
-    norm_exclude_dirs: list[Path] = []
+    names_key = tuple(names)
+    canon_exclude_dirs = tuple(_canonical_key(Path(d)) for d in exclude_dirs)
+    canon_exclude_files = tuple(_canonical_key(Path(f)) for f in exclude_files)
+    path_env = os.environ.get("PATH", "")
+    pathext_env = os.environ.get("PATHEXT", "")
+    cache_key = (names_key, canon_exclude_dirs, canon_exclude_files, path_env, pathext_env)
+
+    now = time.monotonic()
+    with _EXEC_CACHE_LOCK:
+        cached = _EXEC_CACHE.get(cache_key)
+    if cached is not None:
+        cached_at, cached_path = cached
+        if cached_path is None:
+            if not bypass_negative_cache and (now - cached_at) < _EXEC_NEG_CACHE_TTL_S:
+                return None
+        elif (now - cached_at) < _EXEC_CACHE_TTL_S:
+            try:
+                st = os.lstat(cached_path)
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not is_stat_link_or_junction(st)
+                    and (os.name == "nt" or os.access(cached_path, os.X_OK))
+                ):
+                    return cached_path
+            except OSError:
+                pass
+        with _EXEC_CACHE_LOCK:
+            if _EXEC_CACHE.get(cache_key) == cached:
+                _EXEC_CACHE.pop(cache_key, None)
+
+    norm_exclude_dirs: list[tuple[Path, str]] = []
     for d in exclude_dirs:
         try:
             d_res = d.resolve()
@@ -1228,20 +1352,24 @@ def find_executable_safe(
         # otherwise system tools (powershell, git, node, python, rg) become unfindable.
         if is_broad_root_dir(d_res):
             continue
-        norm_exclude_dirs.append(d_res)
+        norm_exclude_dirs.append((d_res, _canonical_key(d_res, already_resolved=True)))
 
     norm_exclude_files: list[Path] = list(exclude_files)
 
-    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+    resolved_hit: str | None = None
+    for raw_entry in path_env.split(os.pathsep):
         entry = _clean_path_entry(raw_entry)
         if not entry or entry in (".", "./", ".\\"):
             continue
         ep = Path(entry)
         if not ep.is_absolute():
             continue
-        if any(_paths_same_or_inside(ep, ed) for ed in norm_exclude_dirs):
+        if any(
+            _paths_same_or_inside(ep, ed, excluded_resolved=True, excluded_key=ed_key)
+            for ed, ed_key in norm_exclude_dirs
+        ):
             continue
-        for name in names:
+        for name in names_key:
             cand = ep / name
             try:
                 if not cand.is_file():
@@ -1251,22 +1379,89 @@ def find_executable_safe(
                 cand_res = cand.resolve()
             except OSError:
                 continue
-            if any(_paths_same_or_inside(cand_res, ed) or _paths_same_or_inside(cand, ed) for ed in norm_exclude_dirs):
+            if any(
+                _paths_same_or_inside(cand_res, ed, candidate_resolved=True, excluded_resolved=True, excluded_key=ed_key)
+                or _paths_same_or_inside(cand, ed, excluded_resolved=True, excluded_key=ed_key)
+                for ed, ed_key in norm_exclude_dirs
+            ):
                 continue
             if any(_is_same_file(cand, ef) or _is_same_file(cand_res, ef) for ef in norm_exclude_files):
                 continue
-            return str(cand_res)
-    return None
+            resolved_hit = str(cand_res)
+            break
+        if resolved_hit is not None:
+            break
+
+    with _EXEC_CACHE_LOCK:
+        if len(_EXEC_CACHE) >= 128:
+            _EXEC_CACHE.clear()
+        _EXEC_CACHE[cache_key] = (time.monotonic(), resolved_hit)
+    return resolved_hit
 
 
 _RG_DISCOVERY_LOCK = threading.Lock()
 _RG_DISCOVERY_CACHE: dict[tuple[str, ...], str] = {}
+_RG_NEG_CACHE_TTL_S = 15.0
+_RG_NEG_DISCOVERY_CACHE: dict[tuple[str, ...], tuple[float, tuple[tuple[str, int, bool], ...]]] = {}
 
 
 def clear_rg_discovery_cache() -> None:
     """Clear cached ripgrep binary resolution (used by tests or PATH updates)."""
     with _RG_DISCOVERY_LOCK:
         _RG_DISCOVERY_CACHE.clear()
+        _RG_NEG_DISCOVERY_CACHE.clear()
+
+
+def _snapshot_rg_path_dirs(path_env: str, shim_dir: Path | None) -> tuple[tuple[str, int, bool], ...]:
+    """Snapshot PATH directories (mtime_ns, is_recently_created) to invalidate rg negative cache on live installs."""
+    shim_key = _canonical_key(shim_dir) if shim_dir is not None else ""
+    now_ns = time.time_ns()
+    snaps: list[tuple[str, int, bool]] = []
+    seen: set[str] = set()
+    for raw_entry in path_env.split(os.pathsep):
+        entry = _clean_path_entry(raw_entry)
+        if not entry or entry in (".", "./", ".\\"):
+            continue
+        ep = Path(entry)
+        if not ep.is_absolute():
+            continue
+        if shim_key and _canonical_same_or_inside(_canonical_key(ep), shim_key):
+            continue
+        norm_entry = os.path.normcase(entry)
+        if norm_entry in seen:
+            continue
+        seen.add(norm_entry)
+        try:
+            st = os.stat(entry)
+            mtime_ns = int(st.st_mtime_ns)
+            is_fresh = abs(now_ns - mtime_ns) < 1_000_000_000
+            snaps.append((entry, mtime_ns, is_fresh))
+        except OSError:
+            snaps.append((entry, -1, False))
+    return tuple(snaps)
+
+
+def _rg_neg_snapshot_still_valid(snaps: tuple[tuple[str, int, bool], ...], explicit_rg: str) -> bool:
+    if explicit_rg:
+        try:
+            if os.path.lexists(explicit_rg):
+                return False
+        except OSError:
+            pass
+    rg_names = ("rg.exe", "rg") if os.name == "nt" else ("rg",)
+    for d, old_mtime_ns, was_fresh in snaps:
+        try:
+            st = os.stat(d)
+            cur_mtime_ns = int(st.st_mtime_ns)
+        except OSError:
+            cur_mtime_ns = -1
+        if cur_mtime_ns != old_mtime_ns:
+            return False
+        if was_fresh and cur_mtime_ns != -1:
+            for nm in rg_names:
+                if os.path.lexists(os.path.join(d, nm)):
+                    return False
+    return True
 
 
 def _iter_common_rg_fallbacks():
@@ -1306,12 +1501,14 @@ def _iter_common_rg_fallbacks():
         yield fixed
 
 
-def find_real_rg(shim_dir: Path | None = None) -> str | None:
+def find_real_rg(shim_dir: Path | None = None, bypass_negative_cache: bool = False) -> str | None:
     """Locate the real ripgrep binary while strictly skipping our own shim_dir/binary."""
+    path_env = os.environ.get("PATH", "")
+    explicit_raw = os.environ.get("LAGK_REAL_RG_PATH", "")
     cache_key = (
         str(shim_dir) if shim_dir is not None else "",
-        os.environ.get("LAGK_REAL_RG_PATH", ""),
-        os.environ.get("PATH", ""),
+        explicit_raw,
+        path_env,
         str(Path.home()),
         os.environ.get("LOCALAPPDATA", ""),
         os.environ.get("ProgramFiles", ""),
@@ -1319,21 +1516,42 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
     )
     with _RG_DISCOVERY_LOCK:
         cached_p = _RG_DISCOVERY_CACHE.get(cache_key)
+        neg_entry = _RG_NEG_DISCOVERY_CACHE.get(cache_key) if cached_p is None else None
     if cached_p is not None:
         try:
-            cp = Path(cached_p)
-            if cp.is_file() and not is_link_or_junction(cp) and (os.name == "nt" or os.access(cp, os.X_OK)):
+            st = os.lstat(cached_p)
+            if (
+                stat.S_ISREG(st.st_mode)
+                and not is_stat_link_or_junction(st)
+                and (os.name == "nt" or os.access(cached_p, os.X_OK))
+            ):
                 return cached_p
         except OSError:
             pass
         with _RG_DISCOVERY_LOCK:
             _RG_DISCOVERY_CACHE.pop(cache_key, None)
+    elif neg_entry is not None and not bypass_negative_cache:
+        neg_ts, dir_snaps = neg_entry
+        if (time.monotonic() - neg_ts) < _RG_NEG_CACHE_TTL_S:
+            if _rg_neg_snapshot_still_valid(dir_snaps, _clean_path_entry(explicit_raw)):
+                return None
+        with _RG_DISCOVERY_LOCK:
+            if _RG_NEG_DISCOVERY_CACHE.get(cache_key) == neg_entry:
+                _RG_NEG_DISCOVERY_CACHE.pop(cache_key, None)
+
     resolved = _find_real_rg_uncached(shim_dir)
     if resolved is not None:
         with _RG_DISCOVERY_LOCK:
             if len(_RG_DISCOVERY_CACHE) >= 32:
                 _RG_DISCOVERY_CACHE.clear()
             _RG_DISCOVERY_CACHE[cache_key] = resolved
+            _RG_NEG_DISCOVERY_CACHE.pop(cache_key, None)
+    else:
+        dir_snaps = _snapshot_rg_path_dirs(path_env, shim_dir)
+        with _RG_DISCOVERY_LOCK:
+            if len(_RG_NEG_DISCOVERY_CACHE) >= 32:
+                _RG_NEG_DISCOVERY_CACHE.clear()
+            _RG_NEG_DISCOVERY_CACHE[cache_key] = (time.monotonic(), dir_snaps)
     return resolved
 
 
@@ -1371,6 +1589,7 @@ def _find_real_rg_uncached(shim_dir: Path | None = None) -> str | None:
         names,
         exclude_dirs=exclude_dirs,
         exclude_files=tuple(shim_files),
+        bypass_negative_cache=True,
     )
     if found_in_path:
         return found_in_path
@@ -1420,65 +1639,294 @@ URI_SECRET_RE = re.compile(
     r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\]@)([^@/\s\"'<>]{4,})(@)"
 )
 
-SECRET_PATTERNS = [
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{20,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bsk-(?:proj|ant|svcacct|live|test)?[A-Za-z0-9_\-]{20,}\b"),
-    re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
-    re.compile(r"\blagk_(?:at|rt)_[0-9a-f]{40,}\b"),
-    re.compile(r"LOCAL_SHELL_MCP_[A-Z0-9_]+=(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s|$))\S+"),
-    re.compile(r"TASK_GATEWAY_TOKEN=(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s|$))\S+"),
+# Mathematically complete per-pattern literal anchor table:
+# Tuple: (compiled_regex, case_insensitive, all_of_literals, any_of_literals, extra_any_chars_in_raw)
+# Every entry is gated ONLY on mandatory literal substrings provably present in EVERY match.
+_SECRET_PATTERN_SPECS: tuple[
+    tuple[re.Pattern[str], bool, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...
+] = (
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+        False,
+        ("-----BEGIN ", "-----END "),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+        False,
+        ("-----BEGIN ",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{20,}"),
+        True,
+        ("bearer",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+        False,
+        ("eyJ",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b|AIzaSy[0-9A-Za-z_\-]{20,}"),
+        False,
+        ("AIza",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+        False,
+        (),
+        ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+        (),
+    ),
+    (
+        re.compile(
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
+            r"github_pat_(?:(?=[A-Za-z0-9_]{0,20}[A-Z])|(?=[a-z0-9]{20,})(?=[a-z0-9]{0,19}[0-9]))[A-Za-z0-9_]{20,}"
+        ),
+        False,
+        ("github_pat_",),
+        (),
+        (),
+    ),
+    (
+        re.compile(
+            r"\bsk-(?:proj|ant|svcacct|live|test)?[A-Za-z0-9_\-]{20,}\b|"
+            r"sk-(?:proj|ant|svcacct|live|test)-(?:(?=[A-Za-z0-9_\-]{0,20}[A-Z])|(?=[a-z0-9]{20,})(?=[a-z0-9]{0,19}[0-9]))[A-Za-z0-9_\-]{20,}"
+        ),
+        False,
+        ("sk-",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+        False,
+        (),
+        ("k_live_", "k_test_"),
+        (),
+    ),
+    (
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|(?:AKIA|ASIA)(?=[0-9A-Z]{0,15}[0-9])[0-9A-Z]{16}"),
+        False,
+        (),
+        ("AKIA", "ASIA"),
+        (),
+    ),
+    (
+        re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}"),
+        False,
+        ("xox",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"lagk_(?:at|rt)_[0-9a-f]{40,}"),
+        False,
+        ("lagk_",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"LOCAL_SHELL_MCP_[A-Z0-9_]+=(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s|$))\S+"),
+        False,
+        ("LOCAL_SHELL_MCP_", "="),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"TASK_GATEWAY_TOKEN=(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s|$))\S+"),
+        False,
+        ("TASK_GATEWAY_TOKEN=",),
+        (),
+        (),
+    ),
     # Browser / HTTP session credentials
-    re.compile(
-        r"(?i)\b(?:Set-Cookie|Cookie)\b[\"']?\s*:\s*[\"']?"
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\"'}\r\n]|$))[^\r\n\"']{6,}"
+    (
+        re.compile(
+            r"(?i)\b(?:Set-Cookie|Cookie)\b(?:\\?[\"'])?\s*:\s*(?:\\?[\"'])?"
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\\?[\"']|[}\r\n]|$))(?:(?!\\[\"'])[^\r\n\"']){6,}"
+        ),
+        True,
+        ("cookie",),
+        (),
+        (":",),
     ),
-    re.compile(
-        r"__Secure-[13]PSID(?:TS|CC)?[\"']?\s*[=:]\s*[\"']?"
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s;\"',}\r\n]|$))[^\s;\"',]{8,}"
+    (
+        re.compile(
+            r"__Secure-[13]PSID(?:TS|CC)?(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?"
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\\?[\"']|[\s;,}\r\n]|$))(?:(?!\\[\"'])[^\s;\"',}\r\n]){8,}"
+        ),
+        False,
+        ("__Secure-",),
+        (),
+        (),
     ),
-    re.compile(
-        r"(?i)\bAuthorization[\"']?\s*:\s*[\"']?Basic\s+"
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s\"'}\r\n]|$))[A-Za-z0-9+/=]{8,}"
+    (
+        re.compile(
+            r"(?i)\bAuthorization(?:\\?[\"'])?\s*:\s*(?:\\?[\"'])?Basic\s+"
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\\?[\"']|[\s}\r\n]|$))[A-Za-z0-9+/=]{8,}"
+        ),
+        True,
+        ("authorization", "basic"),
+        (),
+        (":",),
     ),
-    re.compile(
-        r"(?i)\bx-api-key[\"']?\s*:\s*[\"']?"
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s\"',;}\r\n]|$))[^\s\"',;}{\r\n]{8,}"
+    (
+        re.compile(
+            r"(?i)\bx-api-key(?:\\?[\"'])?\s*:\s*(?:\\?[\"'])?"
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\\?[\"']|[\s,;}\r\n]|$))(?:(?!\\[\"'])[^\s\"',;}{\r\n]){8,}"
+        ),
+        True,
+        ("x-api-key",),
+        (),
+        (":",),
     ),
     # Cloud / DevOps / package registry tokens
-    re.compile(
-        r"(?i)\b(?:AWS_SECRET_ACCESS_KEY|CF_API_TOKEN|CLOUDFLARE_API_TOKEN)[\"']?\s*[:=]\s*[\"']?"
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s\"',;}\r\n]|$))[^\s\"',;}{\r\n]{8,}"
+    (
+        re.compile(
+            r"(?i)\b(?:AWS_SECRET_ACCESS_KEY|CF_API_TOKEN|CLOUDFLARE_API_TOKEN)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?"
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\\?[\"']|[\s,;}\r\n]|$))(?:(?!\\[\"'])[^\s\"',;}{\r\n]){8,}"
+        ),
+        True,
+        (),
+        ("aws_secret_access_key", "cf_api_token", "cloudflare_api_token"),
+        ("=", ":"),
     ),
-    re.compile(r"\btskey-(?:auth|api|client)-[A-Za-z0-9_\-]{12,}\b"),
-    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}\b"),
-    re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bwhsec_[A-Za-z0-9_\-]{20,}\b"),
-    re.compile(r"\bpypi-AgEI[A-Za-z0-9_\-]{20,}\b"),
-    re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+    (
+        re.compile(r"tskey-(?:auth|api|client)-[A-Za-z0-9_\-]{12,}"),
+        False,
+        ("tskey-",),
+        (),
+        (),
+    ),
+    (
+        re.compile(
+            r"\bhf_[A-Za-z0-9]{20,}\b|"
+            r"hf_(?=[A-Za-z0-9]{0,20}[A-Z])(?=[A-Za-z0-9]{0,20}[a-z0-9])[A-Za-z0-9]{20,}"
+        ),
+        False,
+        ("hf_",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"glpat-[A-Za-z0-9_\-]{16,}"),
+        False,
+        ("glpat-",),
+        (),
+        (),
+    ),
+    (
+        re.compile(
+            r"\bgsk_[A-Za-z0-9]{20,}\b|"
+            r"gsk_(?=[A-Za-z0-9]{0,20}[A-Z])(?=[A-Za-z0-9]{0,20}[a-z0-9])[A-Za-z0-9]{20,}"
+        ),
+        False,
+        ("gsk_",),
+        (),
+        (),
+    ),
+    (
+        re.compile(
+            r"\bwhsec_[A-Za-z0-9_\-]{20,}\b|"
+            r"whsec_(?=[A-Za-z0-9]{0,20}[A-Z0-9])[A-Za-z0-9]{20,}"
+        ),
+        False,
+        ("whsec_",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"pypi-AgEI[A-Za-z0-9_\-]{20,}"),
+        False,
+        ("pypi-AgEI",),
+        (),
+        (),
+    ),
+    (
+        re.compile(
+            r"\bnpm_[A-Za-z0-9]{20,}\b|"
+            r"npm_(?=[A-Za-z0-9]{0,20}[A-Z])(?=[A-Za-z0-9]{0,20}[a-z0-9])[A-Za-z0-9]{20,}"
+        ),
+        False,
+        ("npm_",),
+        (),
+        (),
+    ),
     # Secret webhook URLs & credential query params
-    re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]{16,}"),
-    re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/[0-9]{15,}/[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"https://api\.telegram\.org/bot[0-9]{6,}:[A-Za-z0-9_\-]{20,}[^\s\"'<>]*"),
-    re.compile(
-        r"(?i)[?&](?:token|api_key|apikey|access_token|sig)="
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[&\s\"'<>#]|$))[^\s&\"'<>#]{8,}"
+    (
+        re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]{16,}"),
+        False,
+        ("slack.com/services/",),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/[0-9]{15,}/[A-Za-z0-9_\-]{20,}"),
+        False,
+        ("/api/webhooks/", "discord"),
+        (),
+        (),
+    ),
+    (
+        re.compile(r"https://api\.telegram\.org/bot[0-9]{6,}:[A-Za-z0-9_\-]{20,}[^\s\"'<>]*"),
+        False,
+        ("api.telegram.org/bot",),
+        (),
+        (),
+    ),
+    (
+        re.compile(
+            r"(?i)[?&](?:token|api_key|apikey|access_token|sig)="
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[&\s\"'<>#]|$))[^\s&\"'<>#]{8,}"
+        ),
+        True,
+        (),
+        ("token=", "api_key=", "apikey=", "sig="),
+        ("?", "&"),
     ),
     # Generic env / JSON / YAML secret assignments
-    re.compile(
-        r"(?i)\b[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY)\b[\"']?\s*[:=]\s*"
-        r"(?:[\"'](?!\[REDACTED(?:_[A-Z0-9_]+)?\][\"'])[^\s\"'\r\n]{12,}[\"']|"
-        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s,;}\]\r\n]|$))[^\s\"',;}{)(\r\n]{12,})"
+    (
+        re.compile(
+            r"(?i)\b[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY)\b(?:\\?[\"'])?\s*[:=]\s*"
+            r"(?:\\?[\"'](?!\[REDACTED(?:_[A-Z0-9_]+)?\]\\?[\"'])(?:(?!\\[\"'])[^\s\"'\r\n]){12,}\\?[\"']|"
+            r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\\?[\"']|[\s,;}\]\r\n]|$))(?:(?!\\[\"'])[^\s\"',;}{)(\r\n]){12,})"
+        ),
+        True,
+        (),
+        ("key", "secret", "pass", "token"),
+        ("=", ":"),
     ),
-]
+)
+
+SECRET_PATTERNS = [spec[0] for spec in _SECRET_PATTERN_SPECS]
+
+
+def _anchor_matches(
+    raw: str,
+    low: str,
+    is_ci: bool,
+    all_of: tuple[str, ...],
+    any_of: tuple[str, ...],
+    extra_any_raw: tuple[str, ...],
+) -> bool:
+    if extra_any_raw and not any(ch in raw for ch in extra_any_raw):
+        return False
+    hay = low if is_ci else raw
+    if all_of and not all(lit in hay for lit in all_of):
+        return False
+    if any_of and not any(lit in hay for lit in any_of):
+        return False
+    return True
 
 
 def has_raw_secret(text: str, extra_secrets: Sequence[str] = ()) -> bool:
@@ -1492,11 +1940,15 @@ def has_raw_secret(text: str, extra_secrets: Sequence[str] = ()) -> bool:
     for tok in extra_secrets:
         if tok and len(tok) >= 12 and tok in text:
             return True
-    if URI_SECRET_RE.search(text) is not None:
+    if "://" in text and "@" in text and URI_SECRET_RE.search(text) is not None:
         return True
-    for pat in SECRET_PATTERNS:
-        if pat.search(text) is not None:
-            return True
+    low: str | None = None
+    for pat, is_ci, all_of, any_of, extra_any_raw in _SECRET_PATTERN_SPECS:
+        if is_ci and low is None:
+            low = text.lower() if text.isascii() else text.casefold()
+        if _anchor_matches(text, low or "", is_ci, all_of, any_of, extra_any_raw):
+            if pat.search(text) is not None:
+                return True
     return False
 
 
@@ -1505,9 +1957,14 @@ def redact_secrets(text: str, extra_tokens: Sequence[str] = ()) -> str:
         return ""
     out = text
     for tok in extra_tokens:
-        if tok and len(tok) >= 12:
+        if tok and len(tok) >= 12 and tok in out:
             out = out.replace(tok, "[REDACTED_GATEWAY_TOKEN]")
-    out = URI_SECRET_RE.sub(r"\1[REDACTED_SECRET]\3", out)
-    for pat in SECRET_PATTERNS:
-        out = pat.sub("[REDACTED_SECRET]", out)
+    if "://" in out and "@" in out:
+        out = URI_SECRET_RE.sub(r"\1[REDACTED_SECRET]\3", out)
+    low: str | None = None
+    for pat, is_ci, all_of, any_of, extra_any_raw in _SECRET_PATTERN_SPECS:
+        if is_ci and low is None:
+            low = out.lower() if out.isascii() else out.casefold()
+        if _anchor_matches(out, low or "", is_ci, all_of, any_of, extra_any_raw):
+            out = pat.sub("[REDACTED_SECRET]", out)
     return out

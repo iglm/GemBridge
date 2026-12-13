@@ -31,6 +31,8 @@ from .context import (
     validate_extra_path_entries,
 )
 from .runtime_extras import (
+    _PARTIAL_SECRET_TAIL_RE,
+    _is_partial_secret_tail,
     decode_mixed_utf8_gb18030 as _decode_mixed_utf8_gb18030,
     trim_bounded_utf8 as _trim_bounded_utf8,
 )
@@ -49,38 +51,46 @@ from .security import (
     _resolve_relative_to_cwd_with_root,
 )
 
-ALLOWED_ENV_KEYS = frozenset(
+_FALLBACK_WINDOWS_CORE_ENV_KEYS: frozenset[str] = frozenset(
     {
-        # OS core
-        "PATH",
-        "PATHEXT",
         "SYSTEMROOT",
         "WINDIR",
-        "COMSPEC",
         "SYSTEMDRIVE",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "HOME",
+        "PROGRAMDATA",
+        "ALLUSERSPROFILE",
         "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
         "HOMEDRIVE",
         "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
+        "PUBLIC",
         "PROGRAMFILES",
         "PROGRAMFILES(X86)",
         "PROGRAMW6432",
-        "PROGRAMDATA",
         "COMMONPROGRAMFILES",
         "COMMONPROGRAMFILES(X86)",
-        "PROCESSOR_ARCHITECTURE",
+        "COMSPEC",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
         "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
         "OS",
-        "USERNAME",
-        "USERDOMAIN",
         "COMPUTERNAME",
-        "ALLUSERSPROFILE",
-        "PUBLIC",
+        "USERNAME",
+    }
+)
+_WINDOWS_CORE_ENV_KEYS: frozenset[str] = getattr(
+    cfg, "WINDOWS_CORE_ENV_KEYS", _FALLBACK_WINDOWS_CORE_ENV_KEYS
+)
+
+ALLOWED_ENV_KEYS = _WINDOWS_CORE_ENV_KEYS | frozenset(
+    {
+        # Extra POSIX / cross-platform OS core
+        "TMPDIR",
+        "HOME",
+        "USERDOMAIN",
         "PSMODULEPATH",
         "SESSIONNAME",
         "USER",
@@ -891,6 +901,102 @@ def _is_git_ref_protected_branch(ref: str) -> bool:
     return s.lower() in GIT_PROTECTED_PUSH_BRANCHES
 
 
+def _check_exists_or_planned(
+    resolved: Path,
+    raw: str,
+    *,
+    require_dir: bool = False,
+    require_file: bool = False,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
+    not_dir_msg: str = "",
+    not_file_msg: str = "",
+) -> bool:
+    """Validate physical existence on disk or virtual post-write overlay (S1 = S0 U Delta).
+
+    Returns True when satisfied via `planned_files`/`planned_dirs` (signaling post-write
+    re-validation is required), False when the path already exists on disk.
+    """
+    if os.path.lexists(resolved) or resolved.exists():
+        if _is_link_or_junction(resolved):
+            raise GatewayPermissionError(
+                f"Refusing symlink/junction path: {raw}",
+                hint="Target the canonical path inside the allowed workspace root without symlinks or junctions.",
+            )
+        if require_dir and not resolved.is_dir():
+            raise ValueError(not_dir_msg or f"Path is not a directory: {raw}")
+        if require_file and not resolved.is_file():
+            raise ValueError(not_file_msg or f"Path is not a regular file: {raw}")
+        return False
+
+    key = cfg._canonical_key(resolved, already_resolved=True)
+    if require_dir:
+        if key in planned_dirs:
+            if deferred_out is not None:
+                deferred_out.append(True)
+            return True
+        if key in planned_files:
+            raise ValueError(not_dir_msg or f"Path is not a directory: {raw}")
+        raise FileNotFoundError(f"Path not found: {raw}")
+    if require_file:
+        if key in planned_files:
+            if deferred_out is not None:
+                deferred_out.append(True)
+            return True
+        if key in planned_dirs:
+            raise ValueError(not_file_msg or f"Path is not a regular file: {raw}")
+        raise FileNotFoundError(f"Path not found: {raw}")
+    if key in planned_files or key in planned_dirs:
+        if deferred_out is not None:
+            deferred_out.append(True)
+        return True
+    raise FileNotFoundError(f"Path not found: {raw}")
+
+
+def _resolve_arg_with_overlay(
+    ctx: GatewayContext,
+    raw_arg: str,
+    cwd_resolved: Path,
+    *,
+    for_write: bool = False,
+    must_exist: bool = False,
+    require_dir: bool = False,
+    require_file: bool = False,
+    reject_links: bool = True,
+    effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
+    not_dir_msg: str = "",
+    not_file_msg: str = "",
+) -> tuple[Path, str, Path, str, bool]:
+    has_overlay = bool(planned_files or planned_dirs)
+    resolved, rel, base_root, root_prefix = _resolve_relative_to_cwd_with_root(
+        ctx,
+        raw_arg,
+        cwd_resolved,
+        for_write=for_write,
+        must_exist=(must_exist and not has_overlay),
+        reject_links=(reject_links or for_write or has_overlay),
+        effective_profile=effective_profile,
+    )
+    used_planned = False
+    if must_exist:
+        used_planned = _check_exists_or_planned(
+            resolved,
+            raw_arg,
+            require_dir=require_dir,
+            require_file=require_file,
+            planned_files=planned_files,
+            planned_dirs=planned_dirs,
+            deferred_out=deferred_out,
+            not_dir_msg=not_dir_msg,
+            not_file_msg=not_file_msg,
+        )
+    return resolved, rel, base_root, root_prefix, used_planned
+
+
 def _build_git_argv(
     ctx: GatewayContext,
     args: list[str],
@@ -899,6 +1005,9 @@ def _build_git_argv(
     base_root: Path | None = None,
     root_prefix: str = "",
     effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> tuple[list[str], Path, Path]:
     effective_cwd = cwd_resolved
     active_root = base_root if base_root is not None else ctx.get_workspace_root()
@@ -925,11 +1034,20 @@ def _build_git_argv(
             else:
                 target_dir = tok[2:]
                 idx += 1
-            dir_res, _, dir_root, dir_prefix = _resolve_relative_to_cwd_with_root(
-                ctx, target_dir, effective_cwd, for_write=False, must_exist=True, reject_links=True
+            dir_res, _, dir_root, dir_prefix, _ = _resolve_arg_with_overlay(
+                ctx,
+                target_dir,
+                effective_cwd,
+                for_write=False,
+                must_exist=True,
+                require_dir=True,
+                reject_links=True,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+                not_dir_msg=f"git -C target is not a directory: {target_dir}",
             )
-            if not dir_res.is_dir():
-                raise ValueError(f"git -C target is not a directory: {target_dir}")
             effective_cwd = dir_res
             active_root = dir_root
             active_prefix = dir_prefix
@@ -1279,7 +1397,15 @@ def _build_git_argv(
     ], effective_cwd, active_root
 
 
-def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> list[str]:
+def _build_rg_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
+) -> list[str]:
     validated_flags: list[str] = []
     positionals: list[str] = []
     has_explicit_pattern = False
@@ -1366,7 +1492,17 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
 
     validated_paths: list[str] = []
     for p in path_args:
-        resolved_p, _ = _resolve_relative_to_cwd(ctx, p, cwd_resolved, for_write=False, must_exist=True)
+        resolved_p, _, _, _, _ = _resolve_arg_with_overlay(
+            ctx,
+            p,
+            cwd_resolved,
+            for_write=False,
+            must_exist=True,
+            reject_links=True,
+            planned_files=planned_files,
+            planned_dirs=planned_dirs,
+            deferred_out=deferred_out,
+        )
         validated_paths.append(str(resolved_p))
 
     dynamic_deny: list[str] = []
@@ -1482,6 +1618,9 @@ def _build_pytest_argv(
     py_exe: str,
     *,
     effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> list[str]:
     forbidden_long = (
         "--override-ini",
@@ -1556,24 +1695,56 @@ def _build_pytest_argv(
         matched_jailed = False
         for fl in (*jailed_read_flags, *jailed_write_flags):
             for_w = fl in jailed_write_flags
+            req_dir = fl == "--rootdir"
             if low == fl:
                 if idx + 1 >= len(args):
                     raise ValueError(f"pytest flag {a} requires a path")
-                _resolve_relative_to_cwd(
-                    ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                _resolve_arg_with_overlay(
+                    ctx,
+                    args[idx + 1],
+                    cwd_resolved,
+                    for_write=for_w,
+                    must_exist=not for_w,
+                    require_dir=req_dir,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
                 )
                 idx += 2
                 matched_jailed = True
                 break
             if low.startswith(fl + "="):
-                _resolve_relative_to_cwd(
-                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                _resolve_arg_with_overlay(
+                    ctx,
+                    a.split("=", 1)[1],
+                    cwd_resolved,
+                    for_write=for_w,
+                    must_exist=not for_w,
+                    require_dir=req_dir,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
                 )
                 idx += 1
                 matched_jailed = True
                 break
             if fl == "-c" and a.startswith("-c") and not a.startswith("--") and len(a) > 2:
-                _resolve_relative_to_cwd(ctx, a[2:], cwd_resolved, for_write=False, must_exist=True)
+                _resolve_arg_with_overlay(
+                    ctx,
+                    a[2:],
+                    cwd_resolved,
+                    for_write=False,
+                    must_exist=True,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
                 idx += 1
                 matched_jailed = True
                 break
@@ -1607,7 +1778,15 @@ def _build_pytest_argv(
 
         file_part = a.split("::", 1)[0]
         if file_part:
-            _resolve_relative_to_cwd(ctx, file_part, cwd_resolved, for_write=False, must_exist=False)
+            _resolve_relative_to_cwd(
+                ctx,
+                file_part,
+                cwd_resolved,
+                for_write=False,
+                must_exist=False,
+                reject_links=bool(planned_files or planned_dirs),
+                effective_profile=effective_profile,
+            )
         idx += 1
 
     return [py_exe, "-m", "pytest", *args]
@@ -1620,6 +1799,9 @@ def _build_python_check_argv(
     py_exe: str,
     *,
     effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> list[str]:
     if not args or args[0] not in ("py_compile", "unittest", "ruff", "mypy"):
         raise GatewayPermissionError(
@@ -1628,6 +1810,7 @@ def _build_python_check_argv(
         )
     sub = args[0]
     ws = ctx.get_workspace_root()
+    has_overlay = bool(planned_files or planned_dirs)
     if sub == "py_compile":
         if len(args) < 2:
             raise ValueError("py_compile requires at least one file path")
@@ -1639,7 +1822,18 @@ def _build_python_check_argv(
                     f"py_compile flag not allowed: {a}",
                     hint="Only -q/--quiet and workspace file paths are allowed for py_compile.",
                 )
-            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=True)
+            _resolve_arg_with_overlay(
+                ctx,
+                a,
+                cwd_resolved,
+                for_write=False,
+                must_exist=True,
+                reject_links=True,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            )
         return [py_exe, "-I", "-m", "py_compile", *args[1:]]
 
     if sub == "ruff":
@@ -1665,15 +1859,33 @@ def _build_python_check_argv(
                 if low == fl:
                     if idx + 1 >= len(args):
                         raise ValueError(f"ruff flag {a} requires a path")
-                    _resolve_relative_to_cwd(
-                        ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    _resolve_arg_with_overlay(
+                        ctx,
+                        args[idx + 1],
+                        cwd_resolved,
+                        for_write=for_w,
+                        must_exist=not for_w,
+                        reject_links=True,
+                        effective_profile=effective_profile,
+                        planned_files=planned_files,
+                        planned_dirs=planned_dirs,
+                        deferred_out=deferred_out,
                     )
                     idx += 2
                     matched_j = True
                     break
                 if low.startswith(fl + "="):
-                    _resolve_relative_to_cwd(
-                        ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    _resolve_arg_with_overlay(
+                        ctx,
+                        a.split("=", 1)[1],
+                        cwd_resolved,
+                        for_write=for_w,
+                        must_exist=not for_w,
+                        reject_links=True,
+                        effective_profile=effective_profile,
+                        planned_files=planned_files,
+                        planned_dirs=planned_dirs,
+                        deferred_out=deferred_out,
                     )
                     idx += 1
                     matched_j = True
@@ -1690,7 +1902,13 @@ def _build_python_check_argv(
                 idx += 1
                 continue
             _resolve_relative_to_cwd(
-                ctx, a, cwd_resolved, for_write=ruff_mutating, must_exist=False, effective_profile=effective_profile
+                ctx,
+                a,
+                cwd_resolved,
+                for_write=ruff_mutating,
+                must_exist=False,
+                reject_links=(ruff_mutating or has_overlay),
+                effective_profile=effective_profile,
             )
             idx += 1
         ruff_bin = cfg.find_executable_safe(("ruff.exe", "ruff") if os.name == "nt" else ("ruff",), exclude_dirs=(ws,))
@@ -1720,18 +1938,39 @@ def _build_python_check_argv(
             matched_j = False
             for fl in (*jailed_read, *jailed_write):
                 for_w = fl in jailed_write
+                req_dir = fl == "--custom-typeshed-dir"
                 if low == fl:
                     if idx + 1 >= len(args):
                         raise ValueError(f"mypy flag {a} requires a path")
-                    _resolve_relative_to_cwd(
-                        ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    _resolve_arg_with_overlay(
+                        ctx,
+                        args[idx + 1],
+                        cwd_resolved,
+                        for_write=for_w,
+                        must_exist=not for_w,
+                        require_dir=req_dir,
+                        reject_links=True,
+                        effective_profile=effective_profile,
+                        planned_files=planned_files,
+                        planned_dirs=planned_dirs,
+                        deferred_out=deferred_out,
                     )
                     idx += 2
                     matched_j = True
                     break
                 if low.startswith(fl + "="):
-                    _resolve_relative_to_cwd(
-                        ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    _resolve_arg_with_overlay(
+                        ctx,
+                        a.split("=", 1)[1],
+                        cwd_resolved,
+                        for_write=for_w,
+                        must_exist=not for_w,
+                        require_dir=req_dir,
+                        reject_links=True,
+                        effective_profile=effective_profile,
+                        planned_files=planned_files,
+                        planned_dirs=planned_dirs,
+                        deferred_out=deferred_out,
                     )
                     idx += 1
                     matched_j = True
@@ -1744,7 +1983,9 @@ def _build_python_check_argv(
             if a.startswith("-"):
                 idx += 1
                 continue
-            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+            _resolve_relative_to_cwd(
+                ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay
+            )
             idx += 1
         mypy_bin = cfg.find_executable_safe(("mypy.exe", "mypy") if os.name == "nt" else ("mypy",), exclude_dirs=(ws,))
         return [mypy_bin, *args[1:]] if mypy_bin else [py_exe, "-m", "mypy", *args[1:]]
@@ -1760,17 +2001,53 @@ def _build_python_check_argv(
             if a == fl:
                 if idx + 1 >= len(args):
                     raise ValueError(f"unittest flag {a} requires a directory")
-                _resolve_relative_to_cwd(ctx, args[idx + 1], cwd_resolved, for_write=False, must_exist=True)
+                _resolve_arg_with_overlay(
+                    ctx,
+                    args[idx + 1],
+                    cwd_resolved,
+                    for_write=False,
+                    must_exist=True,
+                    require_dir=True,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
                 idx += 2
                 matched_dir = True
                 break
             if a.startswith(fl + "="):
-                _resolve_relative_to_cwd(ctx, a.split("=", 1)[1], cwd_resolved, for_write=False, must_exist=True)
+                _resolve_arg_with_overlay(
+                    ctx,
+                    a.split("=", 1)[1],
+                    cwd_resolved,
+                    for_write=False,
+                    must_exist=True,
+                    require_dir=True,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
                 idx += 1
                 matched_dir = True
                 break
             if len(fl) == 2 and a.startswith(fl) and not a.startswith("--") and len(a) > 2:
-                _resolve_relative_to_cwd(ctx, a[2:], cwd_resolved, for_write=False, must_exist=True)
+                _resolve_arg_with_overlay(
+                    ctx,
+                    a[2:],
+                    cwd_resolved,
+                    for_write=False,
+                    must_exist=True,
+                    require_dir=True,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
                 idx += 1
                 matched_dir = True
                 break
@@ -1785,7 +2062,9 @@ def _build_python_check_argv(
         if a != "discover" and (
             "/" in a or "\\" in a or ".." in a.replace("\\", "/").split("/") or ":" in a or a.endswith(".py")
         ):
-            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+            _resolve_relative_to_cwd(
+                ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay
+            )
         idx += 1
     return [py_exe, "-m", *args]
 
@@ -1813,17 +2092,30 @@ def _build_npm_bun_argv(
     cwd_resolved: Path,
     *,
     effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> list[str]:
     ws = ctx.get_workspace_root()
     script = args[0] if args else "test"
     extra = args[1:] if args else []
     pkg_scripts = _read_package_json_scripts(cwd_resolved)
     allowed_scripts = NPM_BUN_ALLOWED_SCRIPTS | pkg_scripts
-    if not _SAFE_PKG_SCRIPT_RE.fullmatch(script) or script not in allowed_scripts:
+    if not _SAFE_PKG_SCRIPT_RE.fullmatch(script):
         raise GatewayPermissionError(
             f"script not allowed: {script}",
             hint=f"Allowed scripts in this folder: {', '.join(sorted(allowed_scripts))}.",
         )
+    if script not in allowed_scripts:
+        pkg_key = cfg._canonical_key(cwd_resolved / "package.json", already_resolved=False)
+        if pkg_key in planned_files:
+            if deferred_out is not None:
+                deferred_out.append(True)
+        else:
+            raise GatewayPermissionError(
+                f"script not allowed: {script}",
+                hint=f"Allowed scripts in this folder: {', '.join(sorted(allowed_scripts))}.",
+            )
 
     if tool == "npm_test":
         safe_pre_flags = {"--silent", "-s", "--if-present", "--no-color"}
@@ -2051,6 +2343,9 @@ def _build_cargo_argv(
     cwd_resolved: Path,
     *,
     effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> list[str]:
     if not args or args[0] not in ("check", "test", "clippy", "build"):
         raise GatewayPermissionError(
@@ -2083,15 +2378,33 @@ def _build_cargo_argv(
             if a == fl:
                 if idx + 1 >= len(args):
                     raise ValueError(f"cargo flag {a} requires a path")
-                _resolve_relative_to_cwd(
-                    ctx, args[idx + 1], cwd_resolved, for_write=for_w, must_exist=must_ex, effective_profile=effective_profile
+                _resolve_arg_with_overlay(
+                    ctx,
+                    args[idx + 1],
+                    cwd_resolved,
+                    for_write=for_w,
+                    must_exist=must_ex,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
                 )
                 idx += 2
                 matched_j = True
                 break
             if a.startswith(fl + "="):
-                _resolve_relative_to_cwd(
-                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=must_ex, effective_profile=effective_profile
+                _resolve_arg_with_overlay(
+                    ctx,
+                    a.split("=", 1)[1],
+                    cwd_resolved,
+                    for_write=for_w,
+                    must_exist=must_ex,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
                 )
                 idx += 1
                 matched_j = True
@@ -2104,7 +2417,16 @@ def _build_cargo_argv(
     return [cargo_bin, *args]
 
 
-def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+def _build_session_sync_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    py_exe: str,
+    *,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
+) -> list[str]:
     if not args or args[0] not in ("list", "resume", "report", "start", "finish", "render"):
         raise GatewayPermissionError(
             "session_sync subcommand not allowed",
@@ -2165,10 +2487,20 @@ def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
                     hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
                 )
             if fl == "--file":
-                p_res, _ = _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=True)
-                if not p_res.is_file():
-                    raise ValueError(f"session_sync --file is not a regular file: {val}")
-                if p_res.stat().st_size > ctx.max_session_file_bytes:
+                p_res, _, _, _, used_planned = _resolve_arg_with_overlay(
+                    ctx,
+                    val,
+                    cwd_resolved,
+                    for_write=False,
+                    must_exist=True,
+                    require_file=True,
+                    reject_links=True,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                    not_file_msg=f"session_sync --file is not a regular file: {val}",
+                )
+                if not used_planned and p_res.stat().st_size > ctx.max_session_file_bytes:
                     raise GatewayPermissionError(
                         f"session_sync --file exceeds 32 KiB limit: {val}",
                         hint="Pass summaries directly in args (up to 8192 chars) or use a file <= 32 KiB inside WORKSPACE_ROOT.",
@@ -2186,6 +2518,10 @@ def _build_wt_argv(
     args: list[str],
     cwd_resolved: Path,
     py_exe: str,
+    *,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> tuple[list[str], Path, Path]:
     if not args or args[0] not in ("list", "create", "diff", "merge", "clean"):
         raise GatewayPermissionError(
@@ -2236,11 +2572,19 @@ def _build_wt_argv(
             raise ValueError(
                 "wt requires a repository path inside WORKSPACE_ROOT (e.g. args=['list', '.'] or args=['create', '.', 'task-name'])"
             )
-    repo_res, _, repo_root, repo_prefix = _resolve_relative_to_cwd_with_root(
-        ctx, pos[0], cwd_resolved, for_write=False, must_exist=True, reject_links=True
+    repo_res, _, repo_root, repo_prefix, _ = _resolve_arg_with_overlay(
+        ctx,
+        pos[0],
+        cwd_resolved,
+        for_write=False,
+        must_exist=True,
+        require_dir=True,
+        reject_links=True,
+        planned_files=planned_files,
+        planned_dirs=planned_dirs,
+        deferred_out=deferred_out,
+        not_dir_msg=f"wt repo path is not a directory: {pos[0]}",
     )
-    if not repo_res.is_dir():
-        raise ValueError(f"wt repo path is not a directory: {pos[0]}")
     if repo_prefix and _get_mount_mode(ctx, repo_prefix) == "ro" and not _is_tool_call_readonly("wt", args):
         raise GatewayPermissionError(
             f"Mount {repo_prefix} is read-only (:ro); mutating wt '{sub}' is blocked",
@@ -2397,6 +2741,9 @@ def _build_allowlisted_argv(
     base_root: Path | None = None,
     root_prefix: str = "",
     effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
 ) -> tuple[list[str], Path, Path]:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args must be a list of strings")
@@ -2446,12 +2793,35 @@ def _build_allowlisted_argv(
             base_root=eff_root,
             root_prefix=root_prefix,
             effective_profile=effective_profile,
+            planned_files=planned_files,
+            planned_dirs=planned_dirs,
+            deferred_out=deferred_out,
         )
     if tool == "rg":
-        return _build_rg_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
+        return (
+            _build_rg_argv(
+                ctx,
+                args,
+                cwd_resolved,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            ),
+            cwd_resolved,
+            eff_root,
+        )
     if tool == "pytest":
         proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module="pytest")
-        argv_pt = _build_pytest_argv(ctx, args, cwd_resolved, proj_py, effective_profile=effective_profile)
+        argv_pt = _build_pytest_argv(
+            ctx,
+            args,
+            cwd_resolved,
+            proj_py,
+            effective_profile=effective_profile,
+            planned_files=planned_files,
+            planned_dirs=planned_dirs,
+            deferred_out=deferred_out,
+        )
         if proj_py == sys.executable:
             import importlib.util
             if importlib.util.find_spec("pytest") is None:
@@ -2462,17 +2832,75 @@ def _build_allowlisted_argv(
     if tool == "python_check":
         req_mod = args[0] if (args and args[0] in ("ruff", "mypy")) else ""
         proj_py = _resolve_project_python(cwd_resolved, eff_root, required_module=req_mod)
-        return _build_python_check_argv(ctx, args, cwd_resolved, proj_py, effective_profile=effective_profile), cwd_resolved, eff_root
+        return (
+            _build_python_check_argv(
+                ctx,
+                args,
+                cwd_resolved,
+                proj_py,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            ),
+            cwd_resolved,
+            eff_root,
+        )
     if tool in ("npm_test", "bun_test"):
-        return _build_npm_bun_argv(ctx, tool, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
+        return (
+            _build_npm_bun_argv(
+                ctx,
+                tool,
+                args,
+                cwd_resolved,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            ),
+            cwd_resolved,
+            eff_root,
+        )
     if tool == "go_test":
         return _build_go_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool == "cargo_check":
-        return _build_cargo_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
+        return (
+            _build_cargo_argv(
+                ctx,
+                args,
+                cwd_resolved,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            ),
+            cwd_resolved,
+            eff_root,
+        )
     if tool == "session_sync":
-        return _build_session_sync_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
+        return (
+            _build_session_sync_argv(
+                ctx,
+                args,
+                cwd_resolved,
+                py_exe,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            ),
+            cwd_resolved,
+            eff_root,
+        )
     if tool == "wt":
-        return _build_wt_argv(ctx, args, cwd_resolved, py_exe)
+        return _build_wt_argv(
+            ctx,
+            args,
+            cwd_resolved,
+            py_exe,
+            planned_files=planned_files,
+            planned_dirs=planned_dirs,
+            deferred_out=deferred_out,
+        )
 
     allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
     if eff_shell:
@@ -2592,18 +3020,351 @@ def _decode_bytes(b: bytes) -> str:
     return _decode_mixed_utf8_gb18030(b)
 
 
+_PEM_ORPHAN_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/=]{4,}|(?:Proc-Type|DEK-Info):\s*\S.*)$")
+_REDACTED_MARKER_RE = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
+
+
+def _scrub_pem_blocks_linewise(text: str) -> str:
+    """Linear-time line-based PEM private-key scrubber safe across arbitrary head/tail cuts."""
+    if "-----BEGIN " not in text and "-----END " not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    in_pem = False
+    for ln in lines:
+        m_begin = cfg.PEM_BEGIN_RE.search(ln)
+        m_end = cfg.PEM_END_RE.search(ln)
+        if m_begin is not None and m_end is not None:
+            scrubbed = cfg.SECRET_PATTERNS[0].sub("[REDACTED_SECRET]", ln)
+            scrubbed = cfg.PEM_BEGIN_RE.sub("[REDACTED_SECRET]", scrubbed)
+            scrubbed = cfg.PEM_END_RE.sub("[REDACTED_SECRET]", scrubbed)
+            out.append(scrubbed)
+            in_pem = False
+            continue
+        if m_begin is not None:
+            out.append(ln[: m_begin.start()] + "[REDACTED_SECRET]")
+            in_pem = True
+            continue
+        if m_end is not None:
+            if in_pem:
+                out.append(ln[m_end.end() :])
+                in_pem = False
+            else:
+                # Orphaned END without preceding BEGIN: scrub preceding base64/PEM-header lines too.
+                idx = len(out) - 1
+                scrubbed_prev = False
+                while idx >= 0:
+                    prev_s = out[idx].strip()
+                    if prev_s and _PEM_ORPHAN_BODY_RE.match(prev_s):
+                        out.pop(idx)
+                        scrubbed_prev = True
+                        idx -= 1
+                    elif not prev_s and scrubbed_prev:
+                        # Skip single blank separator line between PEM headers and base64 body
+                        if idx > 0 and _PEM_ORPHAN_BODY_RE.match(out[idx - 1].strip()):
+                            out.pop(idx)
+                            idx -= 1
+                        else:
+                            break
+                    else:
+                        break
+                out.append("[REDACTED_SECRET]" + ln[m_end.end() :])
+            continue
+        if in_pem:
+            continue
+        out.append(ln)
+    if in_pem and text.endswith("\n"):
+        out.append("\n")
+    return "".join(out)
+
+
+def _safe_trim_head(text: str, max_len: int) -> str:
+    """Trim `text` from the start to ~`max_len` without slicing inside a `[REDACTED...]` marker."""
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    cut = max_len
+    win_start = max(0, cut - 40)
+    win_end = min(len(text), cut + 40)
+    for m in _REDACTED_MARKER_RE.finditer(text, win_start, win_end):
+        if m.start() < cut < m.end():
+            cut = m.end()
+            break
+    return text[:cut]
+
+
+def _safe_trim_tail(text: str, max_len: int) -> str:
+    """Trim `text` from the end to ~`max_len` without slicing inside a `[REDACTED...]` marker."""
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    start = len(text) - max_len
+    win_start = max(0, start - 40)
+    win_end = min(len(text), start + 40)
+    for m in _REDACTED_MARKER_RE.finditer(text, win_start, win_end):
+        if m.start() < start < m.end():
+            start = m.start()
+            break
+    return text[start:]
+
+
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
     head = limit // 3
     tail = limit - head
-    return text[:head] + f"\n... [truncated {len(text) - limit} chars] ...\n" + text[-tail:], True
+    head_part = _safe_trim_head(text, head)
+    tail_part = _safe_trim_tail(text, tail)
+    omitted = max(0, len(text) - len(head_part) - len(tail_part))
+    return head_part + f"\n... [truncated {omitted} chars] ...\n" + tail_part, True
+
+
+_TRUNC_DELIM_RE = re.compile(r"[\s,;{}\[\]()\"'<>?&]")
+_TRUNC_RECORD_DELIM_RE = re.compile(r"[\r\n,;{}\[\]()<>?&]")
+_REDACTED_SPLIT_RE = re.compile(r"(\[REDACTED(?:_[A-Z0-9_]+)?\])")
+
+
+def _slice_redacted_to_raw_head(raw: str, redacted: str, raw_limit: int) -> str:
+    """Return the prefix of `redacted` whose original raw offsets lie in `[0, raw_limit)`.
+
+    Prevents earlier secret shrinkage (e.g. a 700-char Bearer -> 17-char marker) from pulling
+    unredacted pad-zone fragments past `raw_limit` into `head_part`.
+    """
+    if raw_limit <= 0:
+        return ""
+    if len(raw) <= raw_limit:
+        return redacted
+    tokens = _REDACTED_SPLIT_RE.split(redacted)
+    if len(tokens) == 1:
+        return redacted[:raw_limit]
+    if not raw.startswith(tokens[0]) or not raw.endswith(tokens[-1]):
+        return _safe_trim_head(redacted, raw_limit)
+
+    n = len(tokens)
+    spans: list[tuple[int, int]] = [(0, 0)] * n
+    raw_end = len(raw)
+    if tokens[-1]:
+        spans[-1] = (raw_end - len(tokens[-1]), raw_end)
+        raw_end -= len(tokens[-1])
+    else:
+        spans[-1] = (raw_end, raw_end)
+
+    min_floor = len(tokens[0])
+    spans[0] = (0, min_floor)
+    for i in range(n - 2, 0, -1):
+        if i % 2 == 1:
+            raw_end = max(min_floor, raw_end - 1)
+        else:
+            lit = tokens[i]
+            if not lit:
+                spans[i] = (raw_end, raw_end)
+            else:
+                pos = raw.rfind(lit, min_floor, raw_end)
+                if pos != -1:
+                    spans[i] = (pos, pos + len(lit))
+                    raw_end = pos
+                else:
+                    spans[i] = (min_floor, min_floor)
+
+    out_parts: list[str] = []
+    for i in range(n):
+        if i % 2 == 0:
+            s, e = spans[i]
+            if s >= raw_limit:
+                break
+            if e <= raw_limit:
+                out_parts.append(tokens[i])
+            else:
+                out_parts.append(tokens[i][: raw_limit - s])
+                break
+        else:
+            ms = spans[i - 1][1]
+            me = spans[i + 1][0]
+            if ms >= raw_limit:
+                break
+            out_parts.append(tokens[i])
+            if me >= raw_limit:
+                break
+    return "".join(out_parts)
+
+
+def _slice_redacted_to_raw_tail(raw: str, redacted: str, raw_start_limit: int) -> str:
+    """Return the suffix of `redacted` whose original raw offsets intersect `[raw_start_limit, len(raw))`.
+
+    Mirror-image protection preventing later secret shrinkage from pulling cut fragments near
+    `tail_start` into `tail_part`.
+    """
+    if raw_start_limit <= 0:
+        return redacted
+    if raw_start_limit >= len(raw):
+        return ""
+    tokens = _REDACTED_SPLIT_RE.split(redacted)
+    if len(tokens) == 1:
+        return redacted[raw_start_limit:]
+    if not raw.startswith(tokens[0]) or not raw.endswith(tokens[-1]):
+        return _safe_trim_tail(redacted, len(raw) - raw_start_limit)
+
+    n = len(tokens)
+    spans: list[tuple[int, int]] = [(0, 0)] * n
+    raw_pos = len(tokens[0])
+    spans[0] = (0, raw_pos)
+    max_ceil = len(raw) - len(tokens[-1])
+    spans[-1] = (max_ceil, len(raw))
+
+    for i in range(1, n - 1):
+        if i % 2 == 1:
+            raw_pos = min(max_ceil, raw_pos + 1)
+        else:
+            lit = tokens[i]
+            if not lit:
+                spans[i] = (raw_pos, raw_pos)
+            else:
+                pos = raw.find(lit, raw_pos, max_ceil)
+                if pos != -1:
+                    spans[i] = (pos, pos + len(lit))
+                    raw_pos = pos + len(lit)
+                else:
+                    spans[i] = (max_ceil, max_ceil)
+
+    out_parts: list[str] = []
+    for i in range(n):
+        if i % 2 == 0:
+            s, e = spans[i]
+            if e <= raw_start_limit:
+                continue
+            if s >= raw_start_limit:
+                out_parts.append(tokens[i])
+            else:
+                out_parts.append(tokens[i][raw_start_limit - s :])
+        else:
+            me = spans[i + 1][0]
+            if me <= raw_start_limit:
+                continue
+            out_parts.append(tokens[i])
+    return "".join(out_parts)
 
 
 def _format_proc_output(ctx: GatewayContext, raw_bytes: bytes, limit: int | None = None) -> tuple[str, bool]:
     eff_limit = ctx.max_output_chars if limit is None else limit
     cleaned = code_tools.clean_terminal_output(_decode_bytes(raw_bytes))
-    return _truncate(ctx.redact(cleaned), limit=eff_limit)
+    if len(cleaned) <= eff_limit:
+        if "-----BEGIN " in cleaned or "-----END " in cleaned:
+            cleaned = _scrub_pem_blocks_linewise(cleaned)
+        return _truncate(ctx.redact(cleaned), limit=eff_limit)
+
+    # Full-buffer linear PEM state scrubbing BEFORE window slicing prevents split private-key leaks.
+    if "-----BEGIN " in cleaned or "-----END " in cleaned:
+        cleaned = _scrub_pem_blocks_linewise(cleaned)
+        if len(cleaned) <= eff_limit:
+            return _truncate(ctx.redact(cleaned), limit=eff_limit)
+
+    head_target = eff_limit // 3
+    tail_target = eff_limit - head_target
+    pad = 2048
+
+    head_end = min(len(cleaned), head_target + pad)
+    head_cut_mid_token = False
+    if head_end < len(cleaned):
+        nl_after = cleaned.find("\n", head_end, min(len(cleaned), head_end + 4096))
+        if nl_after != -1:
+            head_end = nl_after + 1
+        else:
+            m_del = _TRUNC_DELIM_RE.search(cleaned, head_end, min(len(cleaned), head_end + 4096))
+            if m_del is not None:
+                head_end = m_del.end()
+            else:
+                head_cut_mid_token = True
+
+    tail_start = max(0, len(cleaned) - tail_target - pad)
+    tail_cut_mid_token = False
+    if tail_start > 0:
+        nl_before = cleaned.rfind("\n", max(0, tail_start - 4096), tail_start)
+        if nl_before != -1:
+            tail_start = nl_before + 1
+        else:
+            win_lo = max(0, tail_start - 4096)
+            last_rec_end = -1
+            for m_rec in _TRUNC_RECORD_DELIM_RE.finditer(cleaned, win_lo, tail_start):
+                last_rec_end = m_rec.end()
+            if last_rec_end != -1:
+                tail_start = last_rec_end
+            else:
+                ws_pos = max(
+                    cleaned.rfind(" ", win_lo, tail_start),
+                    cleaned.rfind("\t", win_lo, tail_start),
+                )
+                if ws_pos != -1:
+                    # Step back past an immediately preceding keyword/header prefix (e.g. `Bearer `, `Basic `, `KEY= `)
+                    prefix_lo = max(0, ws_pos - 64)
+                    prev_rec = -1
+                    for m_pre in _TRUNC_RECORD_DELIM_RE.finditer(cleaned, prefix_lo, ws_pos):
+                        prev_rec = m_pre.end()
+                    if prev_rec != -1:
+                        tail_start = prev_rec
+                    else:
+                        prev_ws = max(
+                            cleaned.rfind(" ", prefix_lo, ws_pos),
+                            cleaned.rfind("\t", prefix_lo, ws_pos),
+                        )
+                        tail_start = (prev_ws + 1) if prev_ws != -1 else prefix_lo
+                else:
+                    tail_cut_mid_token = True
+
+        if tail_cut_mid_token:
+            # Check if a secret prefix started within 4096 chars before tail_start
+            prefix_lo = max(0, tail_start - 4096)
+            first_sec = _PARTIAL_SECRET_TAIL_RE.search(cleaned, prefix_lo, tail_start)
+            if first_sec is not None:
+                tail_start = first_sec.start()
+                tail_cut_mid_token = False
+
+    if head_end >= tail_start:
+        return _truncate(ctx.redact(cleaned), limit=eff_limit)
+
+    raw_head = cleaned[:head_end]
+    raw_tail = cleaned[tail_start:]
+
+    if tail_cut_mid_token:
+        # Unbroken >4096-char token spans tail_start; inspect its origin so huge single-line secrets
+        # (e.g. `"Bearer " + "A"*10000`) never leak raw suffix bytes at tail_part.
+        tok_ws = max(
+            cleaned.rfind("\n", 0, tail_start),
+            cleaned.rfind(" ", 0, tail_start),
+            cleaned.rfind("\t", 0, tail_start),
+        )
+        tok_probe_lo = max(0, (tok_ws if tok_ws != -1 else 0) - 64)
+        tok_probe_hi = min(len(cleaned), (tok_ws if tok_ws != -1 else 0) + 192)
+        tok_probe = cleaned[tok_probe_lo:tok_probe_hi]
+        if _is_partial_secret_tail(tok_probe) or ctx.redact(tok_probe) != tok_probe:
+            m_first_del = _TRUNC_DELIM_RE.search(raw_tail)
+            if m_first_del is not None:
+                raw_tail = "[REDACTED_SECRET]" + raw_tail[m_first_del.start() :]
+            else:
+                raw_tail = "[REDACTED_SECRET]"
+
+    red_head = ctx.redact(raw_head)
+    if head_cut_mid_token and red_head:
+        # Unbroken >4096-char token spans head_end (e.g. giant multi-KB JWT missing its 3rd segment
+        # before head_end, or glued secret prefix right at head_end): scrub if token looks secret-like.
+        last_h_del = -1
+        for m_hd in _TRUNC_DELIM_RE.finditer(red_head):
+            last_h_del = m_hd.end()
+        tok_start = last_h_del if last_h_del >= 0 else 0
+        tail_seg = red_head[tok_start:]
+        if _is_partial_secret_tail(tail_seg[:128]) or _is_partial_secret_tail(tail_seg[-256:]):
+            red_head = red_head[:tok_start] + "[REDACTED_SECRET]"
+
+    red_tail = ctx.redact(raw_tail)
+
+    head_bounded = _slice_redacted_to_raw_head(raw_head, red_head, head_target)
+    tail_bounded = _slice_redacted_to_raw_tail(raw_tail, red_tail, max(0, len(raw_tail) - tail_target))
+
+    head_part = _safe_trim_head(head_bounded, head_target)
+    tail_part = _safe_trim_tail(tail_bounded, tail_target)
+    omitted = max(0, len(cleaned) - len(head_part) - len(tail_part))
+    return head_part + f"\n... [truncated {omitted} chars] ...\n" + tail_part, True
 
 
 def _timeout_partial_json(
@@ -2614,8 +3375,8 @@ def _timeout_partial_json(
 ) -> JSONResponse:
     p_out = exc.output if isinstance(exc.output, bytes) else b""
     p_err = exc.stderr if isinstance(exc.stderr, bytes) else b""
-    out_tail = ctx.redact(code_tools.clean_terminal_output(_decode_bytes(p_out)))[-4000:] if p_out else ""
-    err_tail = ctx.redact(code_tools.clean_terminal_output(_decode_bytes(p_err)))[-4000:] if p_err else ""
+    out_tail = _safe_trim_tail(ctx.redact(_scrub_pem_blocks_linewise(code_tools.clean_terminal_output(_decode_bytes(p_out)))), 4000) if p_out else ""
+    err_tail = _safe_trim_tail(ctx.redact(_scrub_pem_blocks_linewise(code_tools.clean_terminal_output(_decode_bytes(p_err)))), 4000) if p_err else ""
     return JSONResponse(
         {
             "ok": False,

@@ -298,11 +298,29 @@ def render_unix_service_files(
     }
 
 
+def _clean_ps_output(text: str) -> str:
+    if not text:
+        return ""
+    try:
+        from . import code_tools
+    except ImportError:
+        try:
+            import code_tools  # type: ignore[no-redef]
+        except ImportError:
+            code_tools = None  # type: ignore[assignment]
+    if code_tools is not None and hasattr(code_tools, "clean_terminal_output"):
+        return code_tools.clean_terminal_output(text)
+    return text
+
+
 def _run_ps(ps_script: str, extra_env: dict[str, str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.update(extra_env)
+    script = ps_script.lstrip()
+    if not script.startswith("$ProgressPreference"):
+        script = f"$ProgressPreference = 'SilentlyContinue'; {script}"
     return subprocess.run(
-        [_powershell_exe(), "-NoProfile", "-Command", ps_script],
+        [_powershell_exe(), "-NoProfile", "-Command", script],
         capture_output=True,
         text=True,
         encoding=locale.getpreferredencoding(False),
@@ -334,7 +352,8 @@ def install_windows_task(
     except Exception as exc:
         return False, f"PowerShell execution failed: {exc}"
     if proc.returncode != 0:
-        return False, (proc.stderr or proc.stdout).strip()[:250]
+        err_text = _clean_ps_output(proc.stderr or "").strip() or _clean_ps_output(proc.stdout or "").strip()
+        return False, err_text[:250]
     return (
         True,
         f"Registered Windows Scheduled Task '{env_vars['LAGK_TASK_NAME']}' "
@@ -361,7 +380,8 @@ def uninstall_windows_task(task_name: str = DEFAULT_TASK_NAME, *, dry_run: bool 
     except Exception as exc:
         return False, f"PowerShell execution failed: {exc}"
     if proc.returncode != 0:
-        return False, (proc.stderr or proc.stdout).strip()[:250]
+        err_text = _clean_ps_output(proc.stderr or "").strip() or _clean_ps_output(proc.stdout or "").strip()
+        return False, err_text[:250]
     if "NOT_FOUND" in (proc.stdout or ""):
         return True, f"Windows Scheduled Task '{clean_name}' was not installed."
     return True, f"Unregistered Windows Scheduled Task '{clean_name}'."

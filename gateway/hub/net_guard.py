@@ -36,6 +36,7 @@ import socket
 import ssl
 from typing import Any
 import urllib.parse
+import zlib
 
 
 VALID_TRANSPORTS = ("stdio", "http")
@@ -65,6 +66,7 @@ _PROTOCOL_MANAGED_HEADERS = frozenset(
     {
         "content-type",
         "accept",
+        "accept-encoding",
         "mcp-session-id",
         "mcp-protocol-version",
         "x-gembridge-via",
@@ -636,9 +638,56 @@ def open_pinned_connection(
     return PinnedHTTPConnection(host, port=port, pinned_ip=pinned_ip, timeout=eff_t)
 
 
-def read_bounded_response(fp: Any, limit: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
-    """Read at most `limit` bytes from an HTTPResponse, raising ValueError if exceeded."""
+def decompress_gzip_bounded(data: bytes, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    """Decompress gzip bytes with a strict output cap to prevent zip-bomb OOM."""
+    if not data:
+        return b""
+    cap = max(0, int(max_bytes))
+    out = bytearray()
+    remaining = data
+    try:
+        while remaining:
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            chunk = remaining
+            while chunk:
+                budget = cap - len(out)
+                piece = dec.decompress(chunk, budget + 1)
+                out.extend(piece)
+                if len(out) > cap:
+                    raise ValueError(f"Decompressed MCP HTTP gzip response exceeded {cap} bytes limit")
+                nxt = dec.unconsumed_tail
+                if not piece and nxt == chunk:
+                    raise ValueError("Malformed gzip MCP HTTP response stream")
+                chunk = nxt
+            tail = dec.flush(cap - len(out) + 1)
+            out.extend(tail)
+            if len(out) > cap:
+                raise ValueError(f"Decompressed MCP HTTP gzip response exceeded {cap} bytes limit")
+            if not dec.eof:
+                raise ValueError("Truncated or invalid gzip MCP HTTP response")
+            remaining = dec.unused_data
+    except zlib.error as exc:
+        raise ValueError(f"Invalid gzip MCP HTTP response: {exc}") from exc
+    return bytes(out)
+
+
+def read_bounded_response(
+    fp: Any,
+    limit: int = MAX_HTTP_RESPONSE_BYTES,
+    *,
+    content_encoding: str | None = None,
+) -> bytes:
+    """Read at most `limit` bytes from an HTTPResponse, safely decompressing gzip within `limit`."""
     raw = fp.read(limit + 1)
     if len(raw) > limit:
         raise ValueError(f"MCP HTTP response exceeded {limit} bytes limit")
+    if content_encoding is None:
+        getheader = getattr(fp, "getheader", None)
+        encoding = str(getheader("Content-Encoding") or "").strip().lower() if callable(getheader) else ""
+    else:
+        encoding = str(content_encoding or "").strip().lower()
+    if raw and encoding:
+        tokens = [tok.strip() for tok in encoding.split(",") if tok.strip()]
+        if any(tok in ("gzip", "x-gzip") for tok in tokens):
+            return decompress_gzip_bounded(raw, limit)
     return raw

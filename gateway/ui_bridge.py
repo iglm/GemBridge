@@ -46,6 +46,28 @@ from .security import (
 )
 
 _LOCAL_NO_STORE = {"Cache-Control": "no-store"}
+UiEventBroadcaster = local_ui.UiEventBroadcaster
+
+
+def notify_ui_changed(ctx: GatewayContext, reason: str = "state") -> int:
+    """Notify subscribed `/ui` SSE clients (`GET /_local/api/events`) of a state mutation."""
+    broadcaster = getattr(ctx, "ui_events", None)
+    notify_fn = getattr(broadcaster, "notify", None)
+    if callable(notify_fn):
+        try:
+            return int(notify_fn(reason))
+        except Exception:
+            return 0
+    return 0
+
+
+def _attach_hub_probe_notify(ctx: GatewayContext, task: Any) -> None:
+    add_cb = getattr(task, "add_done_callback", None)
+    if callable(add_cb):
+        try:
+            add_cb(lambda _t: notify_ui_changed(ctx, "hub_probe"))
+        except Exception:
+            pass
 
 
 def _validate_candidate_root_dir(
@@ -331,6 +353,17 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         )
         if changed_tools:
             ctx.notify_hub.notify_tools_changed()
+        if (
+            updated_snap["workspace_root"] != snap["workspace_root"]
+            or updated_snap["security_profile"] != snap["security_profile"]
+        ):
+            invalidate_fn = getattr(ctx.mcp_hub, "schedule_invalidate_workspace_runtimes", None)
+            if callable(invalidate_fn):
+                try:
+                    invalidate_fn()
+                except Exception:
+                    pass
+        notify_ui_changed(ctx, "config")
 
         return {
             "ok": True,
@@ -373,7 +406,9 @@ def _ui_browse_fs(ctx: GatewayContext, raw_path: str) -> dict[str, Any]:
 
 def _ui_write_proc(ctx: GatewayContext, proc_id: str, text: str, send_ctrl_c: bool) -> dict[str, Any]:
     try:
-        return ctx.procs.write(proc_id, text, send_ctrl_c=send_ctrl_c)
+        res = ctx.procs.write(proc_id, text, send_ctrl_c=send_ctrl_c)
+        notify_ui_changed(ctx, "proc")
+        return res
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
     except RuntimeError as exc:
@@ -382,7 +417,9 @@ def _ui_write_proc(ctx: GatewayContext, proc_id: str, text: str, send_ctrl_c: bo
 
 def _ui_stop_proc(ctx: GatewayContext, proc_id: str) -> dict[str, Any]:
     try:
-        return ctx.procs.stop(proc_id)
+        res = ctx.procs.stop(proc_id)
+        notify_ui_changed(ctx, "proc")
+        return res
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
 
@@ -403,8 +440,11 @@ def _ui_restore_checkpoint(ctx: GatewayContext, cp_id: str) -> dict[str, Any]:
         targets = _checkpoint_target_paths(ctx, cp_id)
         if targets:
             with ctx.acquire_path_locks(targets):
-                return ctx.checkpoints.restore_checkpoint(cp_id)
-        return ctx.checkpoints.restore_checkpoint(cp_id)
+                res = ctx.checkpoints.restore_checkpoint(cp_id)
+        else:
+            res = ctx.checkpoints.restore_checkpoint(cp_id)
+        notify_ui_changed(ctx, "checkpoint")
+        return res
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
     except PermissionError as exc:
@@ -445,28 +485,41 @@ async def _ui_hub_import(ctx: GatewayContext, payload: dict[str, Any]) -> dict[s
         )
     imported_names = res.get("imported_names") or []
     if imported_names:
-        asyncio.create_task(
+        task = asyncio.create_task(
             ctx.mcp_hub.probe_servers(
                 imported_names,
                 concurrency=4,
                 auto_catalog=(mode == "auto"),
             )
         )
+        _attach_hub_probe_notify(ctx, task)
+    notify_ui_changed(ctx, "hub")
     return res
 
 
 async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     action = str(payload.get("action") or "optimize_smart").strip().lower()
-    threshold = int(payload.get("threshold", 5))
+    raw_threshold = payload.get("threshold")
+    opt_kwargs: dict[str, Any] = {}
+    if raw_threshold is not None:
+        opt_kwargs["threshold"] = int(raw_threshold)
     if action in ("optimize_smart", "all_catalog", "all_direct"):
         strategy = "smart" if action == "optimize_smart" else action
         opt_async = getattr(ctx.mcp_hub, "optimize_modes_async", None)
         if callable(opt_async):
-            return await opt_async(strategy=strategy, threshold=threshold)
-        return await asyncio.to_thread(ctx.mcp_hub.optimize_modes, strategy=strategy, threshold=threshold)
+            res = await opt_async(strategy=strategy, **opt_kwargs)
+        else:
+            res = await asyncio.to_thread(ctx.mcp_hub.optimize_modes, strategy=strategy, **opt_kwargs)
+        notify_ui_changed(ctx, "hub")
+        return res
     if action == "refresh_all":
         auto_cat = bool(payload.get("auto_catalog", False))
-        return await ctx.mcp_hub.probe_servers(concurrency=4, auto_catalog=auto_cat, auto_catalog_threshold=threshold)
+        probe_kwargs: dict[str, Any] = {"concurrency": 4, "auto_catalog": auto_cat}
+        if raw_threshold is not None:
+            probe_kwargs["auto_catalog_threshold"] = int(raw_threshold)
+        res = await ctx.mcp_hub.probe_servers(**probe_kwargs)
+        notify_ui_changed(ctx, "hub")
+        return res
     raise ValueError(f"Unsupported hub batch action: {action}")
 
 
@@ -485,9 +538,11 @@ async def _ui_hub_upsert(ctx: GatewayContext, payload: dict[str, Any]) -> dict[s
     probe_many = getattr(ctx.mcp_hub, "probe_servers", None)
     if enabled_names and callable(probe_many):
         try:
-            asyncio.create_task(probe_many(enabled_names, concurrency=4))
+            task = asyncio.create_task(probe_many(enabled_names, concurrency=4))
+            _attach_hub_probe_notify(ctx, task)
         except RuntimeError:
             pass
+    notify_ui_changed(ctx, "hub")
     return res
 
 
@@ -495,7 +550,7 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
     try:
         toggle_async = getattr(ctx.mcp_hub, "toggle_server_async", None)
         if callable(toggle_async):
-            return await toggle_async(
+            res = await toggle_async(
                 name,
                 enabled=payload["enabled"] if "enabled" in payload else None,
                 mode=payload["mode"] if "mode" in payload else None,
@@ -507,7 +562,9 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
                     else None
                 ),
             )
-        return ctx.mcp_hub.toggle_server(
+            notify_ui_changed(ctx, "hub")
+            return res
+        res = ctx.mcp_hub.toggle_server(
             name,
             enabled=payload["enabled"] if "enabled" in payload else None,
             mode=payload["mode"] if "mode" in payload else None,
@@ -519,12 +576,15 @@ async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]
                 else None
             ),
         )
+        notify_ui_changed(ctx, "hub")
+        return res
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
 
 
 async def _ui_hub_refresh(ctx: GatewayContext, name: str) -> dict[str, Any]:
     res = await ctx.mcp_hub.probe_server(name)
+    notify_ui_changed(ctx, "hub")
     if not res.get("ok"):
         out = dict(res)
         err_l = str(out.get("error", "")).lower()
@@ -535,14 +595,18 @@ async def _ui_hub_refresh(ctx: GatewayContext, name: str) -> dict[str, Any]:
 
 async def _ui_hub_delete(ctx: GatewayContext, name: str) -> dict[str, Any]:
     try:
-        return await ctx.mcp_hub.delete_server(name)
+        res = await ctx.mcp_hub.delete_server(name)
+        notify_ui_changed(ctx, "hub")
+        return res
     except KeyError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
 
 
 async def _ui_hub_oauth_start(ctx: GatewayContext, name: str) -> dict[str, Any]:
     try:
-        return await ctx.mcp_hub.start_http_oauth(name)
+        res = await ctx.mcp_hub.start_http_oauth(name)
+        notify_ui_changed(ctx, "hub_oauth")
+        return res
     except KeyError as exc:
         return {"ok": False, "error": ctx.redact(str(exc)), "status_code": 404}
     except ValueError as exc:
@@ -561,7 +625,9 @@ async def _ui_hub_oauth_start(ctx: GatewayContext, name: str) -> dict[str, Any]:
 
 async def _ui_hub_oauth_clear(ctx: GatewayContext, name: str) -> dict[str, Any]:
     try:
-        return await ctx.mcp_hub.clear_http_oauth(name)
+        res = await ctx.mcp_hub.clear_http_oauth(name)
+        notify_ui_changed(ctx, "hub_oauth")
+        return res
     except KeyError as exc:
         return {"ok": False, "error": ctx.redact(str(exc)), "status_code": 404}
     except ValueError as exc:
@@ -576,13 +642,15 @@ async def _ui_hub_oauth_callback(
     error_description: str,
     iss: str,
 ) -> tuple[int, str]:
-    return await ctx.mcp_hub.complete_http_oauth_callback(
+    res = await ctx.mcp_hub.complete_http_oauth_callback(
         state,
         code=code,
         error=error,
         error_description=error_description,
         iss=iss,
     )
+    notify_ui_changed(ctx, "hub_oauth")
+    return res
 
 
 def _detect_overview_search_engine_cached(ctx: GatewayContext, ws_str: str) -> str:
@@ -633,6 +701,8 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     for srv in hub_raw.get("servers", []):
         s_copy = dict(srv)
         s_copy.setdefault("cached_tools", s_copy.get("tools", []))
+        # Strip volatile per-tick wall-clock age so overview ETags & client hSig remain stable.
+        s_copy.pop("cached_tools_age_sec", None)
         hub_servers.append(s_copy)
     hub_ui = {**hub_raw, "servers": hub_servers}
 
@@ -711,10 +781,38 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
                 toolset_costs,
                 top_schema_tools,
             )
-    bridged_tools = ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
-    bridged_cnt = len(bridged_tools)
-    hub_chars, hub_tok = mcp_server.estimate_schema_tokens(bridged_tools) if bridged_tools else (0, 0)
-    hub_all_direct_chars = ctx.mcp_hub.estimate_all_direct_schema_chars(read_only=eff_ro)
+    get_hub_gen = getattr(ctx.mcp_hub, "get_tools_generation", None)
+    if callable(get_hub_gen):
+        hub_gen: Any = (id(ctx.mcp_hub), int(get_hub_gen()))
+    else:
+        hub_gen = (
+            id(ctx.mcp_hub),
+            len(hub_servers),
+            int(hub_raw.get("total_bridged_tools", 0)),
+            int(hub_raw.get("exposed_hub_tools", 0)),
+        )
+    hub_cache_key = (hub_gen, eff_ro)
+    with ctx.overview_cache_lock:
+        hub_cache = getattr(ctx, "_hub_overview_cache", None)
+        if not isinstance(hub_cache, dict):
+            hub_cache = {}
+            setattr(ctx, "_hub_overview_cache", hub_cache)
+        hub_cached = hub_cache.get(hub_cache_key)
+    if hub_cached is not None:
+        bridged_cnt, hub_chars, hub_tok, hub_all_direct_chars = hub_cached
+    else:
+        bridged_tools = ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+        bridged_cnt = len(bridged_tools)
+        hub_chars, hub_tok = mcp_server.estimate_schema_tokens(bridged_tools) if bridged_tools else (0, 0)
+        hub_all_direct_chars = ctx.mcp_hub.estimate_all_direct_schema_chars(read_only=eff_ro)
+        with ctx.overview_cache_lock:
+            hub_cache = getattr(ctx, "_hub_overview_cache", None)
+            if not isinstance(hub_cache, dict):
+                hub_cache = {}
+                setattr(ctx, "_hub_overview_cache", hub_cache)
+            if len(hub_cache) >= 16:
+                hub_cache.clear()
+            hub_cache[hub_cache_key] = (bridged_cnt, hub_chars, hub_tok, hub_all_direct_chars)
     hub_catalog_folded_chars = max(0, hub_all_direct_chars - hub_chars)
     hub_catalog_folded_tools = sum(
         int(s.get("tool_count") or len(s.get("cached_tools") or ()))
@@ -1088,15 +1186,34 @@ def _extract_local_ui_csrf(ui_routes: list[Route]) -> str:
 def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
     """Build `/ui` and `/_local/api/*` Starlette routes bound to `ctx`."""
 
+    ui_events = local_ui.UiEventBroadcaster()
+    setattr(ctx, "ui_events", ui_events)
+    setattr(ctx, "notify_ui_changed", lambda reason="state": ui_events.notify(reason))
+
+    def _set_writes_paused_and_notify(paused: bool) -> bool:
+        cur = ctx.set_writes_paused(paused)
+        notify_ui_changed(ctx, "pause")
+        return cur
+
+    async def _cancel_job_and_notify(jid: str, peer_ip: str = "127.0.0.1") -> dict[str, Any]:
+        res = await _cancel_job_by_id(ctx, jid, peer_ip)
+        notify_ui_changed(ctx, "job")
+        return res
+
+    def _revoke_all_oauth_and_notify() -> int:
+        revoked = ctx.oauth_store.revoke_all_tokens()
+        notify_ui_changed(ctx, "oauth")
+        return revoked
+
     guard_box: list[local_ui.UiAccessGuard] = []
     local_ui_routes = local_ui.build_local_ui_routes(
         bind_port=ctx.bind_port,
         api_token=ctx.runtime.get_api_token,
         get_overview=lambda: _build_local_ui_overview(ctx),
-        set_writes_paused=ctx.set_writes_paused,
-        cancel_job=lambda jid, peer_ip="127.0.0.1": _cancel_job_by_id(ctx, jid, peer_ip),
+        set_writes_paused=_set_writes_paused_and_notify,
+        cancel_job=_cancel_job_and_notify,
         get_job_output=lambda jid: _ui_get_job_output(ctx, jid),
-        revoke_all_oauth=ctx.oauth_store.revoke_all_tokens,
+        revoke_all_oauth=_revoke_all_oauth_and_notify,
         audit_event=lambda ip, method, path, status, detail=None: audit_event(ctx, ip, method, path, status, detail),
         update_config=lambda payload: _ui_update_config(ctx, payload),
         browse_fs=lambda raw_path: _ui_browse_fs(ctx, raw_path),
@@ -1120,6 +1237,8 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         ui_allowed_cidrs=ctx.ui_allowed_cidrs,
         ui_allowed_hosts=ctx.ui_allowed_hosts,
         guard_out=guard_box,
+        ui_events=ui_events,
+        shutdown_event=ctx.shutdown_event,
     )
     if guard_box:
         ctx.ui_guard = guard_box[0]
@@ -1156,6 +1275,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
 
         mcp_url = _compute_live_mcp_url(ctx)
         audit_event(ctx, peer_str, "POST", "/_local/api/runtime-url", 200, {"persist": persist, "has_url": bool(pub)})
+        notify_ui_changed(ctx, "config")
         return JSONResponse(
             {"ok": True, "public_url": pub, "mcp_url": mcp_url, "persisted": persist},
             status_code=200,
@@ -1210,6 +1330,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             200,
             {"ttl_sec": int(res.get("ttl_sec", ttl_sec)), "alias": res.get("alias", ""), "max_profile": eff_profile},
         )
+        notify_ui_changed(ctx, "oauth")
         return JSONResponse(
             {
                 "ok": True,
@@ -1258,8 +1379,10 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         if bool(body.get("probe", False)):
             srv_name = str((res.get("server") or {}).get("name") or cfg_obj.get("name") or "").strip()
             if srv_name:
-                asyncio.create_task(ctx.mcp_hub.probe_server(srv_name))
+                task = asyncio.create_task(ctx.mcp_hub.probe_server(srv_name))
+                _attach_hub_probe_notify(ctx, task)
         audit_event(ctx, peer_str, "POST", "/_local/api/hub/preset", 200, {"preset_id": preset_id[:64]})
+        notify_ui_changed(ctx, "hub")
         return JSONResponse({"ok": True, "preset_id": preset_id, **res}, status_code=200, headers=_LOCAL_NO_STORE)
 
     def _parse_local_bool(raw: Any, default: bool = False) -> bool:
@@ -1365,6 +1488,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 mem_id=mem_id,
             )
             audit_event(ctx, peer_str, "POST", "/_local/api/memory", 200, {"action": res.get("action"), "id": res.get("id"), "scope": scope})
+            notify_ui_changed(ctx, "memory")
             return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1390,6 +1514,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         try:
             res = await asyncio.to_thread(ctx.memory.set_pinned, mem_id, pinned, trust_tier="human")
             audit_event(ctx, peer_str, "POST", f"/_local/api/memory/{mem_id}/pin", 200, {"id": mem_id, "pinned": pinned})
+            notify_ui_changed(ctx, "memory")
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1413,6 +1538,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         try:
             res = await asyncio.to_thread(ctx.memory.promote_to_human, mem_id, pinned=pinned)
             audit_event(ctx, peer_str, "POST", f"/_local/api/memory/{mem_id}/promote", 200, {"id": mem_id, "pinned": pinned})
+            notify_ui_changed(ctx, "memory")
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except KeyError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
@@ -1436,6 +1562,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     headers=_LOCAL_NO_STORE,
                 )
             audit_event(ctx, peer_str, "DELETE", f"/_local/api/memory/{mem_id}", 200, {"id": mem_id, "hard": hard})
+            notify_ui_changed(ctx, "memory")
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1529,6 +1656,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 to_author=to_author,
             )
             audit_event(ctx, peer_str, "POST", "/_local/api/collab/post", 200, {"seq": res.get("seq"), "kind": kind, "thread_id": thread_id})
+            notify_ui_changed(ctx, "collab")
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1576,6 +1704,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 200,
                 {"seq": body.get("seq"), "id": res.get("id"), "scope": scope},
             )
+            notify_ui_changed(ctx, "memory")
             return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
@@ -1604,6 +1733,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 200,
                 {"lease_id": lease_id, "released_count": res.get("released_count", 0)},
             )
+            notify_ui_changed(ctx, "collab")
             return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
@@ -1630,6 +1760,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 200,
                 {"family_id": family_id, "alias": grant.get("alias", "")},
             )
+            notify_ui_changed(ctx, "oauth")
             return JSONResponse({"ok": True, "grant": grant}, status_code=200, headers=_LOCAL_NO_STORE)
         except KeyError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
@@ -1686,6 +1817,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 "closed_sessions": closed,
             },
         )
+        notify_ui_changed(ctx, "oauth")
         return JSONResponse(
             {
                 "ok": True,
@@ -1716,6 +1848,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 200,
                 {"family_id": family_id, "revoked": revoked},
             )
+            notify_ui_changed(ctx, "oauth")
             return JSONResponse({"ok": True, "revoked": revoked, "family_id": family_id}, status_code=200, headers=_LOCAL_NO_STORE)
         except KeyError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)

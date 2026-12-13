@@ -146,6 +146,7 @@ from .security import (
     WRITE_PROTECTED_ROOT_FILES,
     BodyTooLargeError,
     GatewayPermissionError,
+    SafeGZipMiddleware,
     _SetupGateMiddleware,
     _extract_bearer_token,
     _is_link_or_junction,
@@ -226,16 +227,38 @@ def create_app(
             bind_loop(asyncio.get_running_loop())
         start_prewarm_fn = getattr(ctx.mcp_hub, "start_background_prewarm", None)
         prewarm_task = start_prewarm_fn() if callable(start_prewarm_fn) else None
+
+        async def _prewarm_local_runtime() -> None:
+            async def _warm_dialect() -> None:
+                try:
+                    await asyncio.to_thread(file_ops._get_shell_dialect, ctx)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+            async def _warm_rg() -> None:
+                try:
+                    await asyncio.to_thread(exec_policy._find_rg_exec, ctx)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+            await asyncio.gather(_warm_dialect(), _warm_rg(), return_exceptions=True)
+
+        local_prewarm_task = asyncio.create_task(_prewarm_local_runtime())
         try:
             yield
         finally:
             ctx.shutdown_event.set()
-            if prewarm_task is not None and not prewarm_task.done():
-                prewarm_task.cancel()
-                try:
-                    await prewarm_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+            for bg_task in (prewarm_task, local_prewarm_task):
+                if bg_task is not None and not bg_task.done():
+                    bg_task.cancel()
+                    try:
+                        await bg_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             ctx.notify_hub.close_all()
             await asyncio.to_thread(ctx.procs.close_all)
             await ctx.mcp_hub.close_all()
@@ -261,7 +284,10 @@ def create_app(
         debug=False,
         routes=routes,
         lifespan=_lifespan,
-        middleware=[Middleware(_SetupGateMiddleware, ctx=ctx)],
+        middleware=[
+            Middleware(_SetupGateMiddleware, ctx=ctx),
+            Middleware(SafeGZipMiddleware),
+        ],
     )
     starlette_app.state.ctx = ctx
     return starlette_app
@@ -421,7 +447,7 @@ def main() -> None:
         access_log=False,
         proxy_headers=False,
         limit_concurrency=ctx.limit_concurrency,
-        timeout_keep_alive=30,
+        timeout_keep_alive=120,
         timeout_graceful_shutdown=5,
     )
 

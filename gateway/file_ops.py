@@ -14,6 +14,7 @@ import csv
 import fnmatch
 import functools
 import hashlib
+import inspect
 import io
 import os
 from pathlib import Path
@@ -72,6 +73,44 @@ from .security import (
 )
 
 _VALID_SEARCH_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
+_EXCERPT_ENTRY_DOC_NAMES = frozenset({"agents.md", "claude.md"})
+
+
+def _fallback_is_stat_link_or_junction(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt":
+        return bool(int(getattr(st, "st_reparse_tag", 0) or 0) & 0x20000000)
+    return False
+
+
+def _get_stat_link_checker():
+    fn = getattr(cfg, "is_stat_link_or_junction", None)
+    return fn if callable(fn) else _fallback_is_stat_link_or_junction
+
+
+def _make_resolved_sensitive_checker(ctx: GatewayContext, base_root: Path):
+    supports_kw = False
+    try:
+        supports_kw = "resolved_already" in inspect.signature(_is_sensitive_path).parameters
+    except (TypeError, ValueError):
+        supports_kw = False
+    if supports_kw:
+        return lambda p, rel_p: _is_sensitive_path(ctx, p, rel_p, base_root=base_root, resolved_already=True)
+    return lambda p, rel_p: _is_sensitive_path(ctx, p, rel_p, base_root=base_root)
+
+
+def _trim_without_splitting_redaction(text: str, limit: int) -> str:
+    """Trim text to <= limit chars without cutting inside a `[REDACTED...]` marker."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    marker_idx = cut.rfind("[REDACTED")
+    if marker_idx >= 0 and "]" not in cut[marker_idx:]:
+        cut = cut[:marker_idx]
+    return cut
 
 
 def _extract_rg_match_path(line: str) -> str | None:
@@ -280,8 +319,11 @@ def _python_search_files(
     case_sensitive: bool = True,
 ) -> tuple[list[str], bool, bool]:
     """Built-in pure-Python fallback for POST /v1/files/search when ripgrep (rg) is unavailable."""
-    eff_root = base_root if base_root is not None else ctx.get_workspace_root()
+    eff_root = (base_root if base_root is not None else ctx.get_workspace_root()).resolve(strict=False)
     base_root = eff_root
+    start_res = resolved.resolve(strict=False)
+    stat_link_fn = _get_stat_link_checker()
+    is_sensitive_fn = _make_resolved_sensitive_checker(ctx, base_root)
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
         regex = re.compile(pattern, flags)
@@ -295,6 +337,12 @@ def _python_search_files(
     per_file_truncated = False
     global_truncated = False
     timed_out = False
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
 
     def _fmt_rel(rel_posix: str) -> str:
         return f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
@@ -307,7 +355,14 @@ def _python_search_files(
             else safe_ln
         )
 
-    def _scan_one_file(file_path: Path, rel_from_target: str, rel_posix: str) -> None:
+    def _scan_one_file(
+        file_path: Path,
+        rel_from_target: str,
+        rel_posix: str,
+        *,
+        size_hint: int | None = None,
+        link_checked: bool = False,
+    ) -> None:
         nonlocal scanned_files, per_file_truncated, global_truncated, timed_out
         if global_truncated or timed_out:
             return
@@ -315,13 +370,9 @@ def _python_search_files(
             timed_out = True
             global_truncated = True
             return
-        if _is_link_or_junction(file_path):
+        if not link_checked and _is_link_or_junction(file_path):
             return
-        try:
-            st = os.stat(file_path)
-        except OSError:
-            return
-        if st.st_nlink > 1 or st.st_size > MAX_PY_SEARCH_FILE_BYTES:
+        if size_hint is not None and size_hint > MAX_PY_SEARCH_FILE_BYTES:
             return
         if glob_pat and not _matches_search_glob(file_path.name, rel_from_target, rel_posix, glob_pat):
             return
@@ -329,12 +380,23 @@ def _python_search_files(
             global_truncated = True
             return
 
-        scanned_files += 1
         file_hits = 0
         in_pem = False
         disp_rel = _fmt_rel(rel_posix)
         try:
-            with open(file_path, "rb") as fh:
+            fd = os.open(str(file_path), open_flags)
+            try:
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                # Hard security invariant: verify st_nlink & st_size on the open handle
+                # (Windows DirEntry.stat().st_nlink is always 0; fstat also closes open-TOCTOU).
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1 or fst.st_size > MAX_PY_SEARCH_FILE_BYTES:
+                    return
+                scanned_files += 1
                 head = fh.read(4096)
                 if b"\x00" in head:
                     return
@@ -425,13 +487,18 @@ def _python_search_files(
         except OSError:
             return
 
-    if resolved.is_file():
-        rel_posix = resolved.relative_to(base_root).as_posix()
-        if not _is_sensitive_path(ctx, resolved, rel_posix, base_root=base_root):
-            _scan_one_file(resolved, resolved.name, rel_posix)
+    try:
+        start_rel_raw = start_res.relative_to(base_root).as_posix()
+    except ValueError:
+        return [], False, False
+    start_rel = "" if start_rel_raw == "." else start_rel_raw
+
+    if start_res.is_file():
+        if not is_sensitive_fn(start_res, start_rel):
+            _scan_one_file(start_res, start_res.name, start_rel, link_checked=False)
         return matches, (global_truncated or per_file_truncated or timed_out), timed_out
 
-    stack: list[Path] = [resolved]
+    stack: list[tuple[Path, str, str]] = [(start_res, start_rel, "")]
     while stack:
         if global_truncated or timed_out:
             break
@@ -439,44 +506,147 @@ def _python_search_files(
             timed_out = True
             global_truncated = True
             break
-        cur = stack.pop()
+        cur, cur_rel, cur_trel = stack.pop()
+        raw_items: list[tuple[bool, str, int]] = []
         try:
-            children = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+            with os.scandir(cur) as it:
+                for ent in it:
+                    if global_truncated or timed_out:
+                        break
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat_link_fn(st):
+                        continue
+                    is_dir = stat.S_ISDIR(st.st_mode)
+                    if is_dir:
+                        if ent.name.lower() in PY_SEARCH_SKIP_DIRS:
+                            continue
+                        raw_items.append((True, ent.name, 0))
+                    elif stat.S_ISREG(st.st_mode):
+                        raw_items.append((False, ent.name, int(st.st_size)))
         except OSError:
             continue
-        subdirs: list[Path] = []
-        for child in children:
+        raw_items.sort(key=lambda item: (not item[0], item[1].lower()))
+        subdirs: list[tuple[Path, str, str]] = []
+        for is_dir, name, st_size in raw_items:
             if global_truncated or timed_out:
                 break
             if time.monotonic() >= deadline:
                 timed_out = True
                 global_truncated = True
                 break
-            if _is_link_or_junction(child):
+            child = cur / name
+            c_rel = f"{cur_rel}/{name}" if cur_rel else name
+            if is_sensitive_fn(child, c_rel):
                 continue
-            c_res = child.resolve(strict=False)
-            try:
-                c_rel = c_res.relative_to(base_root).as_posix()
-            except ValueError:
-                continue
-            if _is_sensitive_path(ctx, c_res, c_rel, base_root=base_root):
-                continue
-            if child.is_dir():
-                if child.name.lower() in PY_SEARCH_SKIP_DIRS:
-                    continue
-                subdirs.append(child)
-            elif child.is_file():
-                try:
-                    rel_from_target = c_res.relative_to(resolved).as_posix()
-                except ValueError:
-                    rel_from_target = c_rel
-                _scan_one_file(child, rel_from_target, c_rel)
+            rel_from_target = f"{cur_trel}/{name}" if cur_trel else name
+            if is_dir:
+                subdirs.append((child, c_rel, rel_from_target))
+            else:
+                _scan_one_file(child, rel_from_target, c_rel, size_hint=st_size, link_checked=True)
         if global_truncated or timed_out:
             break
         for sd in reversed(subdirs):
             stack.append(sd)
 
     return matches, (global_truncated or per_file_truncated or timed_out), timed_out
+
+
+def _process_rg_search_output(
+    ctx: GatewayContext,
+    out_b: bytes,
+    err_b: bytes,
+    *,
+    rg_rc: int,
+    rg_timed_out: bool,
+    rg_buf_truncated: bool,
+    base_root: Path,
+    root_prefix: str,
+    mode: str,
+    ctx_n: int,
+    cap: int,
+) -> tuple[list[str], bool]:
+    """Decode, path-filter, and redact `rg` output off the asyncio event loop."""
+    if rg_rc == 2 and not rg_timed_out:
+        err_msg = ctx.redact(_decode_bytes(err_b).strip())[:300]
+        raise ValueError(f"Invalid regex or ripgrep error: {err_msg or 'exit code 2'}")
+    allowed_lines: list[str] = []
+    rg_path_cache: dict[str, str | None] = {}
+    rg_file_cache: dict[str, bool] = {}
+    per_file_hits: dict[str, int] = {}
+    twentieth_lineno: dict[str, int] = {}
+    capped_trail_closed: set[str] = set()
+    per_file_truncated = False
+    pending_sep = False
+    active_file = ""
+
+    for ln in _decode_bytes(out_b).splitlines():
+        if not ln.strip():
+            continue
+        if mode == "content":
+            parsed = _parse_rg_content_line(
+                ctx,
+                ln,
+                base_root,
+                root_prefix,
+                context_lines=ctx_n,
+                path_cache=rg_path_cache,
+                file_exists_cache=rg_file_cache,
+            )
+            if parsed is None:
+                continue
+            kind, disp_p, lno, norm_txt = parsed
+            if kind == "sep":
+                if active_file and per_file_hits.get(active_file, 0) >= 20:
+                    capped_trail_closed.add(active_file)
+                if allowed_lines:
+                    pending_sep = True
+                continue
+            if active_file and disp_p != active_file and per_file_hits.get(active_file, 0) >= 20:
+                capped_trail_closed.add(active_file)
+            active_file = disp_p
+            cur_hits = per_file_hits.get(disp_p, 0)
+            if kind == "match":
+                if cur_hits >= 20:
+                    per_file_truncated = True
+                    capped_trail_closed.add(disp_p)
+                    continue
+                new_hits = cur_hits + 1
+                per_file_hits[disp_p] = new_hits
+                if new_hits == 20:
+                    twentieth_lineno[disp_p] = lno
+            else:  # kind == "context"
+                if cur_hits >= 20:
+                    if disp_p in capped_trail_closed or lno > twentieth_lineno.get(disp_p, 0) + ctx_n:
+                        capped_trail_closed.add(disp_p)
+                        continue
+            if pending_sep and allowed_lines:
+                allowed_lines.append("--")
+            pending_sep = False
+            allowed_lines.append(norm_txt)
+            if len(allowed_lines) > cap:
+                break
+        else:
+            norm = _normalize_rg_output_line(
+                ctx,
+                ln,
+                base_root,
+                root_prefix,
+                output_mode=mode,
+                context_lines=ctx_n,
+                path_cache=rg_path_cache,
+            )
+            if norm is not None:
+                allowed_lines.append(norm)
+                if mode != "count" and len(allowed_lines) > cap:
+                    break
+    truncated = (len(allowed_lines) > cap) or per_file_truncated or rg_timed_out or rg_buf_truncated
+    filtered = allowed_lines[:cap]
+    while filtered and filtered[-1] == "--":
+        filtered.pop()
+    return filtered, truncated
 
 
 async def _execute_single_search(
@@ -499,9 +669,13 @@ async def _execute_single_search(
         raise ValueError(f"Invalid output_mode {output_mode!r}; expected one of: content, files_with_matches, count")
     ctx_n = max(0, min(3, int(context_lines or 0))) if mode == "content" else 0
     cap = max(1, min(200, int(max_results or 50)))
-    resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(ctx, path_raw or ".", must_exist=True)
 
-    rg_bin = None if ctx.search_engine_pref == "python" else _find_rg_exec(ctx)
+    def _prep_search() -> tuple[Path, str, Path, str, str | None]:
+        r_path, r_rel, r_base, r_pref = resolve_workspace_path_with_root(ctx, path_raw or ".", must_exist=True)
+        rg_found = None if ctx.search_engine_pref == "python" else _find_rg_exec(ctx)
+        return r_path, r_rel, r_base, r_pref, rg_found
+
+    resolved, rel, base_root, root_prefix, rg_bin = await asyncio.to_thread(_prep_search)
     if ctx.search_engine_pref == "rg" and not rg_bin:
         raise RuntimeError("ripgrep (rg) not found on PATH while TASK_GATEWAY_SEARCH_ENGINE=rg")
 
@@ -571,84 +745,21 @@ async def _execute_single_search(
                     last_nl = head_b.rfind(b"\n")
                     out_b = head_b[:last_nl] if last_nl >= 0 else b""
 
-            if rg_rc == 2 and not rg_timed_out:
-                err_msg = ctx.redact(_decode_bytes(err_b).strip())[:300]
-                raise ValueError(f"Invalid regex or ripgrep error: {err_msg or 'exit code 2'}")
-            allowed_lines: list[str] = []
-            rg_path_cache: dict[str, str | None] = {}
-            rg_file_cache: dict[str, bool] = {}
-            per_file_hits: dict[str, int] = {}
-            twentieth_lineno: dict[str, int] = {}
-            capped_trail_closed: set[str] = set()
-            per_file_truncated = False
-            pending_sep = False
-            active_file = ""
-
-            for ln in _decode_bytes(out_b).splitlines():
-                if not ln.strip():
-                    continue
-                if mode == "content":
-                    parsed = _parse_rg_content_line(
-                        ctx,
-                        ln,
-                        base_root,
-                        root_prefix,
-                        context_lines=ctx_n,
-                        path_cache=rg_path_cache,
-                        file_exists_cache=rg_file_cache,
-                    )
-                    if parsed is None:
-                        continue
-                    kind, disp_p, lno, norm_txt = parsed
-                    if kind == "sep":
-                        if active_file and per_file_hits.get(active_file, 0) >= 20:
-                            capped_trail_closed.add(active_file)
-                        if allowed_lines:
-                            pending_sep = True
-                        continue
-                    if active_file and disp_p != active_file and per_file_hits.get(active_file, 0) >= 20:
-                        capped_trail_closed.add(active_file)
-                    active_file = disp_p
-                    cur_hits = per_file_hits.get(disp_p, 0)
-                    if kind == "match":
-                        if cur_hits >= 20:
-                            per_file_truncated = True
-                            capped_trail_closed.add(disp_p)
-                            continue
-                        new_hits = cur_hits + 1
-                        per_file_hits[disp_p] = new_hits
-                        if new_hits == 20:
-                            twentieth_lineno[disp_p] = lno
-                    else:  # kind == "context"
-                        if cur_hits >= 20:
-                            if disp_p in capped_trail_closed or lno > twentieth_lineno.get(disp_p, 0) + ctx_n:
-                                capped_trail_closed.add(disp_p)
-                                continue
-                    if pending_sep and allowed_lines:
-                        allowed_lines.append("--")
-                    pending_sep = False
-                    allowed_lines.append(norm_txt)
-                    if len(allowed_lines) > cap:
-                        break
-                else:
-                    norm = _normalize_rg_output_line(
-                        ctx,
-                        ln,
-                        base_root,
-                        root_prefix,
-                        output_mode=mode,
-                        context_lines=ctx_n,
-                        path_cache=rg_path_cache,
-                    )
-                    if norm is not None:
-                        allowed_lines.append(norm)
-                        if mode != "count" and len(allowed_lines) > cap:
-                            break
+            filtered, truncated = await asyncio.to_thread(
+                _process_rg_search_output,
+                ctx,
+                out_b,
+                err_b,
+                rg_rc=rg_rc,
+                rg_timed_out=rg_timed_out,
+                rg_buf_truncated=rg_buf_truncated,
+                base_root=base_root,
+                root_prefix=root_prefix,
+                mode=mode,
+                ctx_n=ctx_n,
+                cap=cap,
+            )
             timed_out = rg_timed_out
-            truncated = (len(allowed_lines) > cap) or per_file_truncated or rg_timed_out or rg_buf_truncated
-            filtered = allowed_lines[:cap]
-            while filtered and filtered[-1] == "--":
-                filtered.pop()
             engine = "rg"
         except FileNotFoundError:
             if ctx.search_engine_pref == "rg":
@@ -735,15 +846,25 @@ def list_workspace_tree_bfs(
     }
     timed_out = False
     truncated = False
+    eff_base = base_root.resolve(strict=False)
+    start_res = start_dir.resolve(strict=False)
+    stat_link_fn = _get_stat_link_checker()
+    is_sensitive_fn = _make_resolved_sensitive_checker(ctx, eff_base)
+
+    try:
+        start_rel_raw = start_res.relative_to(eff_base).as_posix()
+    except ValueError:
+        return [], False, False
+    start_rel = "" if start_rel_raw == "." else start_rel_raw
 
     deadline = time.monotonic() + 3.0
-    q: collections.deque[tuple[Path, int]] = collections.deque([(start_dir, 1)])
+    q: collections.deque[tuple[Path, str, int]] = collections.deque([(start_res, start_rel, 1)])
     while q and len(entries) < 300:
         if time.monotonic() >= deadline:
             timed_out = True
             truncated = True
             break
-        cur, d = q.popleft()
+        cur, cur_rel, d = q.popleft()
         raw_items: list[tuple[bool, str, Path]] = []
         scanned = 0
         try:
@@ -758,15 +879,13 @@ def list_workspace_tree_bfs(
                         truncated = True
                         break
                     try:
-                        if ent.is_symlink():
-                            continue
-                        is_dir = ent.is_dir(follow_symlinks=False)
+                        st = ent.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    child_p = Path(ent.path)
-                    if _is_link_or_junction(child_p):
+                    if stat_link_fn(st):
                         continue
-                    raw_items.append((is_dir, ent.name, child_p))
+                    is_dir = stat.S_ISDIR(st.st_mode)
+                    raw_items.append((is_dir, ent.name, cur / ent.name))
         except OSError:
             continue
         raw_items.sort(key=lambda item: (not item[0], item[1].lower()))
@@ -778,11 +897,8 @@ def list_workspace_tree_bfs(
                 timed_out = True
                 truncated = True
                 break
-            try:
-                c_rel = child.relative_to(base_root).as_posix()
-            except ValueError:
-                continue
-            if _is_sensitive_path(ctx, child, c_rel, base_root=base_root):
+            c_rel = f"{cur_rel}/{name}" if cur_rel else name
+            if is_sensitive_fn(child, c_rel):
                 continue
             name_low = name.lower()
             if is_dir and (name_low in skip_dirs or name_low.endswith(".egg-info")):
@@ -797,13 +913,14 @@ def list_workspace_tree_bfs(
             entries.append({"path": disp, "type": "dir" if is_dir else "file"})
             if not is_dir and entry_docs_out is not None and name_low in ENTRY_DOC_ORDER:
                 try:
+                    # Never read st_nlink from DirEntry.stat() on Windows (always 0).
                     st_doc = os.stat(child, follow_symlinks=False)
                     if stat.S_ISREG(st_doc.st_mode) and st_doc.st_nlink <= 1:
                         entry_doc_hits.append((d, ENTRY_DOC_ORDER[name_low], disp))
                 except OSError:
                     pass
             if is_dir and d < depth:
-                q.append((child, d + 1))
+                q.append((child, c_rel, d + 1))
 
     if entry_docs_out is not None and entry_doc_hits:
         entry_doc_hits.sort(key=lambda item: (item[0], item[1], item[2].lower()))
@@ -1209,21 +1326,140 @@ class _PatchPlanError(Exception):
         self.hint = hint
 
 
+def _collect_missing_ancestor_dirs(target_path: Path, base_root: Path) -> list[Path]:
+    """Return non-existent ancestor directories strictly below base_root in bottom-up order."""
+    missing: list[Path] = []
+    root_key = cfg._canonical_key(base_root, already_resolved=True)
+    cur = target_path.parent
+    while cur != cur.parent:
+        cur_key = cfg._canonical_key(cur, already_resolved=True)
+        if cur_key == root_key or not cfg._canonical_same_or_inside(cur_key, root_key):
+            break
+        if os.path.lexists(cur):
+            break
+        missing.append(cur)
+        cur = cur.parent
+    return missing
+
+
+def _prune_empty_created_dirs(dir_root_pairs: Sequence[tuple[Path, Path]]) -> None:
+    """Safely prune newly created empty directories bottom-up via os.rmdir strictly below base_root."""
+    unique: dict[str, tuple[Path, Path]] = {}
+    for d, root in dir_root_pairs:
+        key = cfg._canonical_key(d, already_resolved=True)
+        if key not in unique:
+            unique[key] = (d, root)
+    ordered = sorted(unique.values(), key=lambda pair: len(pair[0].parts), reverse=True)
+    for d, root in ordered:
+        try:
+            d_key = cfg._canonical_key(d, already_resolved=True)
+            root_key = cfg._canonical_key(root, already_resolved=True)
+            if d_key == root_key or not cfg._canonical_same_or_inside(d_key, root_key):
+                continue
+            if not os.path.lexists(d) or _is_link_or_junction(d):
+                continue
+            if runtime_extras._has_link_or_junction_ancestor(d):
+                continue
+            if d.is_dir():
+                os.rmdir(d)
+        except OSError:
+            pass
+
+
 def _plan_single_file_patch(
     ctx: GatewayContext,
     raw_path: str,
     edits: Any,
     *,
     effective_profile: str | None = None,
+    create_if_missing: bool = False,
+    content: Any = None,
+    pre_resolved: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(edits, list) or not edits:
-        raise _PatchPlanError(400, f"edits must be a non-empty list ({raw_path})")
-    resolved, rel = resolve_workspace_path(
-        ctx, raw_path, for_write=True, must_exist=True, effective_profile=effective_profile
-    )
-    if not resolved.is_file():
-        raise _PatchPlanError(400, f"Target path is not a regular file: {rel}")
-    st_size = resolved.stat().st_size
+    if create_if_missing:
+        # Red-team safeguard #3: always re-run full path/link resolution (including _check_pre_resolve_links)
+        # and existence check inside the caller's path lock.
+        resolved, rel, base_root, _root_prefix = resolve_workspace_path_with_root(
+            ctx,
+            raw_path,
+            for_write=True,
+            must_exist=False,
+            reject_links=True,
+            effective_profile=effective_profile,
+        )
+        exists_now = os.path.lexists(resolved) or resolved.exists()
+        if not exists_now:
+            # Red-team safeguard #1: require explicit content string (reject ambiguous empty-edits create tricks).
+            if not isinstance(content, str):
+                raise _PatchPlanError(
+                    400,
+                    f"create_if_missing requires an explicit 'content' string ({rel})",
+                    hint="Pass 'content': '...' when creating a new file with create_if_missing=true.",
+                )
+            if "\x00" in content:
+                raise _PatchPlanError(400, f"Binary/NUL content cannot be created via files_patch: {rel}")
+            out_bytes = content.encode("utf-8")
+            # Red-team safeguard #2: enforce max_file_write_bytes (NOT max_file_patch_bytes!) on created files.
+            if len(out_bytes) > ctx.max_file_write_bytes:
+                raise _PatchPlanError(
+                    413,
+                    f"Created file exceeds {ctx.max_file_write_bytes // 1024} KiB write limit ({len(out_bytes)} bytes): {rel}",
+                    hint=f"Keep newly created files <= {ctx.max_file_write_bytes // 1024} KiB.",
+                )
+            native_eol = "\r\n" if "\r\n" in content else "\n"
+            created_dirs = _collect_missing_ancestor_dirs(resolved, base_root)
+            return {
+                "resolved": resolved,
+                "rel": rel,
+                "base_root": base_root,
+                "created_dirs": created_dirs,
+                "orig_bytes": None,
+                "out_bytes": out_bytes,
+                "edits_applied": 0,
+                "created": True,
+                "eol": "crlf" if native_eol == "\r\n" else "lf",
+                "encoding": "utf-8",
+                "bom": False,
+            }
+        if _is_link_or_junction(resolved):
+            raise GatewayPermissionError(
+                f"Refusing symlink/junction path: {raw_path}",
+                hint="Target the canonical path inside the allowed workspace root without symlinks or junctions.",
+            )
+        if not resolved.is_file():
+            raise _PatchPlanError(400, f"Target path is not a regular file: {rel}")
+        if not isinstance(edits, list) or not edits:
+            raise _PatchPlanError(
+                409,
+                f"File already exists ({rel}); pass 'edits' to patch it or use files_write(overwrite=true)",
+                hint="Provide non-empty 'edits' to patch an existing file, or use files_write with overwrite=true.",
+            )
+    else:
+        if not isinstance(edits, list) or not edits:
+            raise _PatchPlanError(400, f"edits must be a non-empty list ({raw_path})")
+        if pre_resolved is not None:
+            resolved, rel = pre_resolved
+            if _is_link_or_junction(resolved):
+                raise GatewayPermissionError(
+                    f"Refusing symlink/junction path: {raw_path}",
+                    hint="Target the canonical path inside the allowed workspace root without symlinks or junctions.",
+                )
+            if not resolved.exists():
+                raise FileNotFoundError(f"Path not found: {raw_path}")
+        else:
+            resolved, rel = resolve_workspace_path(
+                ctx, raw_path, for_write=True, must_exist=True, effective_profile=effective_profile
+            )
+        if not resolved.is_file():
+            raise _PatchPlanError(400, f"Target path is not a regular file: {rel}")
+
+    st = os.stat(resolved, follow_symlinks=False)
+    if st.st_nlink > 1:
+        raise GatewayPermissionError(
+            f"Refusing hardlinked file: {raw_path}",
+            hint="Hardlinked files (st_nlink > 1) are blocked to prevent aliasing outside the workspace.",
+        )
+    st_size = st.st_size
     if st_size > ctx.max_file_patch_bytes:
         raise _PatchPlanError(
             413,
@@ -1272,6 +1508,7 @@ def _plan_single_file_patch(
         "orig_bytes": raw,
         "out_bytes": out_bytes,
         "edits_applied": len(edits),
+        "created": False,
         "eol": "crlf" if native_eol == "\r\n" else "lf",
         "encoding": encoding,
         "bom": has_bom,
@@ -1289,21 +1526,26 @@ async def _execute_multi_file_patch(
     effective_profile: str | None = None,
 ) -> JSONResponse:
     if not isinstance(files_spec, list) or not files_spec:
-        return _error_json(ctx, 400, "'files' must be a non-empty list of {path, edits}")
+        return _error_json(ctx, 400, "'files' must be a non-empty list of {path, edits} or {path, create_if_missing, content}")
     if len(files_spec) > ctx.max_multi_patch_files:
         return _error_json(ctx, 400, f"Too many files in multi-file patch (max {ctx.max_multi_patch_files})")
 
-    def _plan_all() -> list[dict[str, Any]]:
+    def _plan_all(
+        pre_items: list[tuple[dict[str, Any], str, bool, Path, str]],
+    ) -> list[dict[str, Any]]:
         plans: list[dict[str, Any]] = []
         seen_resolved: set[str] = set()
         total_out = 0
-        for f_idx, item in enumerate(files_spec):
-            if not isinstance(item, dict):
-                raise _PatchPlanError(400, f"files[{f_idx}] must be an object with 'path' and 'edits'")
-            raw_p = str(item.get("path", "")).strip()
-            if not raw_p:
-                raise _PatchPlanError(400, f"files[{f_idx}].path is required")
-            plan = _plan_single_file_patch(ctx, raw_p, item.get("edits"), effective_profile=effective_profile)
+        for item, raw_p, item_create, res_p, rel_p in pre_items:
+            plan = _plan_single_file_patch(
+                ctx,
+                raw_p,
+                item.get("edits"),
+                effective_profile=effective_profile,
+                create_if_missing=item_create,
+                content=item.get("content"),
+                pre_resolved=None if item_create else (res_p, rel_p),
+            )
             norm_k = os.path.normcase(str(plan["resolved"]))
             if norm_k in seen_resolved:
                 raise _PatchPlanError(
@@ -1327,12 +1569,33 @@ async def _execute_multi_file_patch(
             except Exception as commit_exc:
                 rolled_back: list[str] = []
                 rollback_errors: list[str] = []
+                dirs_to_prune: list[tuple[Path, Path]] = []
+                if p.get("created") and p.get("created_dirs"):
+                    p_root = p.get("base_root") or ctx.get_workspace_root()
+                    dirs_to_prune.extend((d, p_root) for d in p["created_dirs"])
                 for prev in reversed(committed):
                     try:
-                        _atomic_write_bytes(prev["resolved"], prev["orig_bytes"])
-                        rolled_back.append(str(prev["rel"]))
+                        if prev.get("created"):
+                            # Red-team safeguard #4: unlink newly created files only if disk hash matches post-hash.
+                            expected_hex = hashlib.sha256(prev["out_bytes"]).hexdigest()
+                            target_p = prev["resolved"]
+                            if target_p.is_file() and not _is_link_or_junction(target_p):
+                                cur_hex = hashlib.sha256(target_p.read_bytes()).hexdigest()
+                                if cur_hex == expected_hex:
+                                    target_p.unlink()
+                                    rolled_back.append(str(prev["rel"]))
+                                    if prev.get("created_dirs"):
+                                        prev_root = prev.get("base_root") or ctx.get_workspace_root()
+                                        dirs_to_prune.extend((d, prev_root) for d in prev["created_dirs"])
+                                else:
+                                    rollback_errors.append(f"{prev['rel']}: concurrent_modification (kept created file)")
+                        else:
+                            _atomic_write_bytes(prev["resolved"], prev["orig_bytes"])
+                            rolled_back.append(str(prev["rel"]))
                     except Exception as rb_exc:
                         rollback_errors.append(f"{prev['rel']}: {rb_exc}")
+                if dirs_to_prune:
+                    _prune_empty_created_dirs(dirs_to_prune)
                 return {
                     "error": f"Multi-file patch failed while writing {p['rel']}: {commit_exc}",
                     "failed_path": str(p["rel"]),
@@ -1342,23 +1605,37 @@ async def _execute_multi_file_patch(
         return None
 
     def _locked_multi_patch() -> tuple[list[dict[str, Any]], str | None, dict[str, Any] | None, dict[Path, str], dict[str, Any]]:
+        pre_items: list[tuple[dict[str, Any], str, bool, Path, str]] = []
         lock_paths: list[Path] = []
         for f_idx, item in enumerate(files_spec):
             if not isinstance(item, dict):
-                raise _PatchPlanError(400, f"files[{f_idx}] must be an object with 'path' and 'edits'")
+                raise _PatchPlanError(400, f"files[{f_idx}] must be an object with 'path' and 'edits' (or 'create_if_missing' + 'content')")
             raw_p = str(item.get("path", "")).strip()
             if not raw_p:
                 raise _PatchPlanError(400, f"files[{f_idx}].path is required")
-            res_p, _rel_p = resolve_workspace_path(
-                ctx, raw_p, for_write=True, must_exist=True, effective_profile=effective_profile
+            item_create = bool(item.get("create_if_missing", False))
+            res_p, rel_p = resolve_workspace_path(
+                ctx,
+                raw_p,
+                for_write=True,
+                must_exist=(not item_create),
+                reject_links=True,
+                effective_profile=effective_profile,
             )
+            pre_items.append((item, raw_p, item_create, res_p, rel_p))
             lock_paths.append(res_p)
         with ctx.acquire_path_locks(lock_paths):
-            plans = _plan_all()
+            plans = _plan_all(pre_items)
+            # Red-team safeguard #4: pass 2-tuple (resolved, rel) (pre_b=None) for created files so
+            # CheckpointStore records kind='created' and restore_checkpoint unlinks them cleanly.
+            cp_targets: list[tuple[Path, ...]] = [
+                (p["resolved"], p["rel"]) if p.get("created") else (p["resolved"], p["rel"], p["orig_bytes"])
+                for p in plans
+            ]
             cp_id = _safe_create_checkpoint(
                 ctx,
                 "files_patch_multi",
-                [(p["resolved"], p["rel"], p["orig_bytes"]) for p in plans],
+                cp_targets,
                 effective_profile=effective_profile,
             )
             commit_err = _commit_all(plans)
@@ -1418,21 +1695,24 @@ async def _execute_multi_file_patch(
             "total_edits": total_edits,
         },
     )
+    files_out: list[dict[str, Any]] = []
+    for p in plans:
+        f_item: dict[str, Any] = {
+            "path": p["rel"],
+            "edits_applied": p["edits_applied"],
+            "bytes": len(p["out_bytes"]),
+            "eol": p["eol"],
+            "encoding": p["encoding"],
+        }
+        if p.get("created"):
+            f_item["created"] = True
+        files_out.append(f_item)
     resp_body: dict[str, Any] = {
         "ok": True,
         "total_files": len(plans),
         "total_edits": total_edits,
         "checkpoint_id": cp_id,
-        "files": [
-            {
-                "path": p["rel"],
-                "edits_applied": p["edits_applied"],
-                "bytes": len(p["out_bytes"]),
-                "eol": p["eol"],
-                "encoding": p["encoding"],
-            }
-            for p in plans
-        ],
+        "files": files_out,
     }
     resp_body.update(advisories)
     return JSONResponse(resp_body)
@@ -1645,6 +1925,8 @@ def _spec_collect_tree(
     broad_root = cfg.is_broad_root_dir(target_dir)
     max_depth = 1 if broad_root else 2
     deadline = time.monotonic() + max(0.2, min(5.0, float(timeout_sec)))
+    stat_link_fn = _get_stat_link_checker()
+    is_sensitive_fn = _make_resolved_sensitive_checker(ctx, jail_root)
     skip_dirs_low = {
         ".git", ".worktrees", "node_modules", "__pycache__", ".venv", "venv",
         "dist", "build", "target", "$recycle.bin", "system volume information",
@@ -1655,14 +1937,26 @@ def _spec_collect_tree(
     seen_entries: set[str] = set()
     truncated = False
     timed_out = False
-    q: collections.deque[tuple[Path, int]] = collections.deque([(target_dir, 1)])
+    try:
+        start_rel_raw = target_dir.relative_to(jail_root).as_posix()
+    except ValueError:
+        return {
+            "count": 0,
+            "max_depth": max_depth,
+            "broad_root": broad_root,
+            "truncated": False,
+            "timed_out": False,
+            "entries": [],
+        }
+    start_jail_rel = "" if start_rel_raw == "." else start_rel_raw
+    q: collections.deque[tuple[Path, str, int]] = collections.deque([(target_dir, start_jail_rel, 1)])
 
     while q and len(entries) < cap:
         if time.monotonic() >= deadline:
             timed_out = True
             truncated = True
             break
-        cur, depth = q.popleft()
+        cur, cur_jail_rel, depth = q.popleft()
         raw_items: list[tuple[bool, str, Path]] = []
         raw_scanned = 0
         try:
@@ -1681,15 +1975,13 @@ def _spec_collect_tree(
                     if broad_root and (name.startswith(".") or name.startswith("$") or low in skip_dirs_low):
                         continue
                     try:
-                        if ent.is_symlink():
-                            continue
-                        is_dir = ent.is_dir(follow_symlinks=False)
+                        st = ent.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    child_p = Path(ent.path)
-                    if _is_link_or_junction(child_p):
+                    if stat_link_fn(st):
                         continue
-                    raw_items.append((is_dir, name, child_p))
+                    is_dir = stat.S_ISDIR(st.st_mode)
+                    raw_items.append((is_dir, name, cur / name))
         except OSError:
             continue
 
@@ -1702,20 +1994,17 @@ def _spec_collect_tree(
                 timed_out = True
                 truncated = True
                 break
-            try:
-                jail_rel = child.resolve(strict=False).relative_to(jail_root).as_posix()
-            except ValueError:
-                continue
+            jail_rel = f"{cur_jail_rel}/{name}" if cur_jail_rel else name
             disp_rel = f"{clean_root_prefix}/{jail_rel}" if clean_root_prefix else jail_rel
             key = os.path.normcase(disp_rel)
             if key in seen_entries:
                 continue
-            if _is_sensitive_path(ctx, child, jail_rel, base_root=jail_root):
+            if is_sensitive_fn(child, jail_rel):
                 continue
             seen_entries.add(key)
             entries.append({"path": disp_rel, "type": "dir" if is_dir else "file"})
             if is_dir and depth < max_depth and name.lower() not in skip_dirs_low and not name.startswith("."):
-                q.append((child, depth + 1))
+                q.append((child, jail_rel, depth + 1))
 
     return {
         "count": len(entries),
@@ -1724,6 +2013,127 @@ def _spec_collect_tree(
         "truncated": truncated or len(entries) >= cap,
         "timed_out": timed_out,
         "entries": entries,
+    }
+
+
+def collect_entry_docs_excerpt(
+    ctx: GatewayContext,
+    entry_docs: Sequence[dict[str, Any] | str] | None,
+    max_chars: int = 2500,
+) -> dict[str, Any]:
+    """Return bounded, secret-redacted excerpt of AGENTS.md / CLAUDE.md only (never README.md)."""
+    cap = max(200, min(8000, int(max_chars or 2500)))
+    if not entry_docs:
+        return {"count": 0, "total_chars": 0, "max_chars": cap, "truncated": False, "files": []}
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    read_byte_cap = min(cap * 4 + 4096, 65536)
+    files_out: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    total_chars = 0
+    any_truncated = False
+
+    for item in entry_docs:
+        raw_p = str(item.get("path", "") if isinstance(item, dict) else item or "").strip()
+        if not raw_p:
+            continue
+        base_name = Path(raw_p.replace("\\", "/")).name.lower()
+        if base_name not in _EXCERPT_ENTRY_DOC_NAMES:
+            continue
+        norm_key = os.path.normcase(raw_p)
+        if norm_key in seen_paths:
+            continue
+        seen_paths.add(norm_key)
+
+        remaining = cap - total_chars
+        if remaining <= 32:
+            any_truncated = True
+            break
+
+        try:
+            resolved, disp_rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
+            if not resolved.is_file():
+                continue
+            fd = os.open(str(resolved), open_flags)
+            try:
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                    continue
+                raw = fh.read(read_byte_cap + 1)
+        except (PermissionError, FileNotFoundError, OSError, ValueError):
+            continue
+
+        if b"\x00" in raw[:4096]:
+            continue
+        bytes_truncated = len(raw) > read_byte_cap
+        if bytes_truncated:
+            raw = raw[:read_byte_cap]
+
+        decoded_lines: list[str] = []
+        in_pem = False
+        for ln in _decode_bytes(raw).replace("\r\n", "\n").split("\n"):
+            has_begin = ("-----BEGIN " in ln) and bool(cfg.PEM_BEGIN_RE.search(ln))
+            has_end = ("-----END " in ln) and bool(cfg.PEM_END_RE.search(ln))
+            if has_begin:
+                in_pem = True
+            if in_pem or has_begin or has_end:
+                decoded_lines.append("[REDACTED_SECRET]")
+            else:
+                decoded_lines.append(ln)
+            if has_end:
+                in_pem = False
+        redacted = ctx.redact("\n".join(decoded_lines)).strip()
+        doc_truncated = bytes_truncated
+        if len(redacted) > remaining:
+            doc_truncated = True
+            marker = "\n... [truncated]"
+            body_budget = remaining - len(marker)
+            if body_budget > 40:
+                head = _trim_without_splitting_redaction(redacted, body_budget)
+                last_nl = head.rfind("\n")
+                if last_nl >= body_budget // 2:
+                    head = head[:last_nl]
+                excerpt = head.rstrip() + marker
+            else:
+                excerpt = _trim_without_splitting_redaction(redacted, remaining)
+        elif bytes_truncated:
+            marker = "\n... [truncated]"
+            if len(redacted) + len(marker) <= remaining:
+                excerpt = redacted + marker
+            else:
+                body_budget = max(0, remaining - len(marker))
+                excerpt = _trim_without_splitting_redaction(redacted, body_budget).rstrip() + marker
+        else:
+            excerpt = redacted
+
+        if doc_truncated:
+            any_truncated = True
+        total_chars += len(excerpt)
+        files_out.append(
+            {
+                "path": disp_rel,
+                "chars": len(excerpt),
+                "truncated": doc_truncated,
+                "content": excerpt,
+            }
+        )
+
+    return {
+        "count": len(files_out),
+        "total_chars": total_chars,
+        "max_chars": cap,
+        "truncated": any_truncated,
+        "files": files_out,
     }
 
 
