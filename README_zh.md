@@ -27,7 +27,7 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 
 ## 快速开始
 
-需要 Python 3.11+。连接云端 AI 时任选一种 HTTPS 隧道：[Tailscale Funnel](https://tailscale.com/)（永久 `*.ts.net` 地址）或 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（免账号临时 `*.trycloudflare.com` 地址）；若仅需私有 tailnet 内网访问而不暴露公网，详见 [`docs/tailscale-only.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/tailscale-only.md)。`git` 与 `ripgrep`（`rg`）均为可选，未装 `rg` 时代码搜索会自动回退到内置 Python 搜索。
+需要 Python 3.11+。连接云端 AI 时任选一种 HTTPS 入口：[Tailscale Funnel](https://tailscale.com/)（永久 `*.ts.net` 地址）、[cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（免账号临时 `*.trycloudflare.com` 地址），或使用自有域名配合 Nginx / Caddy / frp 自建反向代理（`--public-url`，详见 [`docs/custom-reverse-proxy.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/custom-reverse-proxy.md)）；若仅需私有 tailnet 内网访问而不暴露公网，详见 [`docs/tailscale-only.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/tailscale-only.md)。`git` 与 `ripgrep`（`rg`）均为可选，未装 `rg` 时代码搜索会自动回退到内置 Python 搜索。
 
 ### 命令行直接启动
 
@@ -58,7 +58,7 @@ gembridge up --workspace /path/to/your/code --ui-lan    # 无头 Linux / 局域�
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `gembridge up` | 自动初始化并拉起网关与 HTTPS 隧道（支持 `--workspace`、`--port`、`--tunnel`、`--standard`、`--read-only`、`--ui-lan`、`--host`、`--ui-cidrs`、`--open`） |
+| `gembridge up` | 自动初始化并拉起网关与 HTTPS 隧道（支持 `--workspace`、`--port`、`--tunnel`、`--public-url`、`--standard`、`--read-only`、`--ui-lan`、`--host`、`--ui-cidrs`、`--open`） |
 | `gembridge stop` | 干净停止运行中的 GemBridge 进程树 |
 | `gembridge restart` | 重启托管的 GemBridge 网关 |
 | `gembridge status` | 查看守护进程 PID、本机 `/health` 状态及最近错误日志 |

@@ -419,6 +419,7 @@ def main() -> None:
         port=ctx.bind_port,
         log_level="warning",
         access_log=False,
+        proxy_headers=False,
         limit_concurrency=ctx.limit_concurrency,
         timeout_keep_alive=30,
         timeout_graceful_shutdown=5,

@@ -6,9 +6,10 @@ import asyncio
 import inspect
 import json
 import math
+import os
 import secrets
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from starlette.requests import Request
 
@@ -35,8 +36,127 @@ if TYPE_CHECKING:
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.11.2")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.11.3")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
+
+_GEMINI_WEB_REDIRECT_HOSTS = frozenset(
+    {
+        "oauth-redirect.googleusercontent.com",
+        "gemini.google.com",
+        "vertexaisearch.cloud.google.com",
+    }
+)
+_GEMINI_CLI_MARKERS = ("gemini-cli", "gemini cli", "gemini_cli")
+
+
+def _get_coalesce_text_blocks_mode() -> str:
+    raw = str(os.environ.get("TASK_GATEWAY_MCP_COALESCE_TEXT_BLOCKS", "auto") or "auto").strip().lower()
+    if raw in ("always", "1", "true", "on"):
+        return "always"
+    if raw in ("never", "0", "false", "off"):
+        return "never"
+    return "auto"
+
+
+def _is_gemini_web_host(raw_host: str) -> bool:
+    h = (raw_host or "").strip().lower()
+    if not h:
+        return False
+    if h.startswith("["):
+        end = h.find("]")
+        h = h[1:end] if end != -1 else h
+    elif h.count(":") == 1:
+        h = h.rsplit(":", 1)[0]
+    h = h.rstrip(".")
+    return h in _GEMINI_WEB_REDIRECT_HOSTS or h.endswith(".gemini.google.com")
+
+
+def _is_gemini_web_name(raw_name: str) -> bool:
+    low = (raw_name or "").strip().lower()
+    if not low or "gemini" not in low:
+        return False
+    return not any(marker in low for marker in _GEMINI_CLI_MARKERS)
+
+
+def _should_coalesce_text_blocks(request: Request) -> bool:
+    """Decide whether to coalesce multiple `type=='text'` content blocks on bridged Hub results.
+
+    Gemini Web's MCP client keeps only the last text block in `content[]` and silently drops
+    earlier blocks. Under `auto` (default), coalescing activates only for Gemini Web sessions
+    (detected via durable OAuth `redirect_host`/`client_name`, session `clientInfo.name`, or
+    Origin/Referer) so compliant MCP clients and peer federation stay completely untouched.
+    """
+    mode = _get_coalesce_text_blocks_mode()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    req_state = getattr(request, "state", None)
+    caller = getattr(req_state, "caller_identity", None) if req_state is not None else None
+    if caller is not None:
+        if _is_gemini_web_host(str(getattr(caller, "redirect_host", "") or "")):
+            return True
+        if _is_gemini_web_name(str(getattr(caller, "client_name", "") or "")):
+            return True
+    if req_state is not None:
+        for attr in ("mcp_session_client_info_name", "mcp_session_client_name"):
+            if _is_gemini_web_name(str(getattr(req_state, attr, "") or "")):
+                return True
+    hdrs = getattr(request, "headers", None)
+    if hdrs is not None:
+        for hdr_name in ("origin", "referer"):
+            raw_hdr = (hdrs.get(hdr_name) or "").strip()
+            if raw_hdr:
+                try:
+                    host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
+                except Exception:
+                    host = ""
+                if host == "gemini.google.com" or host.endswith(".gemini.google.com"):
+                    return True
+    return False
+
+
+def _coalesce_result_text_blocks(res: dict[str, Any]) -> dict[str, Any]:
+    """Fold all `type=='text'` blocks into one block at the first text block's index.
+
+    Preserves non-text blocks (`image`, `audio`, `resource`) in relative order, leaves
+    `structuredContent` and `isError` untouched, preserves identical per-block `annotations`
+    / `_meta` (dropping conflicting metadata), and preserves the full 64 KB total hub budget.
+    """
+    content = res.get("content")
+    if not isinstance(content, list):
+        return res
+    text_indices: list[int] = [
+        idx
+        for idx, blk in enumerate(content)
+        if isinstance(blk, dict)
+        and str(blk.get("type") or "").strip().lower() == "text"
+        and isinstance(blk.get("text"), str)
+    ]
+    if len(text_indices) <= 1:
+        return res
+
+    non_empty_texts = [content[idx]["text"] for idx in text_indices if content[idx]["text"]]
+    merged_text = "\n\n".join(non_empty_texts)
+    merged_block: dict[str, Any] = {"type": "text", "text": merged_text}
+
+    for meta_key in ("annotations", "_meta"):
+        vals = [content[idx].get(meta_key) for idx in text_indices]
+        if vals[0] is not None and all(v == vals[0] for v in vals[1:]):
+            merged_block[meta_key] = vals[0]
+
+    first_idx = text_indices[0]
+    text_idx_set = set(text_indices)
+    new_content: list[Any] = []
+    for idx, blk in enumerate(content):
+        if idx == first_idx:
+            new_content.append(merged_block)
+        elif idx not in text_idx_set:
+            new_content.append(blk)
+
+    out = dict(res)
+    out["content"] = new_content
+    return out
 
 
 async def dispatch_internal(
@@ -360,6 +480,10 @@ async def call_mcp_tool(
             qp_spec["include"] = raw_inc.strip()
         if "tree_max_entries" in arguments and arguments["tree_max_entries"] is not None:
             qp_spec["tree_max_entries"] = arguments["tree_max_entries"]
+        if "path" in arguments and arguments["path"] is not None:
+            path_val = str(arguments["path"]).strip()
+            if path_val:
+                qp_spec["path"] = path_val
         if "project" in arguments and arguments["project"] is not None:
             proj_val = str(arguments["project"]).strip()
             if proj_val:
@@ -820,6 +944,8 @@ async def call_mcp_tool(
                             if not isinstance(out_res.get("content"), list):
                                 out_res["content"] = [{"type": "text", "text": _compact_json(out_res)}]
                             out_res.setdefault("isError", False)
+                            if _should_coalesce_text_blocks(orig_request):
+                                out_res = _coalesce_result_text_blocks(out_res)
                             emit_tool_metrics(rt, name, out_res, None)
                             return out_res
                         return tool_err({"ok": False, "error": f"Invalid bridged result for tool: {name}"})
@@ -839,6 +965,8 @@ async def call_mcp_tool(
                         if isinstance(sres.get("content"), list):
                             out_res = dict(sres)
                             out_res.setdefault("isError", False)
+                            if _should_coalesce_text_blocks(orig_request):
+                                out_res = _coalesce_result_text_blocks(out_res)
                             emit_tool_metrics(rt, name, out_res, None)
                             return out_res
                         out_res = {

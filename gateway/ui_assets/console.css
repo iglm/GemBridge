@@ -783,6 +783,33 @@ body {
   word-break: break-all;
 }
 .endpoint-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.pub-url-editor {
+  background: var(--subtle-bg);
+  padding-top: 0;
+}
+.pub-url-editor[hidden] { display: none; }
+.pub-url-editor-inner {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pub-url-editor-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.pub-url-input {
+  flex: 1;
+  min-width: 220px;
+}
+.pub-url-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
 
 /* Collapsible Guide */
 .guide-row { padding: 10px 16px; }

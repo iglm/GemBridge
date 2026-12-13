@@ -14,14 +14,13 @@ import urllib.request
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .. import config as cfg
-from .. import memory_store
 from ..context import GatewayContext
 from ..file_ops import (
     _checkpoint_path_validator,
     _checkpoint_sensitive_filter,
     _checkpoint_target_paths,
 )
+from ..project_identity import derive_project_scope_for_paths
 from ..security import _check_write_allowed, _client_ip, audit_event
 from ..verify_and_compact import (
     MAX_COMPACT_OUTPUT_CHARS,
@@ -116,43 +115,7 @@ def _prevalidate_patch_verify(
 
 
 def _derive_activity_scope(ctx: GatewayContext, rel_paths: Sequence[str] | None = None) -> str:
-    ws = ctx.get_workspace_root()
-    if not cfg.is_broad_root_dir(ws):
-        return f"project:{ws.name}"
-    ws_res = ws.resolve(strict=False)
-    for rp in rel_paths or ():
-        s = str(rp or "").strip().replace("\\", "/")
-        if not s or s == ".":
-            continue
-        try:
-            if s.startswith("@"):
-                parts_m = s.split("/", 1)
-                alias_key = parts_m[0][1:]
-                eroot = ctx.runtime.get_extra_roots().get(alias_key)
-                cand_p = (eroot / parts_m[1]) if (eroot is not None and len(parts_m) > 1) else eroot
-                stop_root = eroot.resolve(strict=False) if eroot is not None else ws_res
-            else:
-                cand_p = ws_res / s
-                stop_root = ws_res
-            if cand_p is not None:
-                cur = cand_p.resolve(strict=False)
-                if cur.is_file() or not cur.exists():
-                    cur = cur.parent
-                while cur != stop_root and cur != cur.parent:
-                    if (cur / ".git").exists():
-                        return memory_store.normalize_scope(f"project:{cur.name}", allow_empty=False)
-                    cur = cur.parent
-        except Exception:
-            pass
-        segs = [seg for seg in s.strip("/").split("/") if seg and seg not in (".", "..")]
-        if segs:
-            first_seg = segs[1] if (segs[0].startswith("@") and len(segs) > 1) else segs[0].lstrip("@")
-            if first_seg:
-                try:
-                    return memory_store.normalize_scope(f"project:{first_seg}", allow_empty=False)
-                except Exception:
-                    continue
-    return "global"
+    return derive_project_scope_for_paths(ctx, rel_paths)
 
 
 def _record_auto_activity(

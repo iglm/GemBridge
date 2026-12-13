@@ -68,6 +68,8 @@ def _read_symbol_slice_sync(
     symbol_name: str,
     *,
     max_span: int,
+    req_start: int | None = None,
+    req_end: int | None = None,
 ) -> tuple[bool, int, int, int, list[str], dict[str, Any]]:
     """Read a symbol's exact line slice safely (binary-refused, size-bounded, 100% lossless)."""
     st_size = resolved.stat().st_size
@@ -87,11 +89,14 @@ def _read_symbol_slice_sync(
     sym = res["symbol"]
     all_lines = text.splitlines()
     total = len(all_lines)
-    s_ln = max(1, int(sym["start_line"]))
-    sym_end = min(total, max(s_ln, int(sym["end_line"])))
-    e_ln = min(sym_end, s_ln + max(1, max_span) - 1)
+    sym_start = max(1, int(sym["start_line"]))
+    sym_end = min(total, max(sym_start, int(sym["end_line"])))
+    s_ln = sym_start if req_start is None else min(sym_end, max(sym_start, int(req_start)))
+    cap_end = min(sym_end, s_ln + max(1, max_span) - 1)
+    # Ignore req_end if it falls before s_ln (e.g. MCP clients materializing start_line=1, end_line=350 on a symbol at line 400).
+    e_ln = cap_end if (req_end is None or int(req_end) < s_ln) else max(s_ln, min(cap_end, int(req_end)))
     selected = all_lines[s_ln - 1 : e_ln]
-    return True, 200, total, s_ln, selected, {"end_line": e_ln, "symbol": sym, "full_file_chars": len(text)}
+    return True, 200, total, s_ln, selected, {"end_line": e_ln, "sym_end": sym_end, "symbol": sym, "full_file_chars": len(text)}
 
 
 async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONResponse:
@@ -107,8 +112,15 @@ async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONRespon
         )
         if not resolved.is_dir():
             return _error_json(ctx, 400, "Target path is not a directory")
+        entry_docs: list[str] = []
         entries, truncated, timed_out = await asyncio.to_thread(
-            list_workspace_tree_bfs, ctx, resolved, base_root, root_prefix, depth
+            list_workspace_tree_bfs,
+            ctx,
+            resolved,
+            base_root,
+            root_prefix,
+            depth,
+            entry_docs_out=entry_docs,
         )
         audit_event(ctx, ip, "GET", "/v1/files/list", 200, {"path": rel, "count": len(entries)})
         resp_body: dict[str, Any] = {
@@ -118,8 +130,15 @@ async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONRespon
             "truncated": truncated,
             "entries": entries,
         }
+        if entry_docs:
+            resp_body["entry_docs"] = entry_docs
         if timed_out:
             resp_body["timed_out"] = True
+        if truncated or timed_out:
+            resp_body["read_warning"] = (
+                f"Directory listing {'timed out' if timed_out else 'truncated'} at {len(entries)} entries; "
+                "narrow path or reduce depth."
+            )
         return JSONResponse(resp_body)
     except PermissionError as e:
         audit_event(ctx, ip, "GET", "/v1/files/list", 403, {"error": str(e)})
@@ -255,7 +274,7 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                             skip_dirs=PY_SEARCH_SKIP_DIRS,
                             rel_prefix=root_prefix,
                         )
-                    return {
+                    glob_out: dict[str, Any] = {
                         "ok": True,
                         "index": idx,
                         "type": "glob",
@@ -265,6 +284,11 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                         "truncated": truncated,
                         "matches": matches,
                     }
+                    if truncated:
+                        glob_out["read_warning"] = (
+                            f"Glob results truncated at {len(matches)} matches; narrow path or pattern."
+                        )
+                    return glob_out
                 if qtype == "outline":
                     raw_p = str(q.get("path", "") or "").strip()
                     if not raw_p:
@@ -296,7 +320,12 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                         outline = await asyncio.to_thread(_do_out)
                     if outline is None:
                         return {"ok": False, "index": idx, "type": "outline", "path": rel, "error": "Binary file refused"}
-                    return {"ok": True, "index": idx, "type": "outline", "path": rel, **outline}
+                    out_item: dict[str, Any] = {"ok": True, "index": idx, "type": "outline", "path": rel, **outline}
+                    if outline.get("truncated"):
+                        out_item["read_warning"] = (
+                            f"Outline truncated at {outline['count']} symbols; pass a higher max_symbols or inspect targeted slices."
+                        )
+                    return out_item
                 return {
                     "ok": False,
                     "index": idx,
@@ -366,15 +395,23 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
             200,
             {"count": len(queries), "requested": len(queries), "succeeded": ok_cnt, "budget_truncated": budget_truncated},
         )
-        return JSONResponse(
-            {
-                "ok": True,
-                "count": len(final_results),
-                "succeeded": ok_cnt,
-                "budget_truncated": budget_truncated,
-                "results": final_results,
-            }
+        any_sub_truncated = any(
+            isinstance(r, dict) and bool(r.get("truncated") or r.get("timed_out"))
+            for r in final_results
         )
+        resp_batch: dict[str, Any] = {
+            "ok": True,
+            "count": len(final_results),
+            "succeeded": ok_cnt,
+            "budget_truncated": budget_truncated,
+            "results": final_results,
+        }
+        if budget_truncated or any_sub_truncated:
+            resp_batch["read_warning"] = (
+                "One or more batch search/glob/outline queries were truncated or timed out; "
+                "narrow paths or inspect per-query warnings for full coverage."
+            )
+        return JSONResponse(resp_batch)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
     except Exception as e:
@@ -410,7 +447,19 @@ async def handle_files_glob(ctx: GatewayContext, request: Request) -> JSONRespon
             rel_prefix=root_prefix,
         )
         audit_event(ctx, ip, "POST", "/v1/files/glob", 200, {"path": rel, "pattern": pattern[:80], "count": len(matches)})
-        return JSONResponse({"ok": True, "path": rel, "pattern": pattern, "count": len(matches), "truncated": truncated, "matches": matches})
+        glob_resp: dict[str, Any] = {
+            "ok": True,
+            "path": rel,
+            "pattern": pattern,
+            "count": len(matches),
+            "truncated": truncated,
+            "matches": matches,
+        }
+        if truncated:
+            glob_resp["read_warning"] = (
+                f"Glob results truncated at {len(matches)} matches; narrow path/pattern or increase max_results."
+            )
+        return JSONResponse(glob_resp)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
     except PermissionError as e:
@@ -456,7 +505,12 @@ async def handle_files_outline(ctx: GatewayContext, request: Request) -> JSONRes
         if outline is None:
             return _error_json(ctx, 400, "Binary file refused")
         audit_event(ctx, ip, "POST", "/v1/files/outline", 200, {"path": rel, "count": outline["count"], "parser": outline["parser"]})
-        return JSONResponse({"ok": True, "path": rel, **outline})
+        out_resp: dict[str, Any] = {"ok": True, "path": rel, **outline}
+        if outline.get("truncated"):
+            out_resp["read_warning"] = (
+                f"Outline truncated at {outline['count']} symbols; increase max_symbols (up to 500) for full coverage."
+            )
+        return JSONResponse(out_resp)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
     except PermissionError as e:
@@ -483,9 +537,10 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
             return _error_json(ctx, 400, f"Too many batch items (max {ctx.max_batch_read_items})")
         default_line_numbers = bool(body.get("line_numbers", False))
 
-        def _process_batch() -> list[dict[str, Any]]:
+        def _process_batch() -> tuple[list[dict[str, Any]], bool]:
             results: list[dict[str, Any]] = []
             remaining_lines = ctx.max_batch_read_total_lines
+            budget_exhausted = False
             for idx, it in enumerate(items):
                 if not isinstance(it, dict):
                     results.append({"ok": False, "index": idx, "error": "item must be an object"})
@@ -495,10 +550,12 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     results.append({"ok": False, "index": idx, "error": "path is required"})
                     continue
                 if remaining_lines <= 0:
+                    budget_exhausted = True
                     results.append({"ok": False, "path": raw_p, "error": f"batch line budget ({ctx.max_batch_read_total_lines}) exhausted"})
                     continue
                 try:
-                    item_line_numbers = bool(it.get("line_numbers", default_line_numbers))
+                    raw_ln_flag = it.get("line_numbers")
+                    item_line_numbers = bool(default_line_numbers if raw_ln_flag is None else raw_ln_flag)
                     cap_span = min(ctx.max_read_lines, remaining_lines)
                     sym_q = str(it.get("symbol") or "").strip()
                     resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
@@ -507,20 +564,31 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                         continue
                     matched_symbol: dict[str, Any] | None = None
                     sym_full_chars = 0
+                    sym_end = 0
                     if sym_q:
+                        sym_req_s = int(it["start_line"]) if ("start_line" in it and it.get("start_line") is not None) else None
+                        sym_req_e = int(it["end_line"]) if ("end_line" in it and it.get("end_line") is not None) else None
                         ok_sym, _sc, total, start_line, selected, sym_info = _read_symbol_slice_sync(
-                            ctx, resolved, sym_q, max_span=cap_span
+                            ctx,
+                            resolved,
+                            sym_q,
+                            max_span=cap_span,
+                            req_start=sym_req_s,
+                            req_end=sym_req_e,
                         )
                         if not ok_sym:
                             err_item = {"ok": False, "path": rel, **sym_info}
                             results.append(err_item)
                             continue
                         end_line = int(sym_info["end_line"])
+                        sym_end = int(sym_info.get("sym_end", end_line))
                         matched_symbol = sym_info["symbol"]
                         sym_full_chars = int(sym_info.get("full_file_chars") or 0)
                     else:
-                        start_line = max(1, int(it.get("start_line", 1)))
-                        req_end = int(it.get("end_line", start_line + 119))
+                        raw_s = it.get("start_line")
+                        start_line = max(1, int(1 if raw_s is None else raw_s))
+                        raw_e = it.get("end_line")
+                        req_end = (start_line + 199) if raw_e is None else int(raw_e)
                         end_line = max(start_line, min(start_line + cap_span - 1, req_end))
                         st_size = resolved.stat().st_size
                         if st_size > ctx.max_read_file_bytes:
@@ -531,7 +599,7 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                             results.append({"ok": False, "path": rel, "error": "Binary file refused"})
                             continue
                     actual_end = min(end_line, total)
-                    has_more = total > actual_end
+                    has_more = (sym_end > actual_end) if (matched_symbol is not None) else (total > actual_end)
                     remaining_lines -= len(selected)
                     formatted_lines = (
                         [f"L{start_line + off}: {ln}" for off, ln in enumerate(selected)]
@@ -550,6 +618,8 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     }
                     if matched_symbol is not None:
                         item_res["matched_symbol"] = matched_symbol
+                        if has_more:
+                            item_res["symbol_truncated"] = True
                         sym_saved = max(0, sym_full_chars - len(item_res["content"]))
                         if sym_saved > 0:
                             item_res["symbol_saved_chars"] = sym_saved
@@ -560,12 +630,18 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     results.append({"ok": False, "path": raw_p, "error": ctx.redact(str(exc))})
                 except Exception as exc:
                     results.append({"ok": False, "path": raw_p, "error": ctx.redact(str(exc))})
-            return results
+            return results, budget_exhausted
 
-        results = await asyncio.to_thread(_process_batch)
+        results, budget_exhausted = await asyncio.to_thread(_process_batch)
         ok_cnt = sum(1 for r in results if r.get("ok"))
         audit_event(ctx, ip, "POST", "/v1/files/read_batch", 200, {"count": len(items), "requested": len(items), "succeeded": ok_cnt})
-        return JSONResponse({"ok": True, "count": len(results), "succeeded": ok_cnt, "results": results})
+        resp_batch_read: dict[str, Any] = {"ok": True, "count": len(results), "succeeded": ok_cnt, "results": results}
+        if budget_exhausted or any(isinstance(r, dict) and bool(r.get("has_more")) for r in results):
+            resp_batch_read["read_warning"] = (
+                "One or more batch items returned partial slices or hit the batch line budget; "
+                "check per-item has_more/next_start_line before editing."
+            )
+        return JSONResponse(resp_batch_read)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
     except Exception as e:
@@ -587,18 +663,31 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             return _error_json(ctx, 400, "Not a file")
         matched_symbol: dict[str, Any] | None = None
         sym_full_chars = 0
+        sym_end = 0
         if symbol_q:
+            sym_req_s = int(body["start_line"]) if ("start_line" in body and body.get("start_line") is not None) else None
+            sym_req_e = int(body["end_line"]) if ("end_line" in body and body.get("end_line") is not None) else None
             ok_sym, sym_sc, total, start_line, selected, sym_info = await asyncio.to_thread(
-                _read_symbol_slice_sync, ctx, resolved, symbol_q, max_span=ctx.max_read_lines
+                _read_symbol_slice_sync,
+                ctx,
+                resolved,
+                symbol_q,
+                max_span=ctx.max_read_lines,
+                req_start=sym_req_s,
+                req_end=sym_req_e,
             )
             if not ok_sym:
                 return JSONResponse(sym_info, status_code=sym_sc)
             end_line = int(sym_info["end_line"])
+            sym_end = int(sym_info.get("sym_end", end_line))
             matched_symbol = sym_info["symbol"]
             sym_full_chars = int(sym_info.get("full_file_chars") or 0)
         else:
-            start_line = max(1, int(body.get("start_line", 1)))
-            end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, int(body.get("end_line", start_line + 199))))
+            raw_s = body.get("start_line")
+            start_line = max(1, int(1 if raw_s is None else raw_s))
+            raw_e = body.get("end_line")
+            req_end = (start_line + 349) if raw_e is None else int(raw_e)
+            end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, req_end))
             st_size = resolved.stat().st_size
             if st_size > ctx.max_read_file_bytes:
                 return _error_json(
@@ -611,7 +700,7 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             if not is_text:
                 return _error_json(ctx, 400, "Binary file refused")
         actual_end = min(end_line, total)
-        has_more = total > actual_end
+        has_more = (sym_end > actual_end) if (matched_symbol is not None) else (total > actual_end)
         next_start = (actual_end + 1) if has_more else None
         formatted_lines = (
             [f"L{start_line + off}: {ln}" for off, ln in enumerate(selected)]
@@ -640,6 +729,18 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             resp_payload["saved_chars"] = len(content)
         else:
             resp_payload["content"] = content
+            if matched_symbol is not None and has_more:
+                resp_payload["symbol_truncated"] = True
+                resp_payload["read_warning"] = (
+                    f"Partial symbol {matched_symbol.get('name', '')!r}: showing lines {start_line}-{actual_end} "
+                    f"of {int(matched_symbol.get('start_line', start_line))}-{sym_end}; "
+                    f"pass start_line={next_start}, end_line={sym_end} to continue."
+                )
+            elif matched_symbol is None and has_more:
+                resp_payload["read_warning"] = (
+                    f"Partial file: showing lines {start_line}-{actual_end} of {total}; "
+                    f"pass start_line={next_start} or use files_outline/symbol before assuming complete."
+                )
         if matched_symbol is not None:
             resp_payload["matched_symbol"] = matched_symbol
             sym_saved = max(0, sym_full_chars - len(content))

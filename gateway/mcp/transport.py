@@ -652,6 +652,8 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     if not ok:
         assert err is not None
         return mcp_auth_challenge(rt, request, err, resource_path=ep_path)
+    # Re-attach after auth so OAuth sessions resolve under `oauth:<family_id>` principal key.
+    rt.attach_session_client_name(request)
     res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
     if res_err is not None:
         return res_err
@@ -936,6 +938,8 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
     if not ok:
         assert err is not None
         return mcp_auth_challenge(rt, request, err, resource_path=ep_path)
+    # Re-attach after auth so OAuth sessions resolve under `oauth:<family_id>` principal key.
+    rt.attach_session_client_name(request)
     res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
     if res_err is not None:
         return res_err
@@ -1083,6 +1087,8 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
     if not ok:
         assert err is not None
         return mcp_auth_challenge(rt, request, err, resource_path=ep_path)
+    # Re-attach after auth so OAuth sessions resolve under `oauth:<family_id>` principal key.
+    rt.attach_session_client_name(request)
     res_err = check_rfc8707_resource_binding(rt, request, endpoint_path=ep_path)
     if res_err is not None:
         return res_err

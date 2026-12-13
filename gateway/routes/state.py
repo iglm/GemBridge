@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 
 from .. import config as cfg
 from .. import mcp_server
+from .. import memory_store
 from .. import office_ops
 from ..collab_store import MAX_RESUME_STALE_AFTER_SEC
 from ..context import GatewayContext
@@ -28,6 +29,12 @@ from ..file_ops import (
     _spec_collect_runtime,
     _spec_collect_tree,
 )
+from ..project_identity import (
+    collect_entry_docs_metadata,
+    derive_project_scope_for_paths,
+    is_multi_repo_parent_dir,
+    resolve_project_root_and_scope,
+)
 from ..security import (
     BodyTooLargeError,
     _check_auth_async,
@@ -37,6 +44,7 @@ from ..security import (
     audit_event,
     get_caller_identity,
     resolve_effective_profile,
+    resolve_workspace_path_with_root,
 )
 from ._common import (
     _call_find_rg_exec,
@@ -113,14 +121,14 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     active_search_engine = "python" if (ctx.search_engine_pref == "python" or not _call_find_rg_exec(ctx)) else "rg"
     endpoints: dict[str, str] = {
         "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
-        "GET /v1/spec": "Authenticated API specification & limits (optional ?include=tree,git,runtime,ports,hub,memory&project=...)",
+        "GET /v1/spec": "Authenticated API specification & limits (optional ?include=tree,git,runtime,ports,hub,memory&path=...&project=...)",
         "GET /v1/files/list": "Query params: path (default '.' or '@mount/...'), depth (1..4)",
         "POST /v1/files/glob": "JSON: {pattern, path='.', max_results=200} -> fast recursive filename/path glob",
         "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50, output_mode='content', context_lines=0, case_sensitive=true}",
         "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline', ...}], max_total_chars=60000} -> 1..8 concurrent queries in 1 roundtrip",
         "POST /v1/files/outline": "JSON: {path, max_symbols=200} -> zero-dep AST/regex code symbol & heading outline",
-        "POST /v1/files/read": f"JSON: {{path, start_line=1, end_line=200, line_numbers=false}} -> returns has_more & next_start_line (up to {ctx.max_read_lines} lines)",
-        "POST /v1/files/read_batch": f"JSON: {{items:[{{path, start_line=1, end_line=120, line_numbers?}}], line_numbers=false}} -> read up to 10 slices / {ctx.max_batch_read_total_lines} total lines",
+        "POST /v1/files/read": f"JSON: {{path, start_line=1, end_line=350, line_numbers=false}} -> returns has_more & next_start_line (up to {ctx.max_read_lines} lines)",
+        "POST /v1/files/read_batch": f"JSON: {{items:[{{path, start_line=1, end_line=200, line_numbers?}}], line_numbers=false}} -> read up to 10 slices / {ctx.max_batch_read_total_lines} total lines",
         "POST /v1/files/read_image": "JSON: {path} -> read PNG/JPEG/WebP/GIF inside workspace (<=4 MiB, magic-byte verified)",
         "POST /v1/net/local_http": "JSON: {port, path='/', method='GET', headers={}, body=null, timeout_sec=5} -> loopback-only local dev server probe (SSRF-proof)",
         "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
@@ -129,7 +137,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
         "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=) -> returns next_since_seq & has_more",
-        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields (?scope=&thread_id=&stale_after_sec=)",
+        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields (?scope=&path=&thread_id=&stale_after_sec=)",
         "GET /v1/collab/leases": "List active advisory file leases",
     }
     if eff_builtin_memory:
@@ -246,19 +254,62 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     if caller_mode != "mcp":
         spec_payload["endpoints"] = endpoints
 
+    ws = snap["workspace_root"]
+    path_raw = (request.query_params.get("path") or "").strip()
+    if path_raw:
+        try:
+            target_dir, target_rel, target_base_root, target_root_prefix = resolve_workspace_path_with_root(
+                ctx, path_raw, must_exist=True, reject_links=True
+            )
+        except PermissionError as e:
+            return _error_json(
+                ctx, 403, str(e), hint=getattr(e, "hint", "Check path stays inside WORKSPACE_ROOT.")
+            )
+        except FileNotFoundError as e:
+            return _error_json(ctx, 404, str(e))
+        except Exception as e:
+            return _error_json(ctx, 400, str(e))
+        if not target_dir.is_dir():
+            return _error_json(ctx, 400, "Target path is not a directory")
+        spec_payload["scoped_path"] = target_rel
+    else:
+        target_dir = ws
+        target_rel = "."
+        target_base_root = ws
+        target_root_prefix = ""
+
+    def _resolve_spec_project_and_docs() -> tuple[Any, list[dict[str, Any]]]:
+        p_res = resolve_project_root_and_scope(ctx, [target_rel] if path_raw else None)
+        if p_res.project_root is not None:
+            scan_dir: Any = p_res.project_root
+            doc_base = p_res.base_root
+            doc_prefix = p_res.root_prefix
+        elif not cfg.is_broad_root_dir(target_dir):
+            scan_dir = target_dir
+            doc_base = target_base_root
+            doc_prefix = target_root_prefix
+        else:
+            scan_dir = None
+            doc_base = target_base_root
+            doc_prefix = target_root_prefix
+        docs = collect_entry_docs_metadata(ctx, scan_dir, doc_base, doc_prefix)
+        return p_res, docs
+
+    proj_res, entry_docs = await asyncio.to_thread(_resolve_spec_project_and_docs)
+    spec_payload["project_scope"] = proj_res.scope
+    if proj_res.project_root is not None:
+        spec_payload["project_root"] = proj_res.project_rel
+    if entry_docs or proj_res.project_root is not None:
+        spec_payload["entry_docs"] = entry_docs
+
+    project_raw = (request.query_params.get("project") or "").strip()
+    eff_project = project_raw if project_raw else (proj_res.scope if proj_res.scope != "global" else "")
+
     include_raw = (request.query_params.get("include") or "").strip()
     if include_raw:
         requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
         valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory")
         wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
-        ws = snap["workspace_root"]
-        project_raw = (request.query_params.get("project") or "").strip()
-        if project_raw:
-            eff_project = project_raw
-        elif not cfg.is_broad_root_dir(ws):
-            eff_project = ws.name
-        else:
-            eff_project = ""
         try:
             tree_max = max(10, min(120, int(request.query_params.get("tree_max_entries", "60"))))
         except ValueError:
@@ -267,9 +318,23 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         async def _run_section(sec_name: str) -> tuple[str, dict[str, Any]]:
             try:
                 if sec_name == "tree":
-                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_tree, ctx, ws, tree_max, 1.5), timeout=2.5)
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _spec_collect_tree,
+                            ctx,
+                            target_dir,
+                            tree_max,
+                            1.5,
+                            base_root=target_base_root,
+                            root_prefix=target_root_prefix,
+                        ),
+                        timeout=2.5,
+                    )
                 elif sec_name == "git":
-                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_git, ctx, ws, 1.5), timeout=2.5)
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(_spec_collect_git, ctx, target_dir, 1.5, base_root=target_base_root),
+                        timeout=2.5,
+                    )
                 elif sec_name == "runtime":
                     data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_runtime, ctx, eff_shell), timeout=2.5)
                 elif sec_name == "ports":
@@ -316,23 +381,14 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
 
     if "memory" not in spec_payload:
         try:
-            ws = snap["workspace_root"]
-            project_raw_ah = (request.query_params.get("project") or "").strip()
-            if project_raw_ah:
-                eff_proj_ah = project_raw_ah
-            elif not cfg.is_broad_root_dir(ws):
-                eff_proj_ah = ws.name
-            else:
-                eff_proj_ah = ""
-
             def _collect_auto_handoff() -> dict[str, Any] | None:
                 beacon = ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0)
                 if not beacon:
                     return None
-                collab_s = ctx.collab.get_spec_summary(project=eff_proj_ah, max_tokens=150)
+                collab_s = ctx.collab.get_spec_summary(project=eff_project, max_tokens=150)
                 pinned_s: list[dict[str, Any]] = []
                 if ctx.runtime.is_builtin_memory_enabled():
-                    mem_d = ctx.memory.get_spec_digest(project=eff_proj_ah, max_tokens=180)
+                    mem_d = ctx.memory.get_spec_digest(project=eff_project, max_tokens=180)
                     pinned_s = list(mem_d.get("pinned_rules") or [])[:4]
                 return {
                     "beacon": beacon,
@@ -375,7 +431,9 @@ async def handle_memory_list(ctx: GatewayContext, request: Request) -> JSONRespo
         since_seq = int(qp.get("since_seq") or 0)
         status = (qp.get("status") or "active").strip() or "active"
         limit = int(qp.get("limit") or 20)
-        include_content = _parse_bool_flag(qp.get("include_content"), False)
+        raw_inc = qp.get("include_content")
+        explicit_include = ("include_content" in qp) and (str(raw_inc or "").strip() != "")
+        include_content = _parse_bool_flag(raw_inc, False) if explicit_include else False
         res = await asyncio.to_thread(
             ctx.memory.search_memories,
             query=q,
@@ -388,6 +446,7 @@ async def handle_memory_list(ctx: GatewayContext, request: Request) -> JSONRespo
             status=status,
             limit=limit,
             include_content=include_content,
+            auto_inline_small=(not explicit_include),
         )
         return JSONResponse({"ok": True, **res})
     except PermissionError as e:
@@ -684,35 +743,81 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
     qp = request.query_params
     scope = (qp.get("scope") or "").strip()
     thread_id = (qp.get("thread_id") or "").strip()
+    path_raw = (qp.get("path") or "").strip()
+    resume_target_rel = ""
+    if path_raw:
+        try:
+            r_dir, resume_target_rel, _rb, _rp = resolve_workspace_path_with_root(
+                ctx, path_raw, must_exist=True, reject_links=True
+            )
+        except PermissionError as e:
+            return _error_json(
+                ctx, 403, str(e), hint=getattr(e, "hint", "Check path stays inside WORKSPACE_ROOT.")
+            )
+        except FileNotFoundError as e:
+            return _error_json(ctx, 404, str(e))
+        except Exception as e:
+            return _error_json(ctx, 400, str(e))
+        if not r_dir.is_dir():
+            return _error_json(ctx, 400, "Target path is not a directory")
     try:
         stale_after_sec = _parse_stale_after_sec_param(qp)
 
         def _collect_resume() -> dict[str, Any]:
+            path_scope = ""
+            if path_raw:
+                path_scope = resolve_project_root_and_scope(ctx, [resume_target_rel]).scope
+            norm_req_scope = memory_store.normalize_scope(scope, allow_empty=True) if scope else ""
+            if scope:
+                bundle_scope = norm_req_scope
+            elif path_raw:
+                bundle_scope = path_scope
+            else:
+                bundle_scope = ""
             bundle = ctx.collab.get_resume_bundle(
-                scope=scope,
+                scope=bundle_scope,
                 thread_id=thread_id,
                 stale_after_sec=stale_after_sec,
             )
             ws = ctx.runtime.get_workspace_root()
             is_broad_ws = cfg.is_broad_root_dir(ws)
-            proj = ""
-            if scope.startswith("project:"):
-                proj = scope[len("project:"):]
-            elif scope and scope != "global":
-                proj = scope
-            elif not is_broad_ws:
-                proj = ws.name
-            if proj and is_broad_ws:
-                proj_low = proj.strip().lower()
+            is_multi_parent = (not is_broad_ws) and is_multi_repo_parent_dir(ws)
+            eff_proj_scope = ""
+            if scope:
+                eff_proj_scope = norm_req_scope if norm_req_scope.startswith("project:") else ""
+            elif path_raw:
+                eff_proj_scope = path_scope if path_scope.startswith("project:") else ""
+            else:
+                ho = bundle.get("latest_handoff")
+                ho_sc = str(ho.get("scope") or "") if isinstance(ho, dict) else ""
+                acts = bundle.get("recent_activity") or []
+                act_sc = str(acts[-1].get("scope") or "") if (acts and isinstance(acts[-1], dict)) else ""
+                if ho_sc.startswith("project:"):
+                    eff_proj_scope = ho_sc
+                elif act_sc.startswith("project:"):
+                    eff_proj_scope = act_sc
+                else:
+                    ws_sc = resolve_project_root_and_scope(ctx).scope
+                    eff_proj_scope = ws_sc if ws_sc.startswith("project:") else ""
+
+            cp_filter_scope = ""
+            if eff_proj_scope.startswith("project:") and (
+                bool(scope) or bool(path_raw) or is_broad_ws or is_multi_parent
+            ):
+                cp_filter_scope = eff_proj_scope
+            elif bundle_scope == "global":
+                cp_filter_scope = "global"
+
+            if cp_filter_scope:
+                target_low = cp_filter_scope.lower()
                 raw_cps = ctx.checkpoints.list_checkpoints(limit=30)
                 recent_cps: list[dict[str, Any]] = []
                 for cp in raw_cps:
                     cp_paths = cp.get("files") or cp.get("paths") or []
                     matched_proj = False
                     for cp_p in cp_paths:
-                        p_str = str(cp_p.get("path") if isinstance(cp_p, dict) else cp_p or "").replace("\\", "/").lower()
-                        segs = [s.lstrip("@") for s in p_str.strip("/").split("/") if s]
-                        if proj_low in segs:
+                        p_str = str(cp_p.get("path") if isinstance(cp_p, dict) else cp_p or "").strip()
+                        if p_str and derive_project_scope_for_paths(ctx, [p_str]).lower() == target_low:
                             matched_proj = True
                             break
                     if matched_proj:
@@ -723,7 +828,7 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
                 recent_cps = ctx.checkpoints.list_checkpoints(limit=5)
             pinned_rules: list[dict[str, Any]] = []
             if ctx.runtime.is_builtin_memory_enabled():
-                mem_dig = ctx.memory.get_spec_digest(project=proj, max_tokens=250)
+                mem_dig = ctx.memory.get_spec_digest(project=eff_proj_scope, max_tokens=250)
                 pinned_rules = list(mem_dig.get("pinned_rules") or [])
             return {
                 "ok": True,

@@ -281,11 +281,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             env_updates["TASK_GATEWAY_READ_ONLY"] = "1" if prof == "readonly" else "0"
 
         if "public_url" in payload and payload["public_url"] is not None:
-            pub = str(payload["public_url"]).strip().rstrip("/")
-            if any(ch in pub for ch in ("\x00", "\r", "\n")):
-                raise ValueError("public_url must not contain control characters")
-            if pub and not pub.startswith(("https://", "http://")):
-                raise ValueError("public_url must start with https:// or http://")
+            pub = cfg.normalize_public_url(str(payload["public_url"]))
             new_public_url = pub
             env_updates["TASK_GATEWAY_PUBLIC_URL"] = pub
 
@@ -354,6 +350,8 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "vision_model": updated_snap["vision_model"],
             "vision_has_api_key": updated_snap["vision_has_api_key"],
             "vision_auto": updated_snap["vision_auto"],
+            "public_url": str(updated_snap.get("public_url") or ""),
+            "mcp_url": _compute_live_mcp_url(ctx),
             "workspace_root": str(updated_snap["workspace_root"]),
             "extra_mounts": [
                 {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
@@ -623,12 +621,12 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
             j["stderr"] = ctx.redact(str(j["stderr"]))[-800:]
         if j.get("error"):
             j["error"] = ctx.redact(str(j["error"]))
-    pub = str(snap["public_url"]).rstrip("/")
-    mcp_url = (
-        f"{pub}/mcp"
-        if pub.startswith(("https://", "http://")) and "YOUR-HOST" not in pub
-        else f"http://127.0.0.1:{ctx.bind_port}/mcp"
-    )
+    raw_pub = str(snap["public_url"]).strip().rstrip("/")
+    try:
+        pub = cfg.normalize_public_url(raw_pub)
+    except ValueError:
+        pub = ""
+    mcp_url = f"{pub}/mcp" if pub else f"http://127.0.0.1:{ctx.bind_port}/mcp"
 
     hub_raw = ctx.mcp_hub.get_ui_summary()
     hub_servers: list[dict[str, Any]] = []
@@ -769,6 +767,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "version": mcp_server.MCP_SERVER_VERSION,
         "port": ctx.bind_port,
         "ui_allow_lan": bool(ctx.ui_allow_lan),
+        "public_url": pub,
         "mcp_url": mcp_url,
         "setup_required": bool(snap["setup_required"]),
         "security_profile": snap["security_profile"],
@@ -1136,11 +1135,10 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
         if "public_url" not in body or body["public_url"] is None:
             return JSONResponse({"ok": False, "error": "'public_url' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
-        pub = str(body.get("public_url", "")).strip().rstrip("/")
-        if any(ch in pub for ch in ("\x00", "\r", "\n")):
-            return JSONResponse({"ok": False, "error": "public_url must not contain control characters"}, status_code=400, headers=_LOCAL_NO_STORE)
-        if pub and not pub.startswith(("https://", "http://")):
-            return JSONResponse({"ok": False, "error": "public_url must start with https:// or http://"}, status_code=400, headers=_LOCAL_NO_STORE)
+        try:
+            pub = cfg.normalize_public_url(str(body.get("public_url", "")))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
         persist = bool(body.get("persist", False))
 
         def _apply() -> None:

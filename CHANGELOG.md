@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-13
+
+### Added
+- **Custom Domain & Self-Managed Reverse Proxy Support (`--public-url`, `docs/custom-reverse-proxy.md`, closes [#39](https://github.com/mingzi206-gh/GemBridge/issues/39), thanks `@PterX`)**:
+  - Added canonical `normalize_public_url()` and `is_custom_public_url()` in `gateway/config.py` (enforcing root origins without `/mcp` or subpaths for RFC 9728 / RFC 8414 OAuth 2.1 discovery) and added `--public-url` to `gembridge up` (automatically skipping managed Tailscale Funnel / `cloudflared` under `--tunnel auto` without overwriting `gateway.env`).
+  - Fixed Uvicorn proxy double-processing (`proxy_headers=False` in `gateway/task_gateway.py`), inverted `_resolve_public_base_url()` precedence so explicit `TASK_GATEWAY_PUBLIC_URL` always wins over proxy headers, expanded `_PROXY_HEADERS` in `gateway/local_ui.py`, and upgraded `gembridge doctor --live` with a 4-point ingress & security check asserting public `GET /ui` and `GET /_local/api/overview` both return `HTTP 404`.
+  - Added a compact 6-locale inline **Custom domain** editor right next to the `MCP` endpoint in `/ui` Overview (zero new tabs or dialogs) plus hardened Caddy / Nginx / frp templates in `docs/custom-reverse-proxy.md`.
+- **Stateless Project Grounding, Scoped `workspace_spec(path=...)` & Read/Search Precision (`gateway/project_identity.py`, `gateway/file_ops.py`, `gateway/exec_policy.py`, `gateway/routes/{files,state}.py`, `gateway/memory_store.py`, [#41](https://github.com/mingzi206-gh/GemBridge/pull/41), closes [#38](https://github.com/mingzi206-gh/GemBridge/issues/38), thanks `@JingYao152`)**:
+  - Unified project root/scope resolution across single-repo workspaces, multi-repo parent directories, broad roots, and `@mount/...` paths (`workspace_spec(path=...)`, `_derive_activity_scope`, and `handle_collab_resume(?path=...)`) with metadata-only `entry_docs` discovery (`{path, lines}` via `os.stat`/`os.fstat` + `O_NOFOLLOW`/`O_NONBLOCK`, avoiding Windows `DirEntry.stat().st_nlink == 0`) and zero-extra-I/O filename echo in `files_list`.
+  - Hardened all read-only Git invocations (`build_readonly_git_prefix`: `--no-optional-locks`, `-c core.fsmonitor=false`, `-c core.hooksPath=<os.devnull>`, `-c protocol.ext.allow=never`, `--no-ext-diff --no-textconv`, `GIT_TERMINAL_PROMPT=0`), blocked nested symlink/junction `.git` traversal, validated regular `.git` `gitdir:`/`commondir` targets & rejected hardlinked `.git` files (preserving valid standalone worktrees and in-workspace submodules), and blocked `git status -v/--verbose` and `git reflog write`.
+  - Improved truncation/timeout clarity and slice defaults: precision `read_warning` on real truncation/timeouts (`files_read(symbol=...)` governed by `sym_end > actual_end` with no JSON Schema `start_line`/`end_line` defaults clipping late symbols; `files_read` default `200 -> 350`, `files_read_batch` `120 -> 200`), `rg --max-count 21` exact probing with middle `trunc_marker` torn-line safety and sensitive-file context hardening, and `_python_search_files` `timed_out=True`.
+  - Added stateless small-result `content` auto-inline in `memory_manage(action="search")` (when `include_content` is omitted, `not has_more`, `1..5` items, `<= 4,000` chars) with full read-path redaction, and tightened `initialize.instructions` while keeping schema budgets lean (`19,995 / 21,000` full, `13,905 / 14,500` lite).
+
+### Fixed
+- **Multi-Text MCP Hub Output Coalescing for Gemini Web & OAuth Client Identity Propagation (`gateway/oauth_server.py`, `gateway/security.py`, `gateway/mcp/{__init__,transport,dispatch}.py`, closes [#40](https://github.com/mingzi206-gh/GemBridge/issues/40), thanks `@miles2542`)**:
+  - Fixed a pre-existing timing bug where `attach_session_client_name` ran before OAuth authentication and dropped spaces in `clientInfo.name`; propagated SQLite-backed `oauth_grants.redirect_host` and `client_name` onto `CallerIdentity` (with additive legacy DB migration) so Gemini Web stays recognized across token rotation, alias renames, and restarts.
+  - Added `TASK_GATEWAY_MCP_COALESCE_TEXT_BLOCKS=auto|always|never` (default `auto`, zero `/ui` toggles) on bridged MCP Hub results to coalesce multiple `type: "text"` blocks (including interleaved `[text1, image, text2]`, trailing empty strings, and `>4 MiB` media omission notices) with `"\n\n"` for Gemini Web while preserving non-text block order, the full 64 KB total text budget, `structuredContent`, and compliant multi-block clients.
+- **Lossless Incremental Polling Cursors & WAL Read Snapshots (`gateway/collab_store.py`, `gateway/memory_store.py`, `gateway/ui_bridge.py`, `gateway/mcp/schemas.py`, `gateway/routes/state.py`, [#37](https://github.com/mingzi206-gh/GemBridge/pull/37), thanks `@iglm`)**:
+  - Added `next_since_seq` and `has_more` (`eff_limit + 1` probe) to `CollabStore.read_posts` and aligned sibling `MemoryStore.search_memories(since_seq=...)` to lossless ascending incremental pagination when `query` is empty, wrapped multi-query reads in `BEGIN DEFERRED` WAL snapshots, clamped `since_seq` to signed 64-bit SQLite bounds, forwarded cursors via `/_local/api/collab` and `/_local/api/memory`, and documented cursor usage in MCP schemas & `/v1/spec`.
+- **Refreshed v0.11 Visual Assets (`assets/console-*.png`, `assets/demo.gif`, `assets/architecture*.svg`)**:
+  - Recaptured 8 Retina `/ui` screenshots, an 18.5s `599 KB` `demo.gif`, and redesigned light/dark showcase architecture SVGs matching the current architecture.
+
 ## [0.11.2] - 2026-12-12
 
 ### Added

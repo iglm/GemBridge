@@ -349,7 +349,17 @@ function applyStaticLabels() {
   setText("btn-refresh-ov", L.refreshNow);
   setText("pause-title", L.pauseTitle);
   setText("btn-copy-url", L.copyMcp);
+  setText("btn-edit-pub-url", L.editPubUrl);
   setText("btn-copy-tok-hero", L.copyToken);
+  setText("btn-save-pub-url", L.save);
+  setText("btn-clear-pub-url", L.pubUrlReset);
+  setText("btn-cancel-pub-url", L.cancel);
+  setText("pub-url-hint", L.pubUrlHint);
+  const pubUrlIn = document.getElementById("pub-url-input");
+  if (pubUrlIn) {
+    pubUrlIn.placeholder = L.pubUrlPh;
+    pubUrlIn.setAttribute("aria-label", L.editPubUrl);
+  }
   setText("pairing-hint", L.pairHint);
   setText("pairing-active-hint", L.pairActiveHint);
   setText("btn-copy-pair", L.pairCopyBtn);
@@ -2051,7 +2061,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.11.2";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.11.3";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -3649,6 +3659,41 @@ document.addEventListener("click", async (ev) => {
       const u = latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp");
       await copyText(u);
       showToast(t("toastCopiedUrl", { url: u }));
+      return;
+    }
+
+    if (act === "toggle-pub-url") {
+      const box = document.getElementById("pub-url-editor");
+      const inp = document.getElementById("pub-url-input");
+      if (!box || !inp) return;
+      const willOpen = box.hidden;
+      box.hidden = !willOpen;
+      if (willOpen) {
+        inp.value = String((latestData && latestData.public_url) || "");
+        inp.focus();
+        inp.select();
+      }
+      return;
+    }
+
+    if (act === "cancel-pub-url") {
+      const box = document.getElementById("pub-url-editor");
+      if (box) box.hidden = true;
+      return;
+    }
+
+    if (act === "save-pub-url" || act === "clear-pub-url") {
+      const box = document.getElementById("pub-url-editor");
+      const inp = document.getElementById("pub-url-input");
+      const rawVal = act === "clear-pub-url" ? "" : String((inp && inp.value) || "").trim();
+      const res = await apiPost("/_local/api/config", { public_url: rawVal });
+      if (box) box.hidden = true;
+      if (res && res.public_url) {
+        showToast(t("toastPubUrlSaved", { url: res.public_url }));
+      } else {
+        showToast(L.toastPubUrlCleared);
+      }
+      await refresh(true);
       return;
     }
 

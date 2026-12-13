@@ -237,7 +237,19 @@ __CONSOLE_CSS__
             <span class="endpoint-url" id="ov-mcp-url">http://127.0.0.1:8787/mcp</span>
             <div class="endpoint-btns">
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-url" data-action="copy-mcp">Copy URL</button>
+              <button type="button" class="btn btn-sm" id="btn-edit-pub-url" data-action="toggle-pub-url">Custom domain</button>
               <button type="button" class="btn btn-sm" id="btn-copy-tok-hero" data-action="copy-token">Copy token</button>
+            </div>
+          </div>
+          <div class="panel-row pub-url-editor" id="pub-url-editor" hidden>
+            <div class="pub-url-editor-inner">
+              <div class="pub-url-editor-row">
+                <input type="url" class="input mono pub-url-input" id="pub-url-input" placeholder="https://mcp.yourdomain.com" aria-label="Custom domain">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-save-pub-url" data-action="save-pub-url">Save</button>
+                <button type="button" class="btn btn-sm" id="btn-clear-pub-url" data-action="clear-pub-url">Clear</button>
+                <button type="button" class="btn btn-sm" id="btn-cancel-pub-url" data-action="cancel-pub-url">Cancel</button>
+              </div>
+              <p class="pub-url-hint" id="pub-url-hint">For your own Nginx / Caddy / frp reverse proxy: enter the root origin only (no /mcp or subpath). Verify with 'gembridge doctor --live' to confirm /ui returns 404 publicly.</p>
             </div>
           </div>
 

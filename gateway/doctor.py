@@ -35,7 +35,7 @@ except ImportError:
     try:
         from gateway import __version__ as _PKG_VERSION
     except ImportError:
-        _PKG_VERSION = "0.11.2"
+        _PKG_VERSION = "0.11.3"
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -209,7 +209,10 @@ def _detect_rg_details(home: Path) -> dict[str, Any]:
     }
 
 
-def _check_tunnels() -> dict[str, Any]:
+def _check_tunnels(configured_public_url: str = "") -> dict[str, Any]:
+    norm_custom_pub = ""
+    if cfg.is_custom_public_url(configured_public_url):
+        norm_custom_pub = cfg.normalize_public_url(configured_public_url)
     ts_bin = shutil.which("tailscale")
     cf_bin = shutil.which("cloudflared")
     ts_state = "not_installed"
@@ -260,9 +263,18 @@ def _check_tunnels() -> dict[str, Any]:
             except Exception:
                 pass
     meta = {
+        "custom_public_url": norm_custom_pub or None,
         "tailscale": {"binary": ts_bin, "state": ts_state, "dns_url": ts_dns or None, "funnel_ready": funnel_ready},
         "cloudflared": {"binary": cf_bin},
     }
+    if norm_custom_pub:
+        return _mk_check(
+            "tunnel.readiness",
+            "pass",
+            f"Custom public URL configured ({norm_custom_pub}, BYO reverse proxy)",
+            hint="Run 'gembridge doctor --live' to verify OAuth discovery and confirm /ui returns 404 publicly.",
+            meta=meta,
+        )
     if funnel_ready:
         return _mk_check("tunnel.readiness", "pass", f"Tailscale Funnel ready ({ts_dns})", meta=meta)
     if cf_bin and ts_bin:
@@ -279,16 +291,186 @@ def _check_tunnels() -> dict[str, Any]:
             "tunnel.readiness",
             "warn",
             f"tailscale installed (state={ts_state}) but Funnel not active; cloudflared not found",
-            hint="Run 'tailscale up' & 'tailscale funnel --bg <port>', or install cloudflared.",
+            hint="Run 'tailscale up' & 'tailscale funnel --bg <port>', install cloudflared, or pass '--public-url https://mcp.yourdomain.com'.",
             meta=meta,
         )
     return _mk_check(
         "tunnel.readiness",
         "warn",
-        "No HTTPS tunnel binary (tailscale / cloudflared) found on PATH",
-        hint="Install Tailscale (permanent HTTPS) or cloudflared (quick trial) for cloud AI clients.",
+        "No HTTPS tunnel binary (tailscale / cloudflared) or custom public URL configured",
+        hint="Install Tailscale / cloudflared, or run 'gembridge up --public-url https://mcp.yourdomain.com' behind your own reverse proxy.",
         meta=meta,
     )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _http_probe_once(url: str, *, timeout: float = 6.0, follow_redirects: bool = True) -> tuple[int, dict[str, str], str]:
+    req = urllib.request.Request(url, headers={"User-Agent": f"gembridge-doctor/{_PKG_VERSION}"})
+    opener = (
+        urllib.request.build_opener()
+        if follow_redirects
+        else urllib.request.build_opener(_NoRedirectHandler())
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            body = resp.read(65536).decode("utf-8", errors="replace")
+            return int(resp.status), hdrs, body
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        try:
+            body = exc.read(65536).decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return int(exc.code), hdrs, body
+
+
+def _probe_live_public_url(pub_url: str, *, extra_tokens: list[str] | tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    """Run 4-point live ingress & security verification against TASK_GATEWAY_PUBLIC_URL."""
+    raw = str(pub_url or "").strip().rstrip("/")
+    low_pub = raw.lower()
+    if not raw or any(ph in low_pub for ph in _PLACEHOLDER_HOSTS):
+        return [
+            _mk_check(
+                "tunnel.live_probe",
+                "warn",
+                "No non-placeholder TASK_GATEWAY_PUBLIC_URL configured for --live probe",
+                hint="Set a custom domain with 'gembridge up --public-url https://mcp.yourdomain.com' or run 'gembridge up --tunnel funnel'.",
+            )
+        ]
+    if _is_ephemeral_url(raw):
+        return [
+            _mk_check(
+                "tunnel.live_probe",
+                "warn",
+                f"Skipping --live probe for ephemeral Quick Tunnel URL ({raw})",
+                hint="Ephemeral trycloudflare.com URLs expire when stopped; use Tailscale Funnel or a custom domain for permanent HTTPS.",
+            )
+        ]
+    try:
+        norm_pub = cfg.normalize_public_url(raw)
+    except ValueError as exc:
+        return [
+            _mk_check(
+                "tunnel.live_probe",
+                "fail",
+                f"Invalid TASK_GATEWAY_PUBLIC_URL ({raw}): {exc}",
+                hint="Use an origin-only URL without /mcp or subpath, e.g. https://mcp.yourdomain.com.",
+            )
+        ]
+
+    out: list[dict[str, Any]] = []
+    health_url = f"{norm_pub}/health"
+    try:
+        code, _hdrs, _body = _http_probe_once(health_url, timeout=6.0, follow_redirects=False)
+        if code == 200:
+            out.append(_mk_check("tunnel.live_probe", "pass", f"GET {health_url} -> HTTP 200"))
+        else:
+            out.append(
+                _mk_check(
+                    "tunnel.live_probe",
+                    "fail",
+                    f"GET {health_url} -> HTTP {code}",
+                    hint="Verify GemBridge is running and your reverse proxy forwards /health to 127.0.0.1:<port>.",
+                )
+            )
+            return out
+    except Exception as exc:
+        out.append(
+            _mk_check(
+                "tunnel.live_probe",
+                "fail",
+                cfg.redact_secrets(f"GET {health_url} failed: {exc}", extra_tokens),
+                hint="Verify GemBridge is running and your tunnel or reverse proxy is reachable.",
+            )
+        )
+        return out
+
+    oauth_issues: list[str] = []
+    try:
+        mcp_code, mcp_hdrs, _ = _http_probe_once(f"{norm_pub}/mcp", timeout=6.0, follow_redirects=False)
+        www_auth = mcp_hdrs.get("www-authenticate", "")
+        expected_prm = f"{norm_pub}/.well-known/oauth-protected-resource"
+        if mcp_code != 401:
+            oauth_issues.append(f"GET /mcp returned HTTP {mcp_code} (expected 401)")
+        elif expected_prm not in www_auth:
+            oauth_issues.append(f"WWW-Authenticate missing resource_metadata={expected_prm!r}")
+    except Exception as exc:
+        oauth_issues.append(cfg.redact_secrets(f"GET /mcp failed: {exc}", extra_tokens))
+
+    try:
+        prm_code, _, prm_body = _http_probe_once(f"{norm_pub}/.well-known/oauth-protected-resource", timeout=6.0, follow_redirects=False)
+        if prm_code != 200:
+            oauth_issues.append(f"GET /.well-known/oauth-protected-resource returned HTTP {prm_code}")
+        else:
+            prm = json.loads(prm_body)
+            if str(prm.get("resource") or "").rstrip("/") != f"{norm_pub}/mcp":
+                oauth_issues.append(f"protected-resource mismatch: {prm.get('resource')!r} != {norm_pub + '/mcp'!r}")
+    except Exception as exc:
+        oauth_issues.append(cfg.redact_secrets(f"protected-resource check failed: {exc}", extra_tokens))
+
+    try:
+        oas_code, _, oas_body = _http_probe_once(f"{norm_pub}/.well-known/oauth-authorization-server", timeout=6.0, follow_redirects=False)
+        if oas_code != 200:
+            oauth_issues.append(f"GET /.well-known/oauth-authorization-server returned HTTP {oas_code}")
+        else:
+            oas = json.loads(oas_body)
+            if str(oas.get("issuer") or "").rstrip("/") != norm_pub:
+                oauth_issues.append(f"authorization-server issuer mismatch: {oas.get('issuer')!r} != {norm_pub!r}")
+    except Exception as exc:
+        oauth_issues.append(cfg.redact_secrets(f"authorization-server check failed: {exc}", extra_tokens))
+
+    if oauth_issues:
+        out.append(
+            _mk_check(
+                "tunnel.live_oauth_metadata",
+                "fail",
+                "; ".join(oauth_issues),
+                hint="Ensure TASK_GATEWAY_PUBLIC_URL matches your external origin and your proxy forwards /.well-known/*, /oauth/*, and /mcp.",
+            )
+        )
+    else:
+        out.append(
+            _mk_check(
+                "tunnel.live_oauth_metadata",
+                "pass",
+                f"OAuth 2.1 discovery & WWW-Authenticate match {norm_pub}",
+            )
+        )
+
+    leaked: list[str] = []
+    for admin_path in ("/ui", "/_local/api/overview"):
+        try:
+            acode, _, _ = _http_probe_once(f"{norm_pub}{admin_path}", timeout=6.0, follow_redirects=False)
+            if acode != 404:
+                leaked.append(f"GET {admin_path} -> HTTP {acode} (MUST be 404)")
+        except Exception as exc:
+            leaked.append(cfg.redact_secrets(f"GET {admin_path} probe error: {exc}", extra_tokens))
+    if leaked:
+        out.append(
+            _mk_check(
+                "security.public_ui_isolation",
+                "fail",
+                "CRITICAL: Local admin console is exposed or not returning 404 via public origin: " + "; ".join(leaked),
+                hint=(
+                    "Block /ui and /_local/ with 'return 404' in Nginx/Caddy, forward Host + X-Forwarded-For/X-Forwarded-Proto, "
+                    "and NEVER expose GemBridge via raw L4 TCP forwarding (e.g. frp tcp / ssh -R) without L7 proxy headers."
+                ),
+            )
+        )
+    else:
+        out.append(
+            _mk_check(
+                "security.public_ui_isolation",
+                "pass",
+                f"Admin isolation verified: {norm_pub}/ui and /_local/api/overview both return HTTP 404",
+            )
+        )
+    return out
 
 
 def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -> dict[str, Any]:
@@ -633,8 +815,8 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 )
             )
 
-    # 7. Tunnel readiness
-    checks.append(_check_tunnels())
+    # 7. Tunnel / public origin readiness
+    checks.append(_check_tunnels(_setting("TASK_GATEWAY_PUBLIC_URL", "")))
 
     # 8. Local toolchain readiness
     rg_info = _detect_rg_details(home)
@@ -712,57 +894,14 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
             )
         )
 
-    # 10. Optional --live public URL health probe
+    # 10. Optional --live public URL health, OAuth metadata, and /ui 404 isolation probe
     if live:
-        pub_url = _setting("TASK_GATEWAY_PUBLIC_URL", "").strip().rstrip("/")
-        low_pub = pub_url.lower()
-        if not pub_url or any(ph in low_pub for ph in _PLACEHOLDER_HOSTS):
-            checks.append(
-                _mk_check(
-                    "tunnel.live_probe",
-                    "warn",
-                    "No non-placeholder TASK_GATEWAY_PUBLIC_URL configured for --live probe",
-                    hint="Set a permanent Tailscale Funnel URL or run 'gembridge up --tunnel funnel'.",
-                )
+        checks.extend(
+            _probe_live_public_url(
+                _setting("TASK_GATEWAY_PUBLIC_URL", ""),
+                extra_tokens=extra_tokens,
             )
-        elif _is_ephemeral_url(pub_url):
-            checks.append(
-                _mk_check(
-                    "tunnel.live_probe",
-                    "warn",
-                    f"Skipping --live probe for ephemeral Quick Tunnel URL ({pub_url})",
-                    hint="Ephemeral trycloudflare.com URLs expire when stopped; use Tailscale Funnel for permanent HTTPS.",
-                )
-            )
-        elif not (low_pub.startswith("https://") or low_pub.startswith("http://")):
-            checks.append(
-                _mk_check(
-                    "tunnel.live_probe",
-                    "fail",
-                    f"Invalid TASK_GATEWAY_PUBLIC_URL scheme: {pub_url}",
-                )
-            )
-        else:
-            probe_url = f"{pub_url}/health"
-            try:
-                req = urllib.request.Request(probe_url, headers={"User-Agent": f"gembridge-doctor/{_PKG_VERSION}"})
-                with urllib.request.urlopen(req, timeout=6.0) as resp:
-                    code = resp.status
-                    if code == 200:
-                        checks.append(_mk_check("tunnel.live_probe", "pass", f"GET {probe_url} -> HTTP 200"))
-                    else:
-                        checks.append(_mk_check("tunnel.live_probe", "fail", f"GET {probe_url} -> HTTP {code}"))
-            except urllib.error.HTTPError as exc:
-                checks.append(_mk_check("tunnel.live_probe", "fail", f"GET {probe_url} -> HTTP {exc.code}"))
-            except Exception as exc:
-                checks.append(
-                    _mk_check(
-                        "tunnel.live_probe",
-                        "fail",
-                        cfg.redact_secrets(f"GET {probe_url} failed: {exc}", extra_tokens),
-                        hint="Verify GemBridge is running and your tunnel (e.g. Tailscale Funnel) is active.",
-                    )
-                )
+        )
 
     counts = {
         "pass": sum(1 for c in checks if c["status"] == "pass"),

@@ -24,9 +24,11 @@ def _seg_priority(seg: str, idx: int) -> int:
         return 0
     if "external memory" in seg.lower() or "auto-promote to background hub_* jobs" in seg:
         return 1
-    if seg.startswith(("Edit with files_patch", "Orient in 1 call")):
+    if seg.startswith("Orient in 1 call"):
         return 2
-    return 3
+    if seg.startswith("Edit with files_patch"):
+        return 3
+    return 4
 
 
 def build_initialize_instructions(
@@ -137,7 +139,7 @@ def build_initialize_instructions(
 
     spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
     parts.append(
-        f"Orient in 1 call via workspace_spec(include={spec_includes}); batch via files_search_batch / files_read_batch; use files_outline or files_read(symbol='...') on large files."
+        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}); read AGENTS.md/CLAUDE.md if present; files_search_batch/files_read_batch; files_outline/symbol."
     )
     ext_mem_raw = st.get("external_memory_servers")
     ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
