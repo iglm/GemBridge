@@ -19,6 +19,8 @@ import html
 import math
 import re
 
+from .brand import BRAND_MARK_SVG, BRAND_TITLE, FAVICON_SVG_DATA_URI
+
 SUPPORTED_OAUTH_LANGS: tuple[str, ...] = ("en", "zh", "zh-TW", "ja", "es", "ko")
 _QUERY_LANG_MAP: dict[str, str] = {code.lower(): code for code in SUPPORTED_OAUTH_LANGS}
 
@@ -556,12 +558,17 @@ def render_hub_oauth_callback_html(
         '<meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta name="color-scheme" content="light dark">'
+        f'<link rel="icon" type="image/svg+xml" href="{FAVICON_SVG_DATA_URI}">'
         f"<title>{html.escape(table['title'])}</title>"
         "<style>"
-        "body{font-family:system-ui,-apple-system,sans-serif;padding:2rem;max-width:520px;margin:auto;line-height:1.5}"
-        f"h2{{font-size:1.1rem;font-weight:600;color:{accent}}}"
-        "@media(prefers-color-scheme:dark){body{background:#0c0d10;color:#f4f4f5}}"
+        "body{font-family:system-ui,-apple-system,sans-serif;padding:2rem;max-width:520px;margin:auto;line-height:1.5;color:#18181b;background:#fafafa}"
+        ".brand{display:inline-flex;align-items:center;gap:8px;font-size:.88rem;font-weight:600;margin-bottom:.75rem}"
+        ".mark{width:20px;height:20px;border-radius:5px;background:#18181b;color:#fafafa;display:inline-grid;place-items:center}"
+        ".mark svg{width:12px;height:12px;display:block}"
+        f"h2{{font-size:1.1rem;font-weight:600;margin:.25rem 0 0;color:{accent}}}"
+        "@media(prefers-color-scheme:dark){body{background:#0c0d10;color:#f4f4f5}.mark{background:#f4f4f5;color:#09090b}}"
         "</style>"
         "</head>"
-        f"<body><h2>{html.escape(localized_msg)}</h2></body></html>"
+        f'<body><div class="brand"><span class="mark" aria-hidden="true">{BRAND_MARK_SVG}</span><span>{BRAND_TITLE}</span></div>'
+        f"<h2>{html.escape(localized_msg)}</h2></body></html>"
     )

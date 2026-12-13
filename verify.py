@@ -618,8 +618,34 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
 
     st_i, hdr_i, b_i = _mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
     sid = hdr_i.get("mcp-session-id", "")
-    if st_i != 200 or not sid or b_i.get("result", {}).get("protocolVersion") != "2025-11-25":
+    init_res = b_i.get("result") or {}
+    sinfo = init_res.get("serverInfo") or {}
+    icons = sinfo.get("icons") or []
+    icon_mimes = {ic.get("mimeType") for ic in icons if isinstance(ic, dict)}
+    if (
+        st_i != 200
+        or not sid
+        or init_res.get("protocolVersion") != "2025-11-25"
+        or sinfo.get("title") != "GemBridge"
+        or not {"image/png", "image/svg+xml"}.issubset(icon_mimes)
+    ):
         return False, f"init={st_i} sid={sid} body={b_i}"
+
+    # Verify public /favicon.svg (CSP sandbox + ETag/304) and /favicon.png (64x64 PNG)
+    st_fsvg, h_fsvg, b_fsvg = _http_raw(base, "GET", "/favicon.svg")
+    fsvg_etag = h_fsvg.get("etag", "")
+    st_f304, _, _ = _http_raw(base, "GET", "/favicon.svg", headers={"If-None-Match": fsvg_etag})
+    st_fpng, h_fpng, b_fpng = _http_raw(base, "GET", "/favicon.png")
+    if (
+        st_fsvg != 200
+        or "<svg" not in b_fsvg
+        or h_fsvg.get("content-security-policy") != "default-src 'none'; sandbox"
+        or st_f304 != 304
+        or st_fpng != 200
+        or h_fpng.get("content-type") != "image/png"
+        or not b_fpng
+    ):
+        return False, f"favicon_svg={st_fsvg} csp={h_fsvg.get('content-security-policy')} 304={st_f304} png={st_fpng}"
 
     st_n, _, _ = _mcp({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid=sid)
     if st_n != 202:

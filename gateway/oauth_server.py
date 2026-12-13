@@ -45,6 +45,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from . import config as cfg
+from .brand import BRAND_MARK_SVG, FAVICON_HTML_HEAD_TAGS
 from .oauth_i18n import (
     HTML_LANG_ATTR,
     OAUTH_LANG_LABELS,
@@ -1949,7 +1950,7 @@ def _consent_headers() -> dict[str, str]:
         "Pragma": "no-cache",
         "Vary": "Accept-Language",
         "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
     }
 
 
@@ -2111,6 +2112,7 @@ def _render_consent_html(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{html.escape(s["page_title"])}</title>
+{FAVICON_HTML_HEAD_TAGS}
 <style>
   :root {{
     --bg: #fafafa;
@@ -2230,6 +2232,11 @@ def _render_consent_html(
     font-family: var(--mono);
     font-size: 0.72rem;
     font-weight: 700;
+  }}
+  .mark svg {{
+    width: 12px;
+    height: 12px;
+    display: block;
   }}
   .badge {{
     font-family: var(--mono);
@@ -2360,7 +2367,7 @@ def _render_consent_html(
 <body>
   <div class="card">
     <div class="head">
-      <div class="brand"><span class="mark">G</span> GemBridge</div>
+      <div class="brand"><span class="mark" aria-hidden="true">{BRAND_MARK_SVG}</span> GemBridge</div>
       {profile_badge}
     </div>
     {lang_bar_html}
