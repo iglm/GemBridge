@@ -577,20 +577,22 @@ class MemoryStore:
             )
         return evicted
 
-    @staticmethod
-    def _row_to_dict(row: sqlite3.Row, *, include_content: bool = False, score: float | None = None) -> dict[str, Any]:
+    def _redact_text(self, text: str) -> str:
+        return self._redact_fn(text) if callable(self._redact_fn) else text
+
+    def _row_to_dict(self, row: sqlite3.Row, *, include_content: bool = False, score: float | None = None) -> dict[str, Any]:
         tags_str = str(row["tags"] or "")
-        tags_list = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
+        tags_list = [self._redact_text(t.strip()) for t in tags_str.split(",") if t.strip()] if tags_str else []
         item: dict[str, Any] = {
             "id": str(row["id"]),
             "seq": int(row["seq"]),
             "scope": str(row["scope"]),
             "kind": str(row["kind"]),
             "status": str(row["status"]),
-            "title": str(row["title"]),
-            "summary": str(row["summary"]),
+            "title": self._redact_text(str(row["title"])),
+            "summary": self._redact_text(str(row["summary"])),
             "tags": tags_list,
-            "author": str(row["author"]),
+            "author": self._redact_text(str(row["author"])),
             "principal_id": str(row["principal_id"]),
             "trust_tier": str(row["trust_tier"]),
             "pinned": bool(row["pinned"]),
@@ -602,7 +604,7 @@ class MemoryStore:
         if sup_by:
             item["superseded_by"] = sup_by
         if include_content:
-            item["content"] = str(row["content"])
+            item["content"] = self._redact_text(str(row["content"]))
             item["content_hash"] = str(row["content_hash"])
         if score is not None:
             item["score"] = round(float(score), 4)
@@ -943,6 +945,8 @@ class MemoryStore:
         status: str = "active",
         limit: int = 20,
         include_content: bool = False,
+        *,
+        auto_inline_small: bool = False,
     ) -> dict[str, Any]:
         """Search memories with weighted CJK-aware FTS5 BM25 + LIKE fallback (compact index by default).
 
@@ -996,7 +1000,7 @@ class MemoryStore:
 
         conn = self._connect()
         try:
-            items: list[dict[str, Any]] = []
+            matched_rows: list[tuple[sqlite3.Row, float | None]] = []
             seen_seqs: set[int] = set()
             has_more = False
 
@@ -1028,7 +1032,7 @@ class MemoryStore:
                             (*filter_params, eff_limit),
                         ).fetchall()
                     for r in rows:
-                        items.append(self._row_to_dict(r, include_content=include_content))
+                        matched_rows.append((r, None))
                 else:
                     has_symbol_or_path = bool(_PATH_OR_SYMBOL_RE.search(clean_query))
                     fts_q = _build_fts_query(clean_query) if self._fts5_enabled else ""
@@ -1057,8 +1061,8 @@ class MemoryStore:
                             if s in seen_seqs:
                                 continue
                             seen_seqs.add(s)
-                            items.append(self._row_to_dict(r, include_content=include_content))
-                            if len(items) >= eff_limit:
+                            matched_rows.append((r, None))
+                            if len(matched_rows) >= eff_limit:
                                 break
 
                     def _run_fts(max_rows: int) -> None:
@@ -1084,27 +1088,42 @@ class MemoryStore:
                                 continue
                             seen_seqs.add(s)
                             rank_val = float(r["rank_score"]) if r["rank_score"] is not None else 0.0
-                            items.append(
-                                self._row_to_dict(r, include_content=include_content, score=-rank_val)
-                            )
-                            if len(items) >= eff_limit:
+                            matched_rows.append((r, -rank_val))
+                            if len(matched_rows) >= eff_limit:
                                 break
 
                     if has_symbol_or_path:
                         # Exact substring LIKE first for literal paths/codes like "/v1/spec", then FTS5 fill
                         _run_like(eff_limit)
-                        if len(items) < eff_limit:
-                            _run_fts(eff_limit - len(items))
+                        if len(matched_rows) < eff_limit:
+                            _run_fts(eff_limit - len(matched_rows))
                     else:
                         # Primary weighted FTS5 BM25, then parameterized LIKE fallback if slots remain
                         _run_fts(eff_limit)
-                        if len(items) < eff_limit:
-                            _run_like(eff_limit - len(items))
+                        if len(matched_rows) < eff_limit:
+                            _run_like(eff_limit - len(matched_rows))
                 conn.execute("COMMIT;")
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
                 raise
+
+            auto_inlined = False
+            eff_inc = bool(include_content)
+            if (
+                not eff_inc
+                and auto_inline_small
+                and not has_more
+                and 0 < len(matched_rows) <= 5
+                and sum(len(str(r["content"])) for r, _ in matched_rows) <= 4000
+            ):
+                eff_inc = True
+                auto_inlined = True
+
+            items = [
+                self._row_to_dict(r, include_content=eff_inc, score=sc)
+                for r, sc in matched_rows
+            ]
 
             if not clean_query and eff_since_seq > 0:
                 next_since_seq = int(items[-1]["seq"]) if items else eff_since_seq
@@ -1115,7 +1134,7 @@ class MemoryStore:
             else:
                 next_since_seq = max_seq
 
-            return {
+            out_res: dict[str, Any] = {
                 "items": items,
                 "count": len(items),
                 "max_seq": max_seq,
@@ -1123,9 +1142,12 @@ class MemoryStore:
                 "has_more": has_more,
                 "query": clean_query,
                 "scope": norm_scope,
-                "include_content": bool(include_content),
+                "include_content": eff_inc,
                 "trust_note": UNTRUSTED_DATA_NOTE,
             }
+            if auto_inlined:
+                out_res["auto_inlined_content"] = True
+            return out_res
         finally:
             conn.close()
 
@@ -1401,7 +1423,9 @@ class MemoryStore:
             truncated = False
 
             for r in pin_rows:
-                entry_text = f"[{r['scope']}|{r['kind']}] {r['title']}: {r['summary']}"
+                safe_title = self._redact_text(str(r["title"]))
+                safe_summary = self._redact_text(str(r["summary"]))
+                entry_text = f"[{r['scope']}|{r['kind']}] {safe_title}: {safe_summary}"
                 cost = _estimate_tokens(entry_text) + 6
                 if pinned_rules and used_tokens + cost > budget:
                     truncated = True
@@ -1409,20 +1433,20 @@ class MemoryStore:
                 if not pinned_rules and used_tokens + cost > budget:
                     # Always fit at least the top human-pinned rule cleanly
                     avail = max(40, budget - used_tokens)
-                    clipped_summary = _clip_text(str(r["summary"]), max(32, avail))
+                    clipped_summary = _clip_text(safe_summary, max(32, avail))
                     pinned_rules.append(
                         {
                             "id": str(r["id"]),
                             "seq": int(r["seq"]),
                             "scope": str(r["scope"]),
                             "kind": str(r["kind"]),
-                            "title": str(r["title"]),
+                            "title": safe_title,
                             "summary": clipped_summary,
                             "trust_tier": "human",
                             "pinned": True,
                         }
                     )
-                    used_tokens += _estimate_tokens(f"{r['title']}: {clipped_summary}")
+                    used_tokens += _estimate_tokens(f"{safe_title}: {clipped_summary}")
                     truncated = len(pin_rows) > 1
                     break
                 pinned_rules.append(
@@ -1431,8 +1455,8 @@ class MemoryStore:
                         "seq": int(r["seq"]),
                         "scope": str(r["scope"]),
                         "kind": str(r["kind"]),
-                        "title": str(r["title"]),
-                        "summary": str(r["summary"]),
+                        "title": safe_title,
+                        "summary": safe_summary,
                         "trust_tier": "human",
                         "pinned": True,
                     }
@@ -1456,7 +1480,9 @@ class MemoryStore:
                     ).fetchall()
                     recent_used = 0
                     for r in recent_rows:
-                        cost = _estimate_tokens(f"{r['scope']} {r['kind']} {r['title']} {r['author']}") + 8
+                        r_title = self._redact_text(str(r["title"]))
+                        r_author = self._redact_text(str(r["author"]))
+                        cost = _estimate_tokens(f"{r['scope']} {r['kind']} {r_title} {r_author}") + 8
                         if recent_used + cost > recent_budget:
                             break
                         recent_index.append(
@@ -1465,8 +1491,8 @@ class MemoryStore:
                                 "seq": int(r["seq"]),
                                 "scope": str(r["scope"]),
                                 "kind": str(r["kind"]),
-                                "title": str(r["title"]),
-                                "author": str(r["author"]),
+                                "title": r_title,
+                                "author": r_author,
                                 "trust_tier": str(r["trust_tier"]),
                                 "updated_at": float(r["updated_at"]),
                             }
@@ -1526,7 +1552,8 @@ class MemoryStore:
                     last_seq = int(r["seq"])
                     exported_count += 1
                     pin_tag = " [PINNED]" if int(r["pinned"]) else ""
-                    lines.append(f"## #{r['seq']} {r['title']}{pin_tag}")
+                    e_title = self._redact_text(str(r["title"]))
+                    lines.append(f"## #{r['seq']} {e_title}{pin_tag}")
                     lines.append("")
                     meta_parts = [
                         f"id=`{r['id']}`",
@@ -1536,16 +1563,16 @@ class MemoryStore:
                         f"trust=`{r['trust_tier']}`",
                     ]
                     if r["author"]:
-                        meta_parts.append(f"author=`{r['author']}`")
+                        meta_parts.append(f"author=`{self._redact_text(str(r['author']))}`")
                     if r["tags"]:
-                        meta_parts.append(f"tags=`{r['tags']}`")
+                        meta_parts.append(f"tags=`{self._redact_text(str(r['tags']))}`")
                     if r["superseded_by"]:
                         meta_parts.append(f"superseded_by=`{r['superseded_by']}`")
                     lines.append("- " + " | ".join(meta_parts))
                     if r["summary"]:
-                        lines.append(f"- Summary: {r['summary']}")
+                        lines.append(f"- Summary: {self._redact_text(str(r['summary']))}")
                     lines.append("")
-                    lines.append(str(r["content"]))
+                    lines.append(self._redact_text(str(r["content"])))
                     lines.append("")
 
                 if len(rows) < page_size:

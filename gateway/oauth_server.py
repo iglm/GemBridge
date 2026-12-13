@@ -27,6 +27,7 @@ import functools
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import math
 import os
@@ -43,6 +44,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from . import config as cfg
 from .oauth_i18n import (
     HTML_LANG_ATTR,
     OAUTH_LANG_LABELS,
@@ -553,6 +555,8 @@ class OAuthStore:
             gcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_grants)").fetchall()}
             if "max_profile" not in gcols:
                 conn.execute("ALTER TABLE oauth_grants ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
+            if "redirect_host" not in gcols:
+                conn.execute("ALTER TABLE oauth_grants ADD COLUMN redirect_host TEXT NOT NULL DEFAULT ''")
             pcols = {row[1] for row in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
             if "alias" not in pcols:
                 conn.execute("ALTER TABLE pairing_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
@@ -1416,7 +1420,9 @@ class OAuthStore:
                        COALESCE(g.max_profile, 'inherit') AS max_profile,
                        g.alias AS grant_alias,
                        g.client_name AS grant_client_name,
-                       c.client_name AS client_name
+                       g.redirect_host AS grant_redirect_host,
+                       c.client_name AS client_name,
+                       c.redirect_uris_json AS client_redirect_uris_json
                 FROM oauth_tokens t
                 LEFT JOIN oauth_grants g ON t.family_id != '' AND g.family_id = t.family_id
                 LEFT JOIN oauth_clients c ON c.client_id = t.client_id
@@ -1439,6 +1445,20 @@ class OAuthStore:
             client_id = str(row["client_id"] or "")
             family_id = str(row["family_id"] or "").strip()
             client_name = str(row["grant_client_name"] or row["client_name"] or "").strip()
+            redirect_host = str(row["grant_redirect_host"] or "").strip().lower()
+            if not redirect_host:
+                raw_uris_json = str(row["client_redirect_uris_json"] or "").strip()
+                if raw_uris_json:
+                    try:
+                        parsed_uris = json.loads(raw_uris_json)
+                        if isinstance(parsed_uris, list):
+                            for u_item in parsed_uris:
+                                if isinstance(u_item, str) and u_item.strip():
+                                    redirect_host = _redirect_display_host(u_item.strip()).strip().lower()
+                                    if redirect_host:
+                                        break
+                    except Exception:
+                        pass
             if family_id:
                 principal_id = f"oauth:{family_id}"
                 raw_alias = str(row["grant_alias"] or "").strip()
@@ -1452,6 +1472,7 @@ class OAuthStore:
                 "client_id": client_id,
                 "alias": alias,
                 "client_name": client_name,
+                "redirect_host": redirect_host,
                 "auth_kind": "oauth",
                 "resource": str(row["resource"] or ""),
                 "max_profile": normalize_grant_profile(row["max_profile"], default="readonly", strict=False),
@@ -1826,6 +1847,23 @@ def _no_store_json(
     return JSONResponse(payload, status_code=status_code, headers=h)
 
 
+def _is_loopback_host_header(host_val: str) -> bool:
+    raw = (host_val or "").strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("["):
+        end = raw.find("]")
+        host_only = raw[1:end] if end != -1 else raw
+    else:
+        host_only = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    if host_only in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host_only).is_loopback
+    except ValueError:
+        return False
+
+
 def _resolve_public_base_url(
     request: Request,
     *,
@@ -1833,15 +1871,33 @@ def _resolve_public_base_url(
     bind_port: int,
     trusted_proxy_hops: int,
 ) -> str:
+    # 1. Explicit configured public origin always wins over reverse-proxy headers
+    #    so misconfigured/minimal local or remote proxies cannot override OAuth issuer/resource.
+    raw_cfg_url = str(public_url or "").strip().rstrip("/")
+    if raw_cfg_url:
+        try:
+            norm_cfg = cfg.normalize_public_url(raw_cfg_url)
+            if norm_cfg:
+                return norm_cfg
+        except ValueError:
+            if raw_cfg_url.startswith(("https://", "http://")) and "YOUR-HOST" not in raw_cfg_url and "YOUR-TAILNET" not in raw_cfg_url:
+                return raw_cfg_url
+
+    # 2. Only when no explicit public_url is configured, accept non-loopback forwarded headers
+    #    from a trusted loopback reverse proxy.
     peer = request.client.host if request.client else ""
     if trusted_proxy_hops > 0 and peer in ("127.0.0.1", "::1"):
         xf_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
         xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        if xf_proto in ("https", "http") and xf_host and _SAFE_HOST_RE.match(xf_host):
+        if (
+            xf_proto in ("https", "http")
+            and xf_host
+            and _SAFE_HOST_RE.match(xf_host)
+            and not _is_loopback_host_header(xf_host)
+        ):
             return f"{xf_proto}://{xf_host}"
-    cfg_url = str(public_url or "").strip().rstrip("/")
-    if cfg_url.startswith(("https://", "http://")) and "YOUR-HOST" not in cfg_url:
-        return cfg_url
+
+    # 3. Direct request fallback.
     host = (request.headers.get("host") or f"127.0.0.1:{bind_port}").strip()
     if not _SAFE_HOST_RE.match(host):
         host = f"127.0.0.1:{bind_port}"

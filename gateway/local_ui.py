@@ -50,11 +50,11 @@ except Exception:
         from . import config as _cfg  # type: ignore[no-redef]
         from .oauth_i18n import render_hub_oauth_callback_html  # type: ignore[no-redef]
     except Exception:
-        _PKG_VERSION = "0.11.2"
+        _PKG_VERSION = "0.11.3"
         _cfg = None  # type: ignore[assignment]
         render_hub_oauth_callback_html = None  # type: ignore[assignment]
 
-UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.2")
+UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.11.3")
 
 _PROXY_HEADERS = (
     "x-forwarded-for",
@@ -69,6 +69,11 @@ _PROXY_HEADERS = (
     "x-real-ip",
     "true-client-ip",
     "cdn-loop",
+    "x-nginx-proxy",
+    "x-original-forwarded-for",
+    "fly-client-ip",
+    "fastly-client-ip",
+    "x-envoy-external-address",
 )
 _PROXY_HEADER_SET = frozenset(_PROXY_HEADERS)
 _PROXY_HEADER_PREFIXES = ("x-forwarded-", "cf-", "tailscale-")

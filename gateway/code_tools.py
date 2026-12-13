@@ -130,15 +130,17 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
     total_lines = len(lines)
     symbols: list[dict[str, Any]] = []
     parser = "regex"
+    cap_syms = max(1, int(max_symbols))
+    probe_cap = cap_syms + 1
 
     if ext in (".py", ".pyi"):
-        ast_syms = _outline_python_ast(text, max_symbols)
+        ast_syms = _outline_python_ast(text, probe_cap)
         if ast_syms is not None:
             symbols = ast_syms
             parser = "python_ast"
         else:
             for idx, ln in enumerate(lines, 1):
-                if len(symbols) >= max_symbols:
+                if len(symbols) >= probe_cap:
                     break
                 for kind, pat in _PY_FALLBACK_PATTERNS:
                     m = pat.match(ln)
@@ -157,7 +159,7 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
         parser = "markdown"
         in_fence = False
         for idx, ln in enumerate(lines, 1):
-            if len(symbols) >= max_symbols:
+            if len(symbols) >= probe_cap:
                 break
             st = ln.lstrip()
             if st.startswith(("```", "~~~")):
@@ -178,7 +180,7 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
     elif ext == ".json":
         parser = "json_keys"
         for idx, ln in enumerate(lines, 1):
-            if len(symbols) >= max_symbols:
+            if len(symbols) >= probe_cap:
                 break
             m = re.match(r'^\s{1,2}"([^"]{1,80})"\s*:', ln)
             if m:
@@ -186,7 +188,7 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
     elif ext in (".yml", ".yaml"):
         parser = "yaml_keys"
         for idx, ln in enumerate(lines, 1):
-            if len(symbols) >= max_symbols:
+            if len(symbols) >= probe_cap:
                 break
             m = re.match(r"^([A-Za-z0-9_.-]{1,80})\s*:", ln)
             if m and not ln.startswith("#"):
@@ -207,7 +209,7 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
 
         skip_names = {"if", "for", "while", "switch", "catch", "return", "else", "sizeof"}
         for idx, ln in enumerate(lines, 1):
-            if len(symbols) >= max_symbols:
+            if len(symbols) >= probe_cap:
                 break
             if not ln.strip() or ln.lstrip().startswith(("//", "/*", "*", "#")):
                 continue
@@ -226,11 +228,14 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
                         )
                     break
 
+    truncated = len(symbols) > cap_syms
+    if truncated:
+        symbols = symbols[:cap_syms]
     return {
         "parser": parser,
         "total_lines": total_lines,
         "count": len(symbols),
-        "truncated": len(symbols) >= max_symbols,
+        "truncated": truncated,
         "symbols": symbols,
     }
 
@@ -499,7 +504,7 @@ def glob_workspace_files(
 
     stack: list[Path] = [base_dir]
     while stack:
-        if len(matches) >= max_results or scanned >= max_scanned or time.monotonic() >= deadline:
+        if truncated or scanned >= max_scanned or time.monotonic() >= deadline:
             truncated = True
             break
         cur = stack.pop()
@@ -509,7 +514,7 @@ def glob_workspace_files(
             continue
         subdirs: list[Path] = []
         for child in children:
-            if len(matches) >= max_results or scanned >= max_scanned or time.monotonic() >= deadline:
+            if scanned >= max_scanned or time.monotonic() >= deadline:
                 truncated = True
                 break
             scanned += 1
@@ -534,7 +539,12 @@ def glob_workspace_files(
                 except OSError:
                     continue
                 if _matches(child.name, c_rel_base, c_rel_root):
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
                     matches.append(_fmt(c_rel_root))
+        if truncated:
+            break
         for sd in reversed(subdirs):
             stack.append(sd)
 

@@ -107,6 +107,7 @@ class MCPServerRuntime:
         self._write_sems: collections.OrderedDict[tuple[str, str], tuple[int, asyncio.Semaphore, Any]] = collections.OrderedDict()
         self._session_clients_lock = threading.Lock()
         self._session_clients: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
+        self._session_client_info: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
         self._unauth_audit_lock = threading.Lock()
         self._unauth_audit_last: dict[str, float] = {}
         self._unauth_delete_rate_lock = threading.Lock()
@@ -178,6 +179,9 @@ class MCPServerRuntime:
                 stale = [k for k in self._session_clients if k[0] == p_key]
                 for k in stale:
                     self._session_clients.pop(k, None)
+                stale_info = [k for k in self._session_client_info if k[0] == p_key]
+                for k in stale_info:
+                    self._session_client_info.pop(k, None)
             self._prune_write_sems_by_prefix(f"{p_key}:")
             return
         self.notify_hub.close_all()
@@ -185,6 +189,7 @@ class MCPServerRuntime:
             self._issued_sessions.clear()
         with self._session_clients_lock:
             self._session_clients.clear()
+            self._session_client_info.clear()
         with self._write_sems_lock:
             self._write_sems.clear()
 
@@ -237,8 +242,14 @@ class MCPServerRuntime:
             cname = self._session_clients.get(key)
             if cname:
                 self._session_clients.move_to_end(key)
-        if cname and hasattr(request, "state"):
-            request.state.mcp_session_client_name = cname
+            cinfo_name = self._session_client_info.get(key)
+            if cinfo_name:
+                self._session_client_info.move_to_end(key)
+        if hasattr(request, "state"):
+            if cname:
+                request.state.mcp_session_client_name = cname
+            if cinfo_name:
+                request.state.mcp_session_client_info_name = cinfo_name
 
     def remember_session_client_name(self, request: Request, session_id: str, params: dict[str, Any]) -> None:
         if not session_id or not _SAFE_SESSION_ID_RE.match(session_id):
@@ -246,18 +257,29 @@ class MCPServerRuntime:
         cinfo = params.get("clientInfo")
         if not isinstance(cinfo, dict):
             return
-        raw_cname = str(cinfo.get("name") or "").strip()
-        if not raw_cname or not _SAFE_CLIENT_HDR_RE.match(raw_cname) or raw_cname.lower() in RESERVED_ALIASES:
+        cleaned = " ".join(str(cinfo.get("name") or "").split())
+        raw_cname = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127).strip()[:120]
+        if not raw_cname:
             return
         pk = self._session_client_principal_key(request)
         if not pk:
             return
         key = (pk, session_id)
+        safe_author = bool(_SAFE_CLIENT_HDR_RE.match(raw_cname) and raw_cname.lower() not in RESERVED_ALIASES)
         with self._session_clients_lock:
-            self._session_clients[key] = raw_cname
-            self._session_clients.move_to_end(key)
-            while len(self._session_clients) > MAX_SESSION_CLIENT_NAMES:
-                self._session_clients.popitem(last=False)
+            self._session_client_info[key] = raw_cname
+            self._session_client_info.move_to_end(key)
+            while len(self._session_client_info) > MAX_SESSION_CLIENT_NAMES:
+                self._session_client_info.popitem(last=False)
+            if safe_author:
+                self._session_clients[key] = raw_cname
+                self._session_clients.move_to_end(key)
+                while len(self._session_clients) > MAX_SESSION_CLIENT_NAMES:
+                    self._session_clients.popitem(last=False)
+        if hasattr(request, "state"):
+            request.state.mcp_session_client_info_name = raw_cname
+            if safe_author:
+                request.state.mcp_session_client_name = raw_cname
 
     def forget_session_client_name(self, request: Request, session_id: str) -> None:
         if not session_id:
@@ -267,6 +289,7 @@ class MCPServerRuntime:
             return
         with self._session_clients_lock:
             self._session_clients.pop((pk, session_id), None)
+            self._session_client_info.pop((pk, session_id), None)
         self._prune_idle_write_sems_by_sid(session_id)
 
     def forget_session_by_id(self, session_id: str) -> None:
@@ -276,6 +299,9 @@ class MCPServerRuntime:
             stale_keys = [k for k in self._session_clients if k[1] == session_id]
             for k in stale_keys:
                 self._session_clients.pop(k, None)
+            stale_info_keys = [k for k in self._session_client_info if k[1] == session_id]
+            for k in stale_info_keys:
+                self._session_client_info.pop(k, None)
         self._prune_idle_write_sems_by_sid(session_id)
 
     async def run_in_fast_executor(self, fn: Callable[..., Any], *args: Any) -> Any:

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import threading
 from typing import Any
+from urllib.parse import urlparse
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
@@ -605,6 +606,99 @@ def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: P
     (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
     """
     return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
+
+
+_PUBLIC_URL_PLACEHOLDER_HOSTS = ("your-host", "your-tailnet")
+
+
+def normalize_public_url(raw: str | None) -> str:
+    """Validate and canonicalize an origin-only public URL (`https://host[:port]`).
+
+    Returns `""` for empty input (clearing any configured public URL).
+    Rejects control characters, userinfo, subpaths (including trailing `/mcp`),
+    queries, fragments, and template placeholder hostnames because OAuth 2.1
+    `/.well-known/*` discovery requires a root origin.
+    """
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        raise ValueError("public_url must not contain control characters")
+    parsed = urlparse(s)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        raise ValueError("public_url must start with https:// or http://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("public_url must not contain userinfo credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("public_url must be an origin without query string or fragment")
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or any(ch.isspace() for ch in hostname):
+        raise ValueError("public_url must include a valid hostname")
+    if any(ph in hostname for ph in _PUBLIC_URL_PLACEHOLDER_HOSTS):
+        raise ValueError(f"public_url contains an unconfigured placeholder host: {hostname}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in public_url: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range in public_url: {port}")
+
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    origin = f"{scheme}://{host_fmt}" if (port is None or port == default_port) else f"{scheme}://{host_fmt}:{port}"
+
+    path = (parsed.path or "").strip()
+    if path and path != "/":
+        trimmed = path.rstrip("/")
+        if trimmed.lower() in ("/mcp", "/mcp/ro"):
+            raise ValueError(f"Enter origin only without '{trimmed}', e.g. '{origin}'")
+        raise ValueError(
+            "public_url must be a root origin without a subpath "
+            f"(OAuth 2.1 /.well-known requires a dedicated subdomain/origin, e.g. '{origin}')"
+        )
+    return origin
+
+
+def is_ephemeral_public_url(url: str | None) -> bool:
+    """Return True for ephemeral Quick Tunnel URLs (`*.trycloudflare.com`)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    host = (urlparse(raw).hostname or "").strip().lower()
+    return host == "trycloudflare.com" or host.endswith(".trycloudflare.com")
+
+
+def is_tailscale_public_url(url: str | None) -> bool:
+    """Return True for Tailscale Funnel/Serve DNS URLs (`*.ts.net`)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    host = (urlparse(raw).hostname or "").strip().lower()
+    return host.endswith(".ts.net")
+
+
+def is_custom_public_url(url: str | None) -> bool:
+    """Return True when `url` is a valid non-loopback, non-ephemeral, non-Tailscale custom origin."""
+    try:
+        norm = normalize_public_url(url)
+    except ValueError:
+        return False
+    if not norm:
+        return False
+    if is_ephemeral_public_url(norm) or is_tailscale_public_url(norm):
+        return False
+    host = (urlparse(norm).hostname or "").strip().lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 def is_broad_root_dir(path: Path) -> bool:

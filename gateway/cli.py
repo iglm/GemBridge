@@ -178,9 +178,13 @@ def _fetch_local_overview(port: int) -> dict | None:
     return None
 
 
-def _resolve_tunnel_mode(requested: str) -> str:
+def _resolve_tunnel_mode(requested: str, *, configured_public_url: str = "") -> str:
     if requested != "auto":
         return requested
+    # Respect a configured custom public origin (BYO reverse proxy: Nginx/Caddy/frp)
+    # instead of hijacking or overwriting it with Tailscale Funnel / cloudflared.
+    if cfg.is_custom_public_url(configured_public_url):
+        return "none"
     if _is_tailscale_funnel_available():
         return "funnel"
     if shutil.which("cloudflared"):
@@ -539,6 +543,22 @@ def _run_up(args: argparse.Namespace) -> int:
         sys.stderr.write("[ERROR] Conflicting flags: --ui-cidrs cannot be combined with --no-ui-lan.\n")
         return 2
 
+    raw_public_url_arg = getattr(args, "public_url", None)
+    has_public_url_arg = raw_public_url_arg is not None and str(raw_public_url_arg).strip() != ""
+    validated_public_url = ""
+    if has_public_url_arg:
+        try:
+            validated_public_url = cfg.normalize_public_url(str(raw_public_url_arg))
+        except ValueError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
+        if args.tunnel in ("quick", "funnel"):
+            sys.stderr.write(
+                f"[ERROR] Conflicting flags: --public-url cannot be combined with --tunnel {args.tunnel}.\n"
+                "        Omit --tunnel (defaults to auto -> none for custom domains) or pass --tunnel none.\n"
+            )
+            return 2
+
     env_file = home_dir / "gateway.env"
     req_profile = _resolve_requested_profile(args)
 
@@ -651,18 +671,32 @@ def _run_up(args: argparse.Namespace) -> int:
                     if ov and ov.get("ok") and not ov.get("setup_required"):
                         tunnel_started = True
                         post_env = cfg.parse_env_file(env_file) if env_file.is_file() else {}
+                        if validated_public_url:
+                            cfg.upsert_env_values(env_file, {"TASK_GATEWAY_PUBLIC_URL": validated_public_url})
+                            post_env = cfg.parse_env_file(env_file)
                         setup_tok = post_env.get("TASK_GATEWAY_TOKEN", "").strip()
-                        t_mode = _resolve_tunnel_mode(args.tunnel)
+                        cfg_pub_raw = validated_public_url or post_env.get("TASK_GATEWAY_PUBLIC_URL", "").strip()
+                        try:
+                            cfg_pub = cfg.normalize_public_url(cfg_pub_raw)
+                        except ValueError:
+                            cfg_pub = ""
+                        t_mode = _resolve_tunnel_mode(args.tunnel, configured_public_url=cfg_pub)
                         pub_url, cf_proc = _start_tunnel(t_mode, port)
                         if cf_proc is not None:
                             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
                         _sync_tunnel_after_start(port, setup_tok, env_file, post_env, t_mode, pub_url)
+                        if not pub_url and cfg_pub and not _is_ephemeral_url(cfg_pub):
+                            if validated_public_url:
+                                _sync_runtime_public_url(port, setup_tok, cfg_pub, persist=True)
+                            pub_url = cfg_pub
                         mcp_ep = f"{pub_url}/mcp" if pub_url else f"http://127.0.0.1:{port}/mcp"
                         print("")
                         print("=" * 64)
                         print(f"  GemBridge v{_PKG_VERSION} is LIVE")
                         print("-" * 64)
                         print(f"  MCP Endpoint   : {mcp_ep}")
+                        if cfg.is_custom_public_url(pub_url):
+                            print(f"  Public Origin  : {pub_url} (custom reverse proxy; verify with 'gembridge doctor --live')")
                         print(f"  Local Console  : http://127.0.0.1:{port}/ui")
                         print(f"  Workspace      : {ov.get('workspace_root', '-')}")
                         print(f"  Mode           : {str(ov.get('security_profile', 'power')).upper()} ({ov.get('mcp_tools_count', 20)} MCP tools)")
@@ -779,6 +813,8 @@ def _run_up(args: argparse.Namespace) -> int:
         updates["TASK_GATEWAY_BIND_HOST"] = validated_host_arg
     if validated_cidrs_str:
         updates["TASK_GATEWAY_UI_ALLOWED_CIDRS"] = validated_cidrs_str
+    if validated_public_url:
+        updates["TASK_GATEWAY_PUBLIC_URL"] = validated_public_url
     if updates:
         cfg.upsert_env_values(env_file, updates)
         env_map = cfg.parse_env_file(env_file)
@@ -819,8 +855,13 @@ def _run_up(args: argparse.Namespace) -> int:
         sys.stderr.write(f"[ERROR] Port {port} on {probe_host} is already in use by another process. Try --port {port + 1}.\n")
         return 2
 
-    # Resolve tunnel mode: prefer stable Tailscale Funnel over ephemeral cloudflared when Funnel is available
-    tunnel_mode = _resolve_tunnel_mode(args.tunnel)
+    # Resolve tunnel mode: respect custom reverse-proxy public URL, otherwise prefer Funnel > cloudflared
+    raw_cfg_pub = validated_public_url or os.environ.get("TASK_GATEWAY_PUBLIC_URL", env_map.get("TASK_GATEWAY_PUBLIC_URL", "")).strip()
+    try:
+        configured_public_url = cfg.normalize_public_url(raw_cfg_pub)
+    except ValueError:
+        configured_public_url = ""
+    tunnel_mode = _resolve_tunnel_mode(args.tunnel, configured_public_url=configured_public_url)
     if probe_host != "127.0.0.1" and tunnel_mode in ("funnel", "quick"):
         print(
             f"[WARN] Binding to specific interface {eff_bind_host} disables 127.0.0.1:{port}, which "
@@ -831,6 +872,8 @@ def _run_up(args: argparse.Namespace) -> int:
     sub_env["LAGK_HOME"] = str(home_dir)
     sub_env["LAGK_ENV_FILE"] = str(env_file)
     sub_env["TASK_GATEWAY_PORT"] = str(port)
+    if validated_public_url:
+        sub_env["TASK_GATEWAY_PUBLIC_URL"] = validated_public_url
     if req_ui_lan is not None:
         sub_env["TASK_GATEWAY_UI_ALLOW_LAN"] = "1" if req_ui_lan else "0"
     if validated_host_arg:
@@ -921,11 +964,16 @@ def _run_up(args: argparse.Namespace) -> int:
             else (f"POWER MODE ({tools_cnt} MCP tools)" if allow_shell_eff else f"STANDARD SAFE ({tools_cnt} MCP tools)")
         )
 
-        mcp_endpoint = f"{public_url}/mcp" if public_url else f"http://127.0.0.1:{port}/mcp"
+        effective_public_url = public_url
+        if not effective_public_url and configured_public_url and not _is_ephemeral_url(configured_public_url):
+            effective_public_url = configured_public_url
+        mcp_endpoint = f"{effective_public_url}/mcp" if effective_public_url else f"http://127.0.0.1:{port}/mcp"
         print("=" * 64)
         print(f"  GemBridge v{_PKG_VERSION} is LIVE")
         print("-" * 64)
         print(f"  MCP Endpoint   : {mcp_endpoint}")
+        if cfg.is_custom_public_url(effective_public_url):
+            print(f"  Public Origin  : {effective_public_url} (custom reverse proxy; verify with 'gembridge doctor --live')")
         if eff_ui_lan:
             if probe_host == "127.0.0.1":
                 print(f"  Local Console  : http://127.0.0.1:{port}/ui (zero-login loopback)")
@@ -944,7 +992,7 @@ def _run_up(args: argparse.Namespace) -> int:
         print(f"  Mode           : {mode_label}")
         print(f"  Token          : hidden in {env_file} (use 'gembridge pair', /ui, --copy-token, or 'gembridge token')")
         print("=" * 64)
-        if args.tunnel == "auto" and tunnel_mode == "none" and not public_url:
+        if args.tunnel == "auto" and tunnel_mode == "none" and not effective_public_url:
             _print_no_tunnel_hint()
         if args.exit_after_ready:
             return 0
@@ -1052,7 +1100,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow token-authenticated /ui access from private LAN/Tailscale CIDRs (default: off)",
     )
     p_up.add_argument("--ui-cidrs", default="", help="Comma-separated private LAN/Tailscale CIDRs allowed for /ui (used with --ui-lan)")
-    p_up.add_argument("--tunnel", choices=("auto", "quick", "funnel", "none"), default="auto", help="HTTPS tunnel mode (auto prefers Tailscale Funnel > cloudflared)")
+    p_up.add_argument("--tunnel", choices=("auto", "quick", "funnel", "none"), default="auto", help="HTTPS tunnel mode (auto respects custom --public-url, else prefers Tailscale Funnel > cloudflared)")
+    p_up.add_argument("--public-url", default="", help="Custom public origin behind your own reverse proxy, e.g. https://mcp.example.com (implies --tunnel none)")
     p_up.add_argument("--setup", action="store_true", help="Open loopback-only First-Run Setup Wizard at /ui (disables public tunnels)")
     p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default)")
     p_up.add_argument("--standard", "--strict", dest="standard", action="store_true", help="Run in Standard mode (allowlisted runners only, no arbitrary shell)")

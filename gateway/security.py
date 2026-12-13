@@ -68,6 +68,8 @@ class CallerIdentity:
     trust: str = "agent"  # "human" | "agent"
     max_profile: str = "inherit"
     resource: str = ""
+    client_name: str = ""
+    redirect_host: str = ""
 
 
 LOCAL_HUMAN_IDENTITY = CallerIdentity(
@@ -651,6 +653,8 @@ def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
         author = f"oauth-{suffix}"
     max_profile = normalize_grant_profile(info.get("max_profile"), default="inherit", strict=False)
     resource = str(info.get("resource") or "").strip()
+    client_name = str(info.get("client_name") or "").strip()
+    redirect_host = str(info.get("redirect_host") or "").strip().lower()
     return CallerIdentity(
         auth_kind="oauth",
         principal_id=principal_id,
@@ -660,6 +664,8 @@ def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
         trust="agent",
         max_profile=max_profile,
         resource=resource,
+        client_name=client_name,
+        redirect_host=redirect_host,
     )
 
 

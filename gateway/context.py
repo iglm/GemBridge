@@ -1524,7 +1524,11 @@ def init_context(
         forbidden_dirs=(resolved_home,),
         allow_broad_roots=init_allow_broad_roots,
     )
-    init_public_url = get_setting("TASK_GATEWAY_PUBLIC_URL", "").strip()
+    raw_init_public_url = get_setting("TASK_GATEWAY_PUBLIC_URL", "").strip()
+    try:
+        init_public_url = cfg.normalize_public_url(raw_init_public_url)
+    except ValueError:
+        init_public_url = ""
     env_passthrough_keys = exec_policy.parse_env_passthrough_raw(
         get_setting("TASK_GATEWAY_ENV_PASSTHROUGH", "")
     )

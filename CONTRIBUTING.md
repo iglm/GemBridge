@@ -23,6 +23,7 @@ Edit canonical submodules rather than backward-compatible facades:
 | `gateway/rest_routes.py`, `gateway/mcp_server.py`, `gateway/mcp_hub.py` | **Thin compatibility facades only** — do not add new handler logic or new symbols here |
 | `gateway/task_gateway.py` | ASGI `create_app(...)`, runtime config, and server startup |
 | `gateway/security.py`, `exec_policy.py`, `file_ops.py` | Auth, path/secret guards, allowlisted command policy, atomic file ops, and checkpoints |
+| `gateway/project_identity.py` | Stateless project-root/scope resolution and metadata-only `entry_docs` discovery |
 | `gateway/oauth_server.py`, `gateway/oauth_i18n.py`, `gateway/local_ui.py` | OAuth 2.1 PKCE/DCR, localized OAuth consent/callback pages, and loopback/opt-in LAN `/ui` console (`gateway/ui_assets/`, `gateway/ui_assets/locales/*.json`) |
 | `gateway/collab_store.py`, `memory_store.py`, `jobs_store.py` | SQLite WAL collaboration board, external memory, and async job persistence |
 

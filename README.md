@@ -49,7 +49,7 @@ It requires no custom domain, runs with two Python dependencies (`starlette`, `u
 
 ## Quickstart
 
-Requires Python 3.11+ and an HTTPS tunnel when connecting cloud clients ([Tailscale Funnel](https://tailscale.com/) for a permanent `*.ts.net` URL, or [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for an instant no-account `*.trycloudflare.com` URL; for private tailnet-only access without public internet exposure, see [`docs/tailscale-only.md`](https://github.com/iglm/GemBridge/blob/main/docs/tailscale-only.md)). `git` and `ripgrep` (`rg`) are optional; text search falls back to Python when `rg` is not installed.
+Requires Python 3.11+ and an HTTPS endpoint when connecting cloud clients ([Tailscale Funnel](https://tailscale.com/) for a permanent `*.ts.net` URL, [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for an instant no-account `*.trycloudflare.com` URL, or your own domain behind Nginx / Caddy / frp via `--public-url` (see [`docs/custom-reverse-proxy.md`](https://github.com/iglm/GemBridge/blob/main/docs/custom-reverse-proxy.md)); for private tailnet-only access without public internet exposure, see [`docs/tailscale-only.md`](https://github.com/iglm/GemBridge/blob/main/docs/tailscale-only.md)). `git` and `ripgrep` (`rg`) are optional; text search falls back to Python when `rg` is not installed.
 
 ### Run directly
 
@@ -80,7 +80,7 @@ Run `gembridge --version` (`-V`) to inspect the installed version, or use any of
 
 | Command | Purpose |
 | :--- | :--- |
-| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--port`, `--tunnel`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--open`) |
+| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--port`, `--tunnel`, `--public-url`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--open`) |
 | `gembridge stop` | Stop a running GemBridge process tree cleanly |
 | `gembridge restart` | Restart the managed GemBridge gateway |
 | `gembridge status` | Check supervisor PID, local `/health` status, and recent stderr logs |

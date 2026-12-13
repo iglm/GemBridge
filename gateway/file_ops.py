@@ -51,8 +51,10 @@ from .exec_policy import (
     _is_inside_workspace_git_repo,
     _run_sync_proc,
     _safe_subprocess_env,
+    build_readonly_git_prefix,
 )
 from .jobs_store import _db_exec
+from .project_identity import ENTRY_DOC_ORDER
 from .security import (
     ALWAYS_WRITE_PROTECTED_ROOT_FILES,
     SUBDIR_GOVERNANCE_NAMES,
@@ -131,6 +133,64 @@ def _resolve_and_format_rg_path(
     return ans
 
 
+def _parse_rg_content_line(
+    ctx: GatewayContext,
+    line: str,
+    base_root: Path,
+    root_prefix: str,
+    *,
+    context_lines: int = 0,
+    path_cache: dict[str, str | None] | None = None,
+    file_exists_cache: dict[str, bool] | None = None,
+) -> tuple[str, str, int, str] | None:
+    """Parse one `rg` content-mode line into `(kind, disp_path, lineno, normalized_line)`."""
+    if line == "--":
+        return ("sep", "", 0, "--")
+
+    def _is_real_file(raw_cand: str) -> bool:
+        if file_exists_cache is not None and raw_cand in file_exists_cache:
+            return file_exists_cache[raw_cand]
+        try:
+            p_obj = Path(raw_cand)
+            full_p = p_obj if p_obj.is_absolute() else (base_root / p_obj)
+            ok_f = full_p.is_file()
+        except (OSError, ValueError):
+            ok_f = False
+        if file_exists_cache is not None:
+            file_exists_cache[raw_cand] = ok_f
+        return ok_f
+
+    m = re.match(r"^([A-Za-z]:[^:\r\n]+|[^:\r\n]+):(\d+):(.*)$", line)
+    if m:
+        raw_cand = m.group(1)
+        if context_lines <= 0 or _is_real_file(raw_cand):
+            disp = _resolve_and_format_rg_path(ctx, raw_cand, base_root, root_prefix, path_cache)
+            if disp:
+                return ("match", disp, int(m.group(2)), f"{disp}:{m.group(2)}:{ctx.redact(m.group(3))}")
+            # Real file (or non-context line) was rejected by sensitivity/jail filter: never fall through!
+            return None
+
+    if context_lines > 0:
+        # Context lines use `<path>-<lineno>-<text>`. Scan longest candidate first so a shorter
+        # sibling file (e.g. `foo`) never shadows a longer sensitive/hyphenated path (`foo-1-secret.log`).
+        for cm in reversed(list(re.finditer(r"-(\d+)-", line))):
+            cand_p = line[: cm.start()]
+            if not cand_p:
+                continue
+            if _is_real_file(cand_p):
+                disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
+                if not disp:
+                    return None
+                return ("context", disp, int(cm.group(1)), f"{disp}-{cm.group(1)}-{ctx.redact(line[cm.end():])}")
+        # Fallback if file vanished mid-scan (only when prefix has no whitespace/quotes/match-colon spoofing a code line)
+        cm_first = re.match(r"^([^\s\"']+?)-(\d+)-(.*)$", line)
+        if cm_first and not re.search(r":\d+:", cm_first.group(1)):
+            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix, path_cache)
+            if disp:
+                return ("context", disp, int(cm_first.group(2)), f"{disp}-{cm_first.group(2)}-{ctx.redact(cm_first.group(3))}")
+    return None
+
+
 def _normalize_rg_output_line(
     ctx: GatewayContext,
     line: str,
@@ -153,34 +213,15 @@ def _normalize_rg_output_line(
         disp = _resolve_and_format_rg_path(ctx, m.group(1), base_root, root_prefix, path_cache)
         return f"{ctx.redact(disp)}:{m.group(2)}" if disp else None
 
-    if line == "--":
-        return "--"
-
-    m = re.match(r"^([A-Za-z]:[^:\r\n]+|[^:\r\n]+):(\d+):(.*)$", line)
-    if m:
-        disp = _resolve_and_format_rg_path(ctx, m.group(1), base_root, root_prefix, path_cache)
-        if not disp:
-            return None
-        return f"{disp}:{m.group(2)}:{ctx.redact(m.group(3))}"
-
-    if context_lines > 0:
-        # Context lines use `<path>-<lineno>-<text>`. Scan candidates to support hyphens in filenames/dirs.
-        for cm in re.finditer(r"-(\d+)-", line):
-            cand_p = line[: cm.start()]
-            if not cand_p:
-                continue
-            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
-            if disp:
-                cand_full = Path(cand_p) if Path(cand_p).is_absolute() else (base_root / cand_p)
-                if cand_full.is_file():
-                    return f"{disp}-{cm.group(1)}-{ctx.redact(line[cm.end():])}"
-        # Fallback if file vanished mid-scan
-        cm_first = re.match(r"^(.+?)-(\d+)-(.*)$", line)
-        if cm_first:
-            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix, path_cache)
-            if disp:
-                return f"{disp}-{cm_first.group(2)}-{ctx.redact(cm_first.group(3))}"
-    return None
+    parsed = _parse_rg_content_line(
+        ctx,
+        line,
+        base_root,
+        root_prefix,
+        context_lines=context_lines,
+        path_cache=path_cache,
+    )
+    return parsed[3] if parsed is not None else None
 
 
 def _expand_simple_braces(glob_pat: str) -> list[str]:
@@ -237,7 +278,7 @@ def _python_search_files(
     output_mode: str = "content",
     context_lines: int = 0,
     case_sensitive: bool = True,
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], bool, bool]:
     """Built-in pure-Python fallback for POST /v1/files/search when ripgrep (rg) is unavailable."""
     eff_root = base_root if base_root is not None else ctx.get_workspace_root()
     base_root = eff_root
@@ -251,7 +292,9 @@ def _python_search_files(
     deadline = time.monotonic() + MAX_PY_SEARCH_TIMEOUT_S
     matches: list[str] = []
     scanned_files = 0
-    truncated = False
+    per_file_truncated = False
+    global_truncated = False
+    timed_out = False
 
     def _fmt_rel(rel_posix: str) -> str:
         return f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
@@ -265,9 +308,12 @@ def _python_search_files(
         )
 
     def _scan_one_file(file_path: Path, rel_from_target: str, rel_posix: str) -> None:
-        nonlocal scanned_files, truncated
-        if len(matches) >= max_results or time.monotonic() >= deadline:
-            truncated = True
+        nonlocal scanned_files, per_file_truncated, global_truncated, timed_out
+        if global_truncated or timed_out:
+            return
+        if time.monotonic() >= deadline:
+            timed_out = True
+            global_truncated = True
             return
         if _is_link_or_junction(file_path):
             return
@@ -278,6 +324,9 @@ def _python_search_files(
         if st.st_nlink > 1 or st.st_size > MAX_PY_SEARCH_FILE_BYTES:
             return
         if glob_pat and not _matches_search_glob(file_path.name, rel_from_target, rel_posix, glob_pat):
+            return
+        if scanned_files >= MAX_PY_SEARCH_FILES:
+            global_truncated = True
             return
 
         scanned_files += 1
@@ -295,7 +344,8 @@ def _python_search_files(
                     hit_indices: list[int] = []
                     for lineno, raw_ln in enumerate(fh, 1):
                         if (lineno & 255) == 0 and time.monotonic() >= deadline:
-                            truncated = True
+                            timed_out = True
+                            global_truncated = True
                             return
                         ln = _decode_bytes(raw_ln).rstrip("\r\n")
                         has_begin = ("-----BEGIN " in ln) and bool(cfg.PEM_BEGIN_RE.search(ln))
@@ -309,10 +359,11 @@ def _python_search_files(
                                 in_pem = False
                             continue
                         if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
+                            if file_hits >= 20:
+                                per_file_truncated = True
+                                break
                             hit_indices.append(len(all_lines) - 1)
                             file_hits += 1
-                            if file_hits >= 20:
-                                break
                     if not hit_indices:
                         return
                     emitted: set[int] = set()
@@ -327,16 +378,17 @@ def _python_search_files(
                             lno, ltxt, lpem = all_lines[idx_i]
                             if lpem:
                                 continue
+                            if len(matches) >= max_results:
+                                global_truncated = True
+                                return
                             sep = ":" if idx_i in hit_set else "-"
                             matches.append(f"{disp_rel}{sep}{lno}{sep}{_fmt_snippet(ltxt)}")
-                            if len(matches) >= max_results:
-                                truncated = True
-                                return
                     return
 
                 for lineno, raw_ln in enumerate(fh, 1):
                     if (lineno & 255) == 0 and time.monotonic() >= deadline:
-                        truncated = True
+                        timed_out = True
+                        global_truncated = True
                         return
                     ln = _decode_bytes(raw_ln).rstrip("\r\n")
                     has_begin = ("-----BEGIN " in ln) and bool(cfg.PEM_BEGIN_RE.search(ln))
@@ -348,22 +400,28 @@ def _python_search_files(
                             in_pem = False
                         continue
                     if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
-                        file_hits += 1
                         if output_mode == "files_with_matches":
-                            matches.append(disp_rel)
                             if len(matches) >= max_results:
-                                truncated = True
+                                global_truncated = True
+                                return
+                            matches.append(disp_rel)
                             return
                         if output_mode == "content":
-                            matches.append(f"{disp_rel}:{lineno}:{_fmt_snippet(ln)}")
-                            if file_hits >= 20 or len(matches) >= max_results:
-                                if len(matches) >= max_results:
-                                    truncated = True
+                            if file_hits >= 20:
+                                per_file_truncated = True
                                 return
+                            if len(matches) >= max_results:
+                                global_truncated = True
+                                return
+                            file_hits += 1
+                            matches.append(f"{disp_rel}:{lineno}:{_fmt_snippet(ln)}")
+                        else:
+                            file_hits += 1
                 if output_mode == "count" and file_hits > 0:
-                    matches.append(f"{disp_rel}:{file_hits}")
                     if len(matches) >= max_results:
-                        truncated = True
+                        global_truncated = True
+                        return
+                    matches.append(f"{disp_rel}:{file_hits}")
         except OSError:
             return
 
@@ -371,12 +429,15 @@ def _python_search_files(
         rel_posix = resolved.relative_to(base_root).as_posix()
         if not _is_sensitive_path(ctx, resolved, rel_posix, base_root=base_root):
             _scan_one_file(resolved, resolved.name, rel_posix)
-        return matches, truncated
+        return matches, (global_truncated or per_file_truncated or timed_out), timed_out
 
     stack: list[Path] = [resolved]
     while stack:
-        if len(matches) >= max_results or scanned_files >= MAX_PY_SEARCH_FILES or time.monotonic() >= deadline:
-            truncated = True
+        if global_truncated or timed_out:
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            global_truncated = True
             break
         cur = stack.pop()
         try:
@@ -385,8 +446,11 @@ def _python_search_files(
             continue
         subdirs: list[Path] = []
         for child in children:
-            if len(matches) >= max_results or scanned_files >= MAX_PY_SEARCH_FILES or time.monotonic() >= deadline:
-                truncated = True
+            if global_truncated or timed_out:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                global_truncated = True
                 break
             if _is_link_or_junction(child):
                 continue
@@ -407,10 +471,12 @@ def _python_search_files(
                 except ValueError:
                     rel_from_target = c_rel
                 _scan_one_file(child, rel_from_target, c_rel)
+        if global_truncated or timed_out:
+            break
         for sd in reversed(subdirs):
             stack.append(sd)
 
-    return matches, truncated
+    return matches, (global_truncated or per_file_truncated or timed_out), timed_out
 
 
 async def _execute_single_search(
@@ -442,6 +508,7 @@ async def _execute_single_search(
     engine = "python"
     filtered: list[str] = []
     truncated = False
+    timed_out = False
     if rg_bin:
         cmd: list[str] = [rg_bin]
         if mode == "files_with_matches":
@@ -457,7 +524,7 @@ async def _execute_single_search(
                     "--max-columns=2048",
                     "--max-columns-preview",
                     "--max-count",
-                    "20",
+                    "21",
                 ]
             )
             if ctx_n > 0:
@@ -474,38 +541,114 @@ async def _execute_single_search(
         cmd.extend(["--", pattern, rel_target])
 
         try:
-            async with ctx.get_sync_semaphore():
-                rg_rc, out_b, err_b = await asyncio.to_thread(
-                    _run_sync_proc,
-                    cmd,
-                    base_root,
-                    _safe_subprocess_env(ctx),
-                    20,
-                    max_buf_bytes=ctx.max_sync_proc_buf_bytes,
-                )
-            if rg_rc == 2:
+            rg_timed_out = False
+            rg_buf_truncated = False
+            trunc_marker = b"\n... [output buffer truncated] ...\n"
+            try:
+                async with ctx.get_sync_semaphore():
+                    rg_rc, out_b, err_b = await asyncio.to_thread(
+                        _run_sync_proc,
+                        cmd,
+                        base_root,
+                        _safe_subprocess_env(ctx),
+                        20,
+                        max_buf_bytes=ctx.max_sync_proc_buf_bytes,
+                    )
+            except subprocess.TimeoutExpired as exc:
+                rg_timed_out = True
+                rg_rc = 0
+                err_b = b""
+                raw_partial = bytes(exc.output) if isinstance(exc.output, (bytes, bytearray)) else b""
+                if trunc_marker in raw_partial:
+                    rg_buf_truncated = True
+                    raw_partial = raw_partial.split(trunc_marker, 1)[0]
+                last_nl = raw_partial.rfind(b"\n")
+                out_b = raw_partial[:last_nl] if last_nl >= 0 else b""
+            else:
+                if trunc_marker in out_b:
+                    rg_buf_truncated = True
+                    head_b = out_b.split(trunc_marker, 1)[0]
+                    last_nl = head_b.rfind(b"\n")
+                    out_b = head_b[:last_nl] if last_nl >= 0 else b""
+
+            if rg_rc == 2 and not rg_timed_out:
                 err_msg = ctx.redact(_decode_bytes(err_b).strip())[:300]
                 raise ValueError(f"Invalid regex or ripgrep error: {err_msg or 'exit code 2'}")
             allowed_lines: list[str] = []
             rg_path_cache: dict[str, str | None] = {}
+            rg_file_cache: dict[str, bool] = {}
+            per_file_hits: dict[str, int] = {}
+            twentieth_lineno: dict[str, int] = {}
+            capped_trail_closed: set[str] = set()
+            per_file_truncated = False
+            pending_sep = False
+            active_file = ""
+
             for ln in _decode_bytes(out_b).splitlines():
                 if not ln.strip():
                     continue
-                norm = _normalize_rg_output_line(
-                    ctx,
-                    ln,
-                    base_root,
-                    root_prefix,
-                    output_mode=mode,
-                    context_lines=ctx_n,
-                    path_cache=rg_path_cache,
-                )
-                if norm is not None:
-                    allowed_lines.append(norm)
-                    if mode != "count" and len(allowed_lines) > cap:
+                if mode == "content":
+                    parsed = _parse_rg_content_line(
+                        ctx,
+                        ln,
+                        base_root,
+                        root_prefix,
+                        context_lines=ctx_n,
+                        path_cache=rg_path_cache,
+                        file_exists_cache=rg_file_cache,
+                    )
+                    if parsed is None:
+                        continue
+                    kind, disp_p, lno, norm_txt = parsed
+                    if kind == "sep":
+                        if active_file and per_file_hits.get(active_file, 0) >= 20:
+                            capped_trail_closed.add(active_file)
+                        if allowed_lines:
+                            pending_sep = True
+                        continue
+                    if active_file and disp_p != active_file and per_file_hits.get(active_file, 0) >= 20:
+                        capped_trail_closed.add(active_file)
+                    active_file = disp_p
+                    cur_hits = per_file_hits.get(disp_p, 0)
+                    if kind == "match":
+                        if cur_hits >= 20:
+                            per_file_truncated = True
+                            capped_trail_closed.add(disp_p)
+                            continue
+                        new_hits = cur_hits + 1
+                        per_file_hits[disp_p] = new_hits
+                        if new_hits == 20:
+                            twentieth_lineno[disp_p] = lno
+                    else:  # kind == "context"
+                        if cur_hits >= 20:
+                            if disp_p in capped_trail_closed or lno > twentieth_lineno.get(disp_p, 0) + ctx_n:
+                                capped_trail_closed.add(disp_p)
+                                continue
+                    if pending_sep and allowed_lines:
+                        allowed_lines.append("--")
+                    pending_sep = False
+                    allowed_lines.append(norm_txt)
+                    if len(allowed_lines) > cap:
                         break
-            truncated = len(allowed_lines) > cap
+                else:
+                    norm = _normalize_rg_output_line(
+                        ctx,
+                        ln,
+                        base_root,
+                        root_prefix,
+                        output_mode=mode,
+                        context_lines=ctx_n,
+                        path_cache=rg_path_cache,
+                    )
+                    if norm is not None:
+                        allowed_lines.append(norm)
+                        if mode != "count" and len(allowed_lines) > cap:
+                            break
+            timed_out = rg_timed_out
+            truncated = (len(allowed_lines) > cap) or per_file_truncated or rg_timed_out or rg_buf_truncated
             filtered = allowed_lines[:cap]
+            while filtered and filtered[-1] == "--":
+                filtered.pop()
             engine = "rg"
         except FileNotFoundError:
             if ctx.search_engine_pref == "rg":
@@ -514,7 +657,7 @@ async def _execute_single_search(
 
     if not rg_bin:
         async with ctx.get_sync_semaphore():
-            filtered, truncated = await asyncio.to_thread(
+            filtered, truncated, timed_out = await asyncio.to_thread(
                 _python_search_files,
                 ctx,
                 resolved,
@@ -529,7 +672,7 @@ async def _execute_single_search(
             )
         engine = "python"
 
-    return {
+    res_out: dict[str, Any] = {
         "ok": True,
         "path": rel,
         "engine": engine,
@@ -539,6 +682,14 @@ async def _execute_single_search(
         "truncated": truncated,
         "matches": filtered,
     }
+    if timed_out:
+        res_out["timed_out"] = True
+    if truncated or timed_out:
+        res_out["read_warning"] = (
+            f"Search results {'timed out' if timed_out else 'truncated'} at {len(filtered)} line(s); "
+            "narrow path/glob or refine pattern to avoid missing matches."
+        )
+    return res_out
 
 
 def list_workspace_tree_bfs(
@@ -547,10 +698,13 @@ def list_workspace_tree_bfs(
     base_root: Path,
     root_prefix: str,
     depth: int,
+    *,
+    entry_docs_out: list[str] | None = None,
 ) -> tuple[list[dict[str, str]], bool, bool]:
     """Bounded BFS directory listing for GET /v1/files/list."""
     entries: list[dict[str, str]] = []
     seen_entries: set[str] = set()
+    entry_doc_hits: list[tuple[int, int, str]] = []
     skip_dirs = {
         ".git",
         ".worktrees",
@@ -641,9 +795,19 @@ def list_workspace_tree_bfs(
                 continue
             seen_entries.add(key)
             entries.append({"path": disp, "type": "dir" if is_dir else "file"})
+            if not is_dir and entry_docs_out is not None and name_low in ENTRY_DOC_ORDER:
+                try:
+                    st_doc = os.stat(child, follow_symlinks=False)
+                    if stat.S_ISREG(st_doc.st_mode) and st_doc.st_nlink <= 1:
+                        entry_doc_hits.append((d, ENTRY_DOC_ORDER[name_low], disp))
+                except OSError:
+                    pass
             if is_dir and d < depth:
                 q.append((child, d + 1))
 
+    if entry_docs_out is not None and entry_doc_hits:
+        entry_doc_hits.sort(key=lambda item: (item[0], item[1], item[2].lower()))
+        entry_docs_out.extend(disp for _, _, disp in entry_doc_hits[:12])
     return entries, truncated or len(entries) >= 300, timed_out
 
 
@@ -1469,10 +1633,16 @@ def _spec_collect_tree(
     ws: Path,
     max_entries: int = 60,
     timeout_sec: float = 1.5,
+    *,
+    base_root: Path | None = None,
+    root_prefix: str = "",
 ) -> dict[str, Any]:
     """Fast breadth-first workspace tree snapshot with internal wall-clock deadline and broad-root shallow cap."""
     cap = max(10, min(120, int(max_entries)))
-    broad_root = cfg.is_broad_root_dir(ws)
+    target_dir = ws.resolve(strict=False)
+    jail_root = (base_root if base_root is not None else ws).resolve(strict=False)
+    clean_root_prefix = str(root_prefix or "").strip().strip("/")
+    broad_root = cfg.is_broad_root_dir(target_dir)
     max_depth = 1 if broad_root else 2
     deadline = time.monotonic() + max(0.2, min(5.0, float(timeout_sec)))
     skip_dirs_low = {
@@ -1485,7 +1655,7 @@ def _spec_collect_tree(
     seen_entries: set[str] = set()
     truncated = False
     timed_out = False
-    q: collections.deque[tuple[Path, int]] = collections.deque([(ws, 1)])
+    q: collections.deque[tuple[Path, int]] = collections.deque([(target_dir, 1)])
 
     while q and len(entries) < cap:
         if time.monotonic() >= deadline:
@@ -1533,16 +1703,17 @@ def _spec_collect_tree(
                 truncated = True
                 break
             try:
-                c_rel = child.relative_to(ws).as_posix()
+                jail_rel = child.resolve(strict=False).relative_to(jail_root).as_posix()
             except ValueError:
                 continue
-            key = os.path.normcase(c_rel)
+            disp_rel = f"{clean_root_prefix}/{jail_rel}" if clean_root_prefix else jail_rel
+            key = os.path.normcase(disp_rel)
             if key in seen_entries:
                 continue
-            if _is_sensitive_path(ctx, child, c_rel, base_root=ws):
+            if _is_sensitive_path(ctx, child, jail_rel, base_root=jail_root):
                 continue
             seen_entries.add(key)
-            entries.append({"path": c_rel, "type": "dir" if is_dir else "file"})
+            entries.append({"path": disp_rel, "type": "dir" if is_dir else "file"})
             if is_dir and depth < max_depth and name.lower() not in skip_dirs_low and not name.startswith("."):
                 q.append((child, depth + 1))
 
@@ -1556,13 +1727,20 @@ def _spec_collect_tree(
     }
 
 
-def _spec_collect_git(ctx: GatewayContext, ws: Path, timeout_sec: float = 1.5) -> dict[str, Any]:
-    if not _is_inside_workspace_git_repo(ctx, ws, base_root=ws):
+def _spec_collect_git(
+    ctx: GatewayContext,
+    ws: Path,
+    timeout_sec: float = 1.5,
+    *,
+    base_root: Path | None = None,
+) -> dict[str, Any]:
+    jail_root = base_root if base_root is not None else ws
+    if not _is_inside_workspace_git_repo(ctx, ws, base_root=jail_root):
         return {"is_repo": False}
     deadline = time.monotonic() + max(0.5, min(5.0, float(timeout_sec)))
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
-    env = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=ws)
-    base_cmd = [git_bin, "--no-pager", "-c", "core.quotepath=false", "-c", "core.pager=cat"]
+    env = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=jail_root)
+    base_cmd = build_readonly_git_prefix(git_bin)
     timed_out = False
 
     def _run_g(extra: list[str]) -> tuple[int, str]:
@@ -1585,7 +1763,7 @@ def _spec_collect_git(ctx: GatewayContext, ws: Path, timeout_sec: float = 1.5) -
             return -1, ""
 
     rc_st, status_raw = _run_g(["status", "--porcelain=v1", "-b"])
-    rc_log, log_out = _run_g(["log", "--oneline", "-n", "5"])
+    rc_log, log_out = _run_g(["log", "--no-ext-diff", "--no-textconv", "--oneline", "-n", "5"])
 
     branch = ""
     status_lines: list[str] = []
