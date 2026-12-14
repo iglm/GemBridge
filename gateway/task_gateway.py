@@ -44,7 +44,11 @@ if __package__ in (None, ""):
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
 
+from . import brand
 from . import config as cfg
 from . import exec_policy
 from . import file_ops
@@ -163,6 +167,81 @@ _DEFAULT_CTX: GatewayContext | None = None
 _DEFAULT_HANDLERS: dict[str, Any] = {}
 
 
+def _build_brand_routes() -> list[Route]:
+    """Build public static favicon/brand icon routes with strong ETags and SVG sandboxing."""
+
+    def _make_asset_handler(
+        *,
+        get_payload: Any,
+        get_etag: Any,
+        media_type: str,
+        is_svg: bool = False,
+    ) -> Any:
+        async def _handler(request: Request) -> Response:
+            payload = get_payload() if callable(get_payload) else get_payload
+            etag = get_etag() if callable(get_etag) else get_etag
+            headers = brand.build_favicon_headers(etag=etag, is_svg=is_svg)
+            if brand.etag_matches_if_none_match(etag, request.headers.get("if-none-match")):
+                return Response(status_code=304, headers=headers)
+            if request.method == "HEAD":
+                return Response(
+                    status_code=200,
+                    headers={
+                        **headers,
+                        "Content-Type": media_type,
+                        "Content-Length": str(len(payload)),
+                    },
+                )
+            return Response(
+                content=payload,
+                status_code=200,
+                media_type=media_type,
+                headers=headers,
+            )
+
+        return _handler
+
+    return [
+        Route(
+            "/favicon.svg",
+            _make_asset_handler(
+                get_payload=brand.FAVICON_SVG_BYTES,
+                get_etag=brand.FAVICON_SVG_ETAG,
+                media_type="image/svg+xml; charset=utf-8",
+                is_svg=True,
+            ),
+            methods=["GET", "HEAD"],
+        ),
+        Route(
+            "/favicon.png",
+            _make_asset_handler(
+                get_payload=brand.get_favicon_png_bytes,
+                get_etag=brand.get_favicon_png_etag,
+                media_type="image/png",
+            ),
+            methods=["GET", "HEAD"],
+        ),
+        Route(
+            "/favicon.ico",
+            _make_asset_handler(
+                get_payload=brand.get_favicon_ico_bytes,
+                get_etag=brand.get_favicon_ico_etag,
+                media_type="image/x-icon",
+            ),
+            methods=["GET", "HEAD"],
+        ),
+        Route(
+            "/apple-touch-icon.png",
+            _make_asset_handler(
+                get_payload=brand.get_apple_touch_icon_png_bytes,
+                get_etag=brand.get_apple_touch_icon_etag,
+                media_type="image/png",
+            ),
+            methods=["GET", "HEAD"],
+        ),
+    ]
+
+
 def create_app(
     home_dir: Path | str | None = None,
     *,
@@ -279,7 +358,8 @@ def create_app(
                     pass
             ctx.flush_and_close_log_handles()
 
-    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list]
+    brand_routes_list = _build_brand_routes()
+    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list, *brand_routes_list]
     starlette_app = Starlette(
         debug=False,
         routes=routes,

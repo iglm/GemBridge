@@ -43,15 +43,21 @@ from starlette.routing import Route
 try:
     from gateway import __version__ as _PKG_VERSION
     from gateway import config as _cfg
+    from gateway.brand import BRAND_MARK_SVG as _BRAND_MARK_SVG
+    from gateway.brand import FAVICON_HTML_HEAD_TAGS as _FAVICON_HTML_HEAD_TAGS
     from gateway.oauth_i18n import render_hub_oauth_callback_html
 except Exception:
     try:
         from . import __version__ as _PKG_VERSION  # type: ignore[no-redef]
         from . import config as _cfg  # type: ignore[no-redef]
+        from .brand import BRAND_MARK_SVG as _BRAND_MARK_SVG  # type: ignore[no-redef]
+        from .brand import FAVICON_HTML_HEAD_TAGS as _FAVICON_HTML_HEAD_TAGS  # type: ignore[no-redef]
         from .oauth_i18n import render_hub_oauth_callback_html  # type: ignore[no-redef]
     except Exception:
         _PKG_VERSION = "0.12.0"
         _cfg = None  # type: ignore[assignment]
+        _BRAND_MARK_SVG = ""
+        _FAVICON_HTML_HEAD_TAGS = ""
         render_hub_oauth_callback_html = None  # type: ignore[assignment]
 
 UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.12.0")
@@ -729,6 +735,8 @@ def _get_assembled_template() -> str:
     locales_js = _serialize_locales_js(locales)
     return (
         html_tmpl
+        .replace("__FAVICON_HEAD_TAGS__", _FAVICON_HTML_HEAD_TAGS)
+        .replace("__BRAND_MARK_SVG__", _BRAND_MARK_SVG)
         .replace("__CONSOLE_CSS__", css_text)
         .replace("__I18N_LOCALES_JS__", locales_js)
         .replace("__I18N_JS__", i18n_js)
@@ -1641,7 +1649,7 @@ def build_local_ui_routes(
                 "Vary": "Accept-Language",
                 "X-Frame-Options": "DENY",
                 "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
             },
         )
 

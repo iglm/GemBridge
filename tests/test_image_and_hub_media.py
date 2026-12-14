@@ -911,7 +911,7 @@ class TestImageDimensionsAndHubMedia(unittest.TestCase):
                 self.assertTrue(meta.get("ocr_preprocessed"), f"Expected dark-UI auto-enhance, meta={meta!r}")
                 self.assertTrue(meta.get("ocr_language"), f"Expected ocr_language in meta={meta!r}")
                 self.assertIsInstance(meta.get("ocr_available_languages"), list)
-                for expected_tok in ("GemBridge", "127.0.0.1", "28 tools"):
+                for expected_tok in ("GemBridge", "Gateway ready", "28 tools", "MCP Hub"):
                     self.assertIn(expected_tok, txt, f"Missing {expected_tok!r} in OCR output:\n{txt[:600]}")
                 # Must NEVER create literal %SystemDrive% directory in CWD
                 self.assertFalse((td_path / "%SystemDrive%").exists())

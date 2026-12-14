@@ -921,7 +921,7 @@ class RemoteOAuthStore:
                         self.send_header("X-Content-Type-Options", "nosniff")
                         self.send_header(
                             "Content-Security-Policy",
-                            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'",
                         )
                         self.end_headers()
                         self.wfile.write(body)
