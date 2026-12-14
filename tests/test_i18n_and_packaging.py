@@ -371,7 +371,10 @@ class TestAcceptLanguageAndOAuthI18n(unittest.TestCase):
                     self.assertEqual(st, 200)
                     self.assertEqual(hdrs.get("vary"), "Accept-Language")
                     csp = hdrs.get("content-security-policy", "")
-                    self.assertEqual(csp, "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+                    self.assertEqual(
+                        csp,
+                        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+                    )
                     self.assertNotIn("form-action", csp.lower())
 
                     page = body.decode("utf-8")
@@ -543,7 +546,7 @@ class TestAcceptLanguageAndOAuthI18n(unittest.TestCase):
             self.assertEqual(hdrs_ja.get("vary"), "Accept-Language")
             self.assertEqual(
                 hdrs_ja.get("content-security-policy"),
-                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
             )
             html_ja = body_ja.decode("utf-8")
             self.assertIn('<html lang="ja"', html_ja)

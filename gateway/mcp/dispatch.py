@@ -16,7 +16,8 @@ from starlette.requests import Request
 
 from .. import __version__ as _PKG_VERSION
 from .. import office_ops
-from ..oauth_server import PROFILE_RANK, compute_effective_profile
+from ..brand import build_mcp_server_info
+from ..oauth_server import PROFILE_RANK, _resolve_public_base_url, compute_effective_profile
 from .instructions import build_initialize_instructions
 from .schemas import (
     TOOL_REGISTRY,
@@ -1257,10 +1258,22 @@ async def handle_jsonrpc_message(
         st = await rt.run_in_fast_executor(rt.runtime_state)
         eff_profile = resolve_mcp_effective_profile(rt, orig_request, st)
         ep_path = str(getattr(getattr(orig_request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")
+        resolved_base = _resolve_public_base_url(
+            orig_request,
+            public_url=str(st.get("public_url") or ""),
+            bind_port=rt.bind_port,
+            trusted_proxy_hops=rt.trusted_proxy_hops,
+        )
+        server_info = build_mcp_server_info(
+            name=MCP_SERVER_NAME,
+            version=MCP_SERVER_VERSION,
+            protocol_version=neg_ver,
+            public_origin=resolved_base,
+        )
         result = {
             "protocolVersion": neg_ver,
             "capabilities": {"tools": {"listChanged": True}},
-            "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
+            "serverInfo": server_info,
             "instructions": build_initialize_instructions(
                 rt, st, effective_profile=eff_profile, endpoint_path=ep_path
             ),
