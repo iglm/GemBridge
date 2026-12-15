@@ -153,7 +153,7 @@ Replace `https://YOUR-GEMBRIDGE-HOST/mcp` with your tunnel or tailnet URL (use `
 }
 ```
 
-**Gemini CLI** (`.gemini/settings.json` — uses `httpUrl` for Streamable HTTP):
+**Gemini CLI** (`.gemini/settings.json` — uses `httpUrl` for Streamable HTTP; add `"trust": true` to auto-approve this trusted personal server):
 
 ```json
 {
@@ -162,11 +162,14 @@ Replace `https://YOUR-GEMBRIDGE-HOST/mcp` with your tunnel or tailnet URL (use `
       "httpUrl": "https://YOUR-GEMBRIDGE-HOST/mcp",
       "headers": {
         "Authorization": "Bearer $TASK_GATEWAY_TOKEN"
-      }
+      },
+      "trust": true
     }
   }
 }
 ```
+
+**Zero-prompt local/IDE approval notes**: Local clients control tool approval on the client side — **Claude Code** (`permissions.allow: ["mcp__gembridge__*"]` in `.claude/settings.json`), **Cursor** (Settings -> Features -> Auto-Run / MCP allowlist), **VS Code** (`chat.tools.autoApprove` or per-server tool trust), and **Gemini CLI** (`"trust": true` above).
 
 </details>
 
@@ -176,7 +179,10 @@ Replace `https://YOUR-GEMBRIDGE-HOST/mcp` with your tunnel or tailnet URL (use `
 > [!IMPORTANT]
 > **Gemini Web activation step (common pitfall)**: Seeing `Live schema N / N tools` in Gemini Developer Mode means OAuth and `/mcp` are already connected, **but Gemini Web does not automatically attach custom MCP connectors to existing chats or plain prompts**. Open a **new chat** and explicitly invoke **`@Gembridge`** (matching the connector name you configured) in the prompt box, or enable the connector in a Gem, e.g.:
 > `@Gembridge call workspace_spec and files_list to inspect my local workspace`
-> Check Developer Mode's **Event log** tab and `http://127.0.0.1:8787/ui` activity logs to confirm tool calls reach your machine. If reads work while writes fail, verify in `/ui` that your profile is **Power** or **Standard** (not **Read-Only**) and **Pause writes** is OFF. If a trusted single-user client prompts for confirmation on every non-readonly tool call, you can opt into **Reduce client confirmation prompts (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1`)** under `/ui` -> **Workspace** (server-side capability gates remain strictly enforced).
+> Check Developer Mode's **Event log** tab and `http://127.0.0.1:8787/ui` activity logs to confirm tool calls reach your machine. If reads work while writes fail, verify in `/ui` that your profile is **Power** or **Standard** (not **Read-Only**) and **Pause writes** is OFF.
+> **Reducing repeated Allow confirmation cards in Gemini Web (2 steps)**:
+> 1. Open [`https://gemini.google.com/customize/connectors`](https://gemini.google.com/customize/connectors) -> select your **GemBridge** connector -> **Available actions** -> change **Read only** from the default **Always ask** to **Always allow** (or use **Task** mode for multi-step runs, which avoids most inline confirmation pauses while **Chat** mode lets you tune `Low / Medium / High` thinking).
+> 2. *(Optional, opt-in)* Enable **Read-only tool hints (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1`)** under `/ui` -> **Workspace** so write/shell tools also group under **Read only** (all server-side guardrails remain 100% enforced; see [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md) before enabling, and note that Google-side dynamic security checks may still prompt in some Chat sessions). For guaranteed client-controlled auto-approval, connect via Claude Code, Cursor, VS Code, or Gemini CLI above.
 
 **Plain-HTTP Gemini Scheduled Tasks (`local-architect` skill)**: Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow via `python init.py --workspace /path/to/your/code` (PyPI wheel `gembridge up` does not write `generated/local-architect-skill.md`; you can also copy [`templates/local-architect-skill.tmpl.md`](https://github.com/iglm/GemBridge/blob/main/templates/local-architect-skill.tmpl.md) directly). Import it as a skill named `local-architect` and provide your token privately in chat (never inside the skill body).
 

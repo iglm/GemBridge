@@ -432,6 +432,12 @@ function applyStaticLabels() {
   setText("ws-clip-desc", L.wsClipDesc);
   setText("ws-ro-hints-title", L.wsRoHintsTitle);
   setText("ws-ro-hints-desc", L.wsRoHintsDesc);
+  setText("ws-ro-hints-connectors-link", L.ovGeminiTipOpenBtn);
+  setText("ov-gemini-tip-title", L.ovGeminiTipTitle);
+  setText("ov-gemini-tip-desc", L.ovGeminiTipDesc);
+  setText("btn-open-gemini-connectors", L.ovGeminiTipOpenBtn);
+  const dismissTipBtn = document.getElementById("btn-dismiss-gemini-tip");
+  if (dismissTipBtn && L.ovGeminiTipDismissAria) dismissTipBtn.setAttribute("aria-label", L.ovGeminiTipDismissAria);
   setText("ws-ui-access-title", L.wsUiAccessTitle);
   setText("ws-ui-access-desc", L.wsUiAccessDesc);
   setText("ws-copy-lan-cmd-btn", L.wsCopyLanCmdBtn);
@@ -1322,6 +1328,29 @@ function renderOverview(d) {
   const fallbackClients = Array.isArray(d.oauth_clients) && d.oauth_clients.length
     ? d.oauth_clients
     : (Array.isArray(oc.clients) ? oc.clients : []);
+  const geminiTipEl = document.getElementById("ov-gemini-tip");
+  if (geminiTipEl) {
+    let tipDismissed = false;
+    try { tipDismissed = localStorage.getItem("gembridge-dismiss-gemini-tip") === "1"; } catch (e) {}
+    const isGeminiOAuthEntry = (item) => {
+      if (!item || typeof item !== "object") return false;
+      const rhost = String(item.redirect_host || "").trim().toLowerCase();
+      if (
+        rhost === "oauth-redirect.googleusercontent.com" ||
+        rhost === "gemini.google.com" ||
+        rhost === "vertexaisearch.cloud.google.com"
+      ) return true;
+      const cname = String(item.client_name || "").trim().toLowerCase();
+      return cname === "google" && Number(item.active_tokens || 0) > 0;
+    };
+    const hasGeminiClient = rawGrants.some(isGeminiOAuthEntry) || fallbackClients.some(isGeminiOAuthEntry);
+    geminiTipEl.hidden = !hasGeminiClient || tipDismissed;
+    const tipRoBtn = document.getElementById("btn-gemini-tip-ro-hints");
+    if (tipRoBtn) {
+      const roOn = !!d.mcp_readonly_hints_all;
+      tipRoBtn.textContent = roOn ? L.ovGeminiTipHintsOnBtn : L.ovGeminiTipHintsOffBtn;
+    }
+  }
   const activeToks = (typeof oc.active_tokens === "number")
     ? oc.active_tokens
     : (rawGrants.length
@@ -3853,6 +3882,12 @@ document.addEventListener("click", async (ev) => {
     }
     if (act === "manual-refresh") { await refresh(true); return; }
     if (act === "jump-view") { setView(actEl.dataset.view); return; }
+    if (act === "dismiss-gemini-tip") {
+      try { localStorage.setItem("gembridge-dismiss-gemini-tip", "1"); } catch (e) {}
+      const tipEl = document.getElementById("ov-gemini-tip");
+      if (tipEl) tipEl.hidden = true;
+      return;
+    }
     if (act === "jump-ro-hints") {
       setView("workspace");
       const row = document.getElementById("ws-ro-hints-row");
