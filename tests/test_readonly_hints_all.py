@@ -463,6 +463,35 @@ class TestMcpReadonlyHintsAll(unittest.TestCase):
             finally:
                 _close_ctx(app)
 
+    def test_07_ui_gemini_connectors_tip_and_honest_locale_copy(self) -> None:
+        from gateway import local_ui
+
+        locales_dir = Path(__file__).resolve().parent.parent / "gateway" / "ui_assets" / "locales"
+        expected_keys = {
+            "ovGeminiTipTitle",
+            "ovGeminiTipDesc",
+            "ovGeminiTipOpenBtn",
+            "ovGeminiTipHintsOffBtn",
+            "ovGeminiTipHintsOnBtn",
+            "ovGeminiTipDismissAria",
+        }
+        for code in ("en", "zh", "zh-TW", "ja", "es", "ko"):
+            raw = (locales_dir / f"{code}.json").read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", raw, f"Em-dash found in {code}.json")
+            data = json.loads(raw)
+            for k in expected_keys:
+                self.assertTrue(str(data.get(k) or "").strip(), f"Missing {k} in {code}.json")
+            self.assertNotIn("Zero-Popup", str(data.get("wsRoHintsTitle") or ""))
+            self.assertNotIn("免弹窗", str(data.get("wsRoHintsTitle") or ""))
+            self.assertNotIn("免彈窗", str(data.get("wsRoHintsTitle") or ""))
+
+        local_ui._load_ui_assets.cache_clear()
+        local_ui._get_assembled_template.cache_clear()
+        rendered = local_ui._render_dashboard_html("csrf_test_tok", csp_nonce="nonce123")
+        self.assertIn('id="ov-gemini-tip"', rendered)
+        self.assertIn("https://gemini.google.com/customize/connectors", rendered)
+        self.assertIn('data-action="dismiss-gemini-tip"', rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,7 +131,7 @@ gembridge up --workspace /path/to/your/code --ui-lan    # 无头 Linux / 局域�
 }
 ```
 
-**Gemini CLI**（`.gemini/settings.json` —— Streamable HTTP 使用 `httpUrl` 字段）：
+**Gemini CLI**（`.gemini/settings.json` —— Streamable HTTP 使用 `httpUrl` 字段；可信本机网关可加 `"trust": true` 实现零确认弹窗）：
 
 ```json
 {
@@ -140,11 +140,14 @@ gembridge up --workspace /path/to/your/code --ui-lan    # 无头 Linux / 局域�
       "httpUrl": "https://YOUR-GEMBRIDGE-HOST/mcp",
       "headers": {
         "Authorization": "Bearer $TASK_GATEWAY_TOKEN"
-      }
+      },
+      "trust": true
     }
   }
 }
 ```
+
+**各客户端免确认（零弹窗）设置速查**：本地客户端由客户端侧完全掌控授权白名单 —— **Claude Code**（`.claude/settings.json` 配 `permissions.allow: ["mcp__gembridge__*"]`）、**Cursor**（Settings -> Features -> Auto-Run / MCP 白名单）、**VS Code**（`chat.tools.autoApprove` 或按服务信任工具）、**Gemini CLI**（上方 `"trust": true`）。
 
 </details>
 
@@ -154,7 +157,10 @@ gembridge up --workspace /path/to/your/code --ui-lan    # 无头 Linux / 局域�
 > [!IMPORTANT]
 > **Gemini 网页端激活提示（常见踩坑）**：在 Gemini Developer Mode 看到 `Live schema N / N tools` 说明 OAuth 与 `/mcp` 已经连上，但 **Gemini 网页端不会把自定义 MCP 自动挂载到已有旧对话或未点名的普通对话中**。请**新开一个对话**，在输入框里先输入 **`@Gembridge`**（对应你配置的连接器名称）选中它，或在自定义 Gem 中勾选启用该连接器，再发送指令，例如：
 > `@Gembridge 先调用 workspace_spec 和 files_list 查看我当前的工作区目录`
-> 可同时对照 Developer Mode 的 **Event log** 标签页与本机 `http://127.0.0.1:8787/ui` 活动日志确认调用是否送达本机；如果能读但无法写入，请在 `/ui` 检查模式是否为 **Power** / **Standard**（非只读）且右上角「暂停写入」处于关闭状态。若可信单人客户端对每次写工具调用都重复弹确认窗，可在 `/ui -> 工作区` 按需开启 **减少客户端重复弹窗 (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1`)**（服务端所有权限闸门依然严格生效）。
+> 可同时对照 Developer Mode 的 **Event log** 标签页与本机 `http://127.0.0.1:8787/ui` 活动日志确认调用是否送达本机；如果能读但无法写入，请在 `/ui` 检查模式是否为 **Power** / **Standard**（非只读）且右上角「暂停写入」处于关闭状态。
+> **Gemini 网页端减少重复「允许」弹窗（2 步完成）**：
+> 1. 打开 [`https://gemini.google.com/customize/connectors`](https://gemini.google.com/customize/connectors) -> 点击你的 **GemBridge** 连接器 -> **Available actions** -> 将 **Read only** 从默认的 **Always ask** 切换为 **Always allow**（多步长链任务也可直接切用 **Task** 模式，弹窗显著更少；需要手动调节 `Low / Medium / High` 思考强度时用 **Chat** 模式）。
+> 2. *（可选，按需开启）* 若希望写文件/终端工具也一并归入 **Read only** 分组，可在 `/ui -> 工作区` 按需开启 **全只读工具提示 (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1`)**（服务端目录隔离、快照回滚与权限护栏 100% 照常生效；开启前请先确认可接受 [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md) 中的提示词注入权衡，且 Google 侧动态风控在部分 Chat 场景下仍可能偶发确认卡）。如需稳定 100% 零弹窗，建议使用上方支持本地白名单的 Claude Code / Cursor / VS Code / Gemini CLI 接入同一个 `/mcp`。
 
 **纯 HTTP Gemini 定时任务（`local-architect` Skill）**：`~/.local-agent-gateway/generated/local-architect-skill.md` 文件仅在**源码克隆目录**执行 `python init.py --workspace /path/to/your/code` 时生成（PyPI 安装包直接运行 `gembridge up` 不会生成该文件，也可直接从仓库复制 [`templates/local-architect-skill.tmpl.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/templates/local-architect-skill.tmpl.md)）。将其创建为名为 `local-architect` 的 Skill，并在对话中私下提供 Token（不要写进 Skill 正文）。
 

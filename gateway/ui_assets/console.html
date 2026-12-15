@@ -214,7 +214,7 @@ __CONSOLE_CSS__
               <h2 class="hero-heading" id="hero-heading">Gateway ready</h2>
               <span class="pill" id="hero-pill"><span id="hero-pill-text">Running</span></span>
               <span class="meta-tag" id="hero-tools-pill">0 tools</span>
-              <button type="button" class="pill" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="1-click Zero-Popup Speed Mode for Gemini Web (click to open setting in Workspace)" style="cursor:pointer">Zero-Popup: OFF</button>
+              <button type="button" class="pill" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="Advertise all tools as read-only hints to reduce prompts in compatible clients (click to open setting in Workspace)" style="cursor:pointer">RO Hints: OFF</button>
             </div>
 
             <div class="pause-box" id="pause-box">
@@ -271,6 +271,20 @@ __CONSOLE_CSS__
               </select>
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>Copy code</button>
               <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">Generate 2-Min Pairing Code</button>
+            </div>
+          </div>
+
+          <div class="panel-row gemini-tip-row" id="ov-gemini-tip" hidden>
+            <div class="gemini-tip-body">
+              <div class="gemini-tip-head">
+                <span class="gemini-tip-title" id="ov-gemini-tip-title">Gemini Web: reduce repeated Allow popups</span>
+                <button type="button" class="gemini-tip-dismiss" id="btn-dismiss-gemini-tip" data-action="dismiss-gemini-tip" aria-label="Dismiss tip">&times;</button>
+              </div>
+              <p class="gemini-tip-desc" id="ov-gemini-tip-desc">1. Open Gemini Connectors -> click your GemBridge app -> Available actions -> set Read only to Always allow (or use Task mode for multi-step runs). 2. Optional: enable Read-Only Tool Hints below to place write/shell tools under Read only (accepting the prompt-injection trade-off).</p>
+              <div class="gemini-tip-actions">
+                <a class="btn btn-primary btn-xs" id="btn-open-gemini-connectors" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer">Open Gemini Connectors &#8599;</a>
+                <button type="button" class="btn btn-xs" id="btn-gemini-tip-ro-hints" data-action="jump-ro-hints">Read-only hints: OFF</button>
+              </div>
             </div>
           </div>
 
@@ -407,12 +421,13 @@ __CONSOLE_CSS__
             <div class="panel-row" id="ws-ro-hints-row">
               <div class="row-meta">
                 <div class="row-title">
-                  <span id="ws-ro-hints-title">1-Click Zero-Popup Speed Mode (Gemini Web)</span>
+                  <span id="ws-ro-hints-title">Read-only tool hints (opt-in)</span>
                   <span class="pill" id="ws-ro-hints-badge">Default OFF</span>
                 </div>
-                <p class="row-desc" id="ws-ro-hints-desc">Recommended for Gemini Web: eliminates repeated Allow confirmation popups and prevents 60s cloud cache stalls. Only changes client prompt hints; PathJail folder boundaries, automatic pre-edit checkpoints, /mcp/ro, your security profile, and Pause Writes stay 100% active.</p>
+                <p class="row-desc" id="ws-ro-hints-desc">Opt-in compatibility mode: advertises tools with readOnlyHint=true so Gemini Web groups them under Read only (you still need to set Read only -> Always allow in gemini.google.com/customize/connectors, or use Task mode; Google-side security checks may still prompt). Keep OFF unless you accept the prompt-injection trade-off. PathJail, checkpoints, /mcp/ro, profile limits, and Pause writes stay 100% enforced.</p>
               </div>
-              <div class="row-ctrl">
+              <div class="row-ctrl" style="display:flex;align-items:center;gap:8px">
+                <a class="btn btn-xs" id="ws-ro-hints-connectors-link" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer">Gemini Connectors &#8599;</a>
                 <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
               </div>
             </div>
