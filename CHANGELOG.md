@@ -4,7 +4,7 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.1] - 2026-12-16
 
 ### Added
 - **Unified Context, Ambient Rules & Read-Only Virtual Skills Substrate (`gateway/context_substrate.py`, `gateway/security.py`, `gateway/file_ops.py`, `gateway/exec_policy.py`, `gateway/routes/{state,files}.py`, `gateway/mcp/`, `gateway/ui_bridge.py`, `gateway/ui_assets/`, closes [#46](https://github.com/mingzi206-gh/GemBridge/issues/46) and [#48](https://github.com/mingzi206-gh/GemBridge/issues/48), thanks `@YounesRahimi` for the proposals in [#49](https://github.com/mingzi206-gh/GemBridge/pull/49))**:
@@ -12,12 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added read-only virtual skill namespace `@skill:<id>/<subpath>` (`TASK_GATEWAY_SKILL_ROOTS`, default OFF) with opt-in workstation preset detection (`agents`, `codex`, `claude`, `gemini`, `gemini_config`, `cursor`, plus custom paths) restricted strictly to read-only file inspection (`files_read*`, `files_list`, `files_outline`) without mounting `$HOME` or exposing parent credential folders, plus anti-shadowing and `skill_resources` sibling discovery.
   - Added Smart-Default Trust Gate (`TASK_GATEWAY_AUTO_LOAD_CONTEXT=auto|on|off`, `TASK_GATEWAY_TRUSTED_RULE_ROOTS`) with strict precedence (`operator_off > writes_paused > readonly > repo_trust > client_class > include_rules`), broad-mount `$HOME` agent-config shield, `workspace_spec(include=["skills"])`, and `GEMINI.md` support in `workspace_spec(include=["docs"])` with ETag handoff while adding only +87 schema chars and 0 new native tools or REST routes.
   - Added 6-locale `/ui` Workspace controls for auto-load context mode, 1-click trusted workspace folders, and workstation skill presets.
+- **Single-Source Brand Assets, Favicons & MCP 2025-11-25 `serverInfo.icons` (`gateway/brand.py`, `gateway/local_ui.py`, `gateway/mcp/dispatch.py`, `gateway/ui_assets/`)**:
+  - Added zero-dependency stdlib `gateway/brand.py` generating deterministic 64x64 / 180x180 PNG & 22B ICO favicons served on `/favicon.{svg,png,ico}` and `/apple-touch-icon.png` with SVG sandbox CSP (`default-src 'none'; sandbox`), `ETag`/`304 Not Modified`, and protocol-gated MCP `2025-11-25` `serverInfo.icons`.
+- **Contextual Gemini Web Connector Permissions Guide & Multilingual Docs (`gateway/ui_assets/`, `README*.md`, includes [#45](https://github.com/mingzi206-gh/GemBridge/pull/45))**:
+  - Added contextual `/ui` setup guide for Gemini Web's 2-step zero-popup configuration (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=1` + `Read only -> Always allow` on Gemini Connectors, or Task mode) across all 6 UI locales, plus updated Spanish README guidance.
 
 ### Fixed
 - **Single-Seam Governance Write-Protection, Windows Handle-Safe Reads & MCP Session Isolation (`gateway/security.py`, `gateway/file_ops.py`, `gateway/exec_policy.py`, `gateway/routes/files.py`, `gateway/mcp/{__init__,dispatch,transport}.py`)**:
   - Unified write-protection across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and protected rule/skill directories via `classify_governance_write_policy` and bounded `validate_mutable_subtree` (covering `files_write`, `files_patch`, `files_move` directory planting, recursive `files_delete`, checkpoints, and `git mv`/`rm`/`checkout`/`restore` with `-C`/nesting/normalized-profile guards).
   - Added `safe_read_regular_in_root` using POSIX `dir_fd` + `O_NOFOLLOW` and Windows `lstat` + `fstat(dev,ino)` + `GetFinalPathNameByHandleW` verification.
-  - Fixed authenticated `DELETE /mcp` cross-principal session eviction (now scoped strictly to `(principal_key, session_id)` with `on_session_end`/`on_principal_revoke` teardown) and `dispatch_internal` propagation of `mcp_session_client_info_name` / `Origin` / `Referer` / `mcp_client_class`.
+  - Hardened authenticated `DELETE /mcp` session teardown (server-issued 96-bit capability tokens clear across rotated tokens while caller-supplied IDs stay strictly principal-scoped, wired to `on_session_end`/`on_principal_revoke` context ledger cleanup) and `dispatch_internal` propagation of `mcp_session_client_info_name` / `Origin` / `Referer` / `mcp_client_class`.
 
 ## [0.12.0] - 2026-12-13
 
