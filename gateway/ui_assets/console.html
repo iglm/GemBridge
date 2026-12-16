@@ -214,7 +214,7 @@ __CONSOLE_CSS__
               <h2 class="hero-heading" id="hero-heading">Gateway ready</h2>
               <span class="pill" id="hero-pill"><span id="hero-pill-text">Running</span></span>
               <span class="meta-tag" id="hero-tools-pill">0 tools</span>
-              <button type="button" class="pill" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="Advertise all tools as read-only hints to reduce prompts in compatible clients (click to open setting in Workspace)" style="cursor:pointer">RO Hints: OFF</button>
+              <button type="button" class="pill" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="Advertise all tools as read-only hints to reduce prompts in compatible clients (click to open setting in Workspace)" style="cursor:pointer" hidden>RO Hints: OFF</button>
             </div>
 
             <div class="pause-box" id="pause-box">
@@ -232,7 +232,16 @@ __CONSOLE_CSS__
             <div class="endpoint-btns">
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-url" data-action="copy-mcp">Copy URL</button>
               <button type="button" class="btn btn-sm" id="btn-edit-pub-url" data-action="toggle-pub-url">Custom domain</button>
-              <button type="button" class="btn btn-sm" id="btn-copy-tok-hero" data-action="copy-token">Copy token</button>
+            </div>
+          </div>
+          <div class="panel-row tunnel-banner" id="ov-tunnel-banner" role="status" hidden>
+            <div class="tunnel-banner-body">
+              <div class="tunnel-banner-title" id="ov-tunnel-title">Local only: cloud clients require an HTTPS URL</div>
+              <p class="tunnel-banner-desc" id="ov-tunnel-desc">Gemini Web and Claude Web cannot reach http://127.0.0.1. Install cloudflared or enable Tailscale Funnel, or set a custom HTTPS Public URL.</p>
+              <p class="tunnel-detail mono" id="ov-tunnel-detail" hidden></p>
+            </div>
+            <div class="tunnel-banner-actions">
+              <button type="button" class="btn btn-sm" id="btn-tunnel-set-url" data-action="open-pub-url">Set Public URL</button>
             </div>
           </div>
           <div class="panel-row pub-url-editor" id="pub-url-editor" hidden>
@@ -248,20 +257,27 @@ __CONSOLE_CSS__
           </div>
 
           <div class="panel-row pairing-row" id="pairing-row">
-            <div class="pairing-left">
-              <span class="endpoint-k">PAIR</span>
-              <div class="pairing-info" id="pairing-idle">
-                <span class="pairing-hint" id="pairing-hint">Paste into Gemini/Claude OAuth consent page, no long token needed.</span>
+            <div class="pairing-main">
+              <div class="pairing-left">
+                <span class="endpoint-k">PAIR</span>
+                <div class="pairing-info" id="pairing-idle">
+                  <span class="pairing-hint" id="pairing-hint">Paste into Gemini/Claude OAuth consent page, no long token needed.</span>
+                </div>
+                <div class="pairing-active" id="pairing-active" hidden>
+                  <code class="pairing-code" id="pairing-code-val">----</code>
+                  <span class="pill mono" id="pairing-countdown">2:00</span>
+                  <span class="pill accent mono" id="pairing-alias-tag" hidden></span>
+                  <span class="pill warn mono" id="pairing-profile-tag" hidden style="display:none"></span>
+                  <span class="pairing-sub-hint" id="pairing-active-hint">Paste into OAuth consent page, single use.</span>
+                </div>
               </div>
-              <div class="pairing-active" id="pairing-active" hidden>
-                <code class="pairing-code" id="pairing-code-val">----</code>
-                <span class="pill mono" id="pairing-countdown">2:00</span>
-                <span class="pill accent mono" id="pairing-alias-tag" hidden></span>
-                <span class="pill warn mono" id="pairing-profile-tag" hidden style="display:none"></span>
-                <span class="pairing-sub-hint" id="pairing-active-hint">Paste into OAuth consent page, single use.</span>
+              <div class="endpoint-btns pairing-controls">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-pairing-options" data-action="toggle-pairing-options" aria-expanded="false" aria-controls="pairing-options-panel">Options</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>Copy code</button>
+                <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">Generate 2-Min Pairing Code</button>
               </div>
             </div>
-            <div class="endpoint-btns pairing-controls">
+            <div class="pairing-options-panel" id="pairing-options-panel" hidden>
               <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="32" placeholder="Optional alias e.g. web-architect" aria-label="Client alias">
               <select class="select mem-select" id="pairing-profile-select" aria-label="Pairing profile cap" style="width:auto;min-width:108px">
                 <option value="inherit" selected>Inherit Gateway</option>
@@ -269,8 +285,6 @@ __CONSOLE_CSS__
                 <option value="standard">Standard</option>
                 <option value="power">Power</option>
               </select>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>Copy code</button>
-              <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">Generate 2-Min Pairing Code</button>
             </div>
           </div>
 
@@ -386,11 +400,17 @@ __CONSOLE_CSS__
           <div class="panel" id="mounts-wrap"></div>
         </div>
 
-        <div class="sec-group">
-          <div class="sec-head">
-            <h2 class="sec-title" id="ws-desktop-sec">Desktop handoff &amp; security</h2>
-            <span class="sec-sub" id="ws-desktop-sub">Default OFF, opt-in only</span>
-          </div>
+        <details class="sec-group ws-accordion" id="ws-acc-desktop">
+          <summary class="sec-head ws-acc-summary">
+            <span class="ws-acc-lead">
+              <span class="ws-acc-chev" aria-hidden="true">▸</span>
+              <span class="sec-title" role="heading" aria-level="2" id="ws-desktop-sec">Desktop handoff &amp; security</span>
+            </span>
+            <span class="ws-acc-meta">
+              <span class="pill" id="ws-acc-desktop-status" hidden></span>
+              <span class="sec-sub" id="ws-desktop-sub">Default OFF, opt-in only</span>
+            </span>
+          </summary>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
@@ -445,13 +465,19 @@ __CONSOLE_CSS__
               </div>
             </div>
           </div>
-        </div>
+        </details>
 
-        <div class="sec-group">
-          <div class="sec-head">
-            <h2 class="sec-title" id="ws-ctx-sec">Context, rules &amp; virtual skills</h2>
-            <span class="sec-sub" id="ws-ctx-sub">Ambient Web-AI grounding with Smart-Default Trust &amp; @skill: RO isolation</span>
-          </div>
+        <details class="sec-group ws-accordion" id="ws-acc-context">
+          <summary class="sec-head ws-acc-summary">
+            <span class="ws-acc-lead">
+              <span class="ws-acc-chev" aria-hidden="true">▸</span>
+              <span class="sec-title" role="heading" aria-level="2" id="ws-ctx-sec">Context, rules &amp; virtual skills</span>
+            </span>
+            <span class="ws-acc-meta">
+              <span class="pill" id="ws-acc-context-status" hidden></span>
+              <span class="sec-sub" id="ws-ctx-sub">Ambient Web-AI grounding with Smart-Default Trust &amp; @skill: RO isolation</span>
+            </span>
+          </summary>
           <div class="panel">
             <div class="panel-row" id="ws-auto-ctx-row">
               <div class="row-meta">
@@ -481,6 +507,7 @@ __CONSOLE_CSS__
                 <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
                   <button type="button" class="btn btn-xs" id="ws-trust-current-btn" data-action="trust-current-workspace" hidden>Trust current workspace</button>
                   <input type="text" class="input" id="ws-trust-input" placeholder="D:/path/to/trusted/repo-or-parent" style="flex:1;min-width:200px;max-width:380px">
+                  <button type="button" class="btn btn-xs" id="ws-trust-browse-btn" data-action="open-folder" data-target="trust-root">Browse...</button>
                   <button type="button" class="btn btn-xs" id="ws-trust-add-btn" data-action="add-trusted-root">Add</button>
                 </div>
               </div>
@@ -497,18 +524,25 @@ __CONSOLE_CSS__
                 <div id="ws-skill-custom-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div>
                 <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
                   <input type="text" class="input" id="ws-skill-custom-input" placeholder="Custom skills directory path" style="flex:1;min-width:200px;max-width:380px">
+                  <button type="button" class="btn btn-xs" id="ws-skill-browse-btn" data-action="open-folder" data-target="skill-root">Browse...</button>
                   <button type="button" class="btn btn-xs" id="ws-skill-add-btn" data-action="add-skill-root">Add</button>
                 </div>
               </div>
             </div>
           </div>
-        </div>
+        </details>
 
-        <div class="sec-group">
-          <div class="sec-head">
-            <h2 class="sec-title" id="ws-vision-sec">Image vision fallback (Gemini Web)</h2>
-            <span class="sec-sub" id="ws-vision-sub">Default OFF, opt-in only</span>
-          </div>
+        <details class="sec-group ws-accordion" id="ws-acc-vision">
+          <summary class="sec-head ws-acc-summary">
+            <span class="ws-acc-lead">
+              <span class="ws-acc-chev" aria-hidden="true">▸</span>
+              <span class="sec-title" role="heading" aria-level="2" id="ws-vision-sec">Image vision fallback (Gemini Web)</span>
+            </span>
+            <span class="ws-acc-meta">
+              <span class="pill" id="ws-acc-vision-status" hidden></span>
+              <span class="sec-sub" id="ws-vision-sub">Default OFF, opt-in only</span>
+            </span>
+          </summary>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
@@ -524,13 +558,19 @@ __CONSOLE_CSS__
               </div>
             </div>
           </div>
-        </div>
+        </details>
 
-        <div class="sec-group">
-          <div class="sec-head">
-            <h2 class="sec-title" id="ws-token-sec">Quota &amp; Token Saver</h2>
-            <span class="sec-sub" id="ws-token-sub">Slim schemas &amp; auto-injected MCP workflow; zero daily manual toggling</span>
-          </div>
+        <details class="sec-group ws-accordion" id="ws-acc-token">
+          <summary class="sec-head ws-acc-summary">
+            <span class="ws-acc-lead">
+              <span class="ws-acc-chev" aria-hidden="true">▸</span>
+              <span class="sec-title" role="heading" aria-level="2" id="ws-token-sec">Quota &amp; Token Saver</span>
+            </span>
+            <span class="ws-acc-meta">
+              <span class="pill ok" id="ws-acc-token-status" hidden></span>
+              <span class="sec-sub" id="ws-token-sub">Slim schemas &amp; auto-injected MCP workflow; zero daily manual toggling</span>
+            </span>
+          </summary>
           <div class="panel">
             <div class="panel-row">
               <div class="row-meta">
@@ -575,7 +615,7 @@ __CONSOLE_CSS__
               </div>
             </div>
           </div>
-        </div>
+        </details>
 
         <div class="quiet-note" role="note">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -199,12 +200,19 @@ def _start_tunnel(
     port: int,
     *,
     tunnel_protocol: str = "http2",
+    status_out: dict[str, str] | None = None,
 ) -> tuple[str, subprocess.Popen | None]:
     """Start requested HTTPS tunnel and return (public_url, child_proc_or_None)."""
+    def _record(reason: str, detail: str = "") -> None:
+        if status_out is not None:
+            status_out["reason"] = reason
+            status_out["detail"] = detail
+
     if tunnel_mode == "quick":
         cf_bin = shutil.which("cloudflared")
         if not cf_bin:
             print("[WARN] 'cloudflared' not found on PATH; running in local-only mode (--tunnel none).")
+            _record("missing_binary", "'cloudflared' not found on PATH.")
             return "", None
         cf_kwargs: dict[str, object] = {
             "stdin": subprocess.DEVNULL,
@@ -219,10 +227,15 @@ def _start_tunnel(
         proto = str(tunnel_protocol or "http2").strip().lower()
         if proto in ("http2", "quic"):
             cf_cmd.extend(["--protocol", proto])
-        cf_proc = subprocess.Popen(
-            cf_cmd,
-            **cf_kwargs,
-        )
+        try:
+            cf_proc = subprocess.Popen(
+                cf_cmd,
+                **cf_kwargs,
+            )
+        except OSError as exc:
+            print(f"[WARN] Failed to launch cloudflared ({exc}); running in local-only mode.")
+            _record("error", f"Failed to launch cloudflared ({exc}).")
+            return "", None
         url_found = threading.Event()
         found_holder = {"url": ""}
 
@@ -237,38 +250,156 @@ def _start_tunnel(
 
         threading.Thread(target=_watch_cf, daemon=True).start()
         if url_found.wait(timeout=20.0):
+            _record("ok", "")
             return found_holder["url"], cf_proc
         print("[WARN] Timed out waiting for trycloudflare.com URL (tunnel may still be connecting).")
+        _record("timeout", "Timed out waiting for trycloudflare.com URL.")
         return "", cf_proc
 
     if tunnel_mode == "funnel":
         ts_bin = shutil.which("tailscale")
         if not ts_bin:
             print("[WARN] 'tailscale' not found on PATH; running in local-only mode.")
+            _record("missing_binary", "'tailscale' not found on PATH.")
             return "", None
-        res = subprocess.run(
-            [ts_bin, "funnel", "--bg", str(port)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        try:
+            res = subprocess.run(
+                [ts_bin, "funnel", "--bg", str(port)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            print(f"[WARN] tailscale funnel failed ({exc}); running in local-only mode.")
+            _record("error", f"tailscale funnel failed ({exc}).")
+            return "", None
         combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
         auth_url_m = re.search(r"https://login\.tailscale\.com/\S+", combined)
         if auth_url_m:
             print("[ACTION REQUIRED] Enable Tailscale Funnel once in your browser:")
             print(f"  {auth_url_m.group(0)}")
             print("Then re-run 'gembridge up' (or run with '--tunnel quick' using cloudflared).")
+            _record("auth_required", "Tailscale Funnel requires one-time browser activation.")
             return "", None
         if res.returncode != 0:
             first_err = next((ln.strip() for ln in combined.splitlines() if ln.strip()), f"exit {res.returncode}")
             print(f"[WARN] tailscale funnel failed ({first_err}); running in local-only mode.")
+            _record("error", f"tailscale funnel failed ({first_err}).")
             return "", None
-        return _detect_tailscale_url(), None
+        ts_url = _detect_tailscale_url()
+        if ts_url:
+            _record("ok", "")
+            return ts_url, None
+        _record("error", "Tailscale Funnel succeeded but .ts.net DNS name was not detected.")
+        return "", None
 
+    _record("none", "")
     return "", None
+
+
+def _print_next_steps_footer() -> None:
+    print("Next steps:")
+    print("  Open /ui -> Generate 2-Min Pairing Code -> open a new chat and mention @Gembridge")
+
+
+_CI_ENV_KEYS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "TRAVIS",
+    "BUILDKITE",
+    "JENKINS_URL",
+    "TF_BUILD",
+    "CONTINUOUS_INTEGRATION",
+)
+_FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+
+def _env_is_truthy(env: Mapping[str, str], key: str) -> bool:
+    return str(env.get(key, "") or "").strip().lower() not in _FALSY_ENV_VALUES
+
+
+def _stream_is_tty(stream: Any) -> bool:
+    isatty_fn = getattr(stream, "isatty", None)
+    try:
+        return bool(callable(isatty_fn) and isatty_fn())
+    except Exception:
+        return False
+
+
+def _can_auto_open_browser(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    stdin: Any = None,
+    stdout: Any = None,
+    modules: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Return (allowed, skip_reason) for automatic browser opening on first-run Setup Wizard."""
+    cur_env = os.environ if env is None else env
+    cur_platform = sys.platform if platform is None else platform
+    cur_stdin = sys.stdin if stdin is None else stdin
+    cur_stdout = sys.stdout if stdout is None else stdout
+    cur_modules = sys.modules if modules is None else modules
+
+    if any(_env_is_truthy(cur_env, k) for k in _CI_ENV_KEYS):
+        return False, "ci"
+    if any(str(cur_env.get(k, "") or "").strip() for k in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT")):
+        return False, "ssh"
+    if str(cur_env.get("PYTEST_CURRENT_TEST", "") or "").strip():
+        return False, "test_env"
+    if "unittest" in cur_modules or "pytest" in cur_modules:
+        return False, "test_runner"
+    if not cur_platform.startswith("win") and cur_platform != "darwin":
+        has_display = bool(
+            str(cur_env.get("DISPLAY", "") or "").strip()
+            or str(cur_env.get("WAYLAND_DISPLAY", "") or "").strip()
+        )
+        if not has_display:
+            return False, "headless_display"
+    if not _stream_is_tty(cur_stdout) or not _stream_is_tty(cur_stdin):
+        return False, "non_tty"
+    return True, ""
+
+
+def _should_open_browser(
+    args: argparse.Namespace,
+    *,
+    is_setup_wizard: bool,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    stdin: Any = None,
+    stdout: Any = None,
+    modules: Mapping[str, Any] | None = None,
+) -> bool:
+    if getattr(args, "exit_after_ready", False):
+        return False
+    open_pref = getattr(args, "open_browser", None)
+    if open_pref is False:
+        return False
+    if open_pref is True:
+        return True
+    if not is_setup_wizard:
+        return False
+    allowed, _reason = _can_auto_open_browser(
+        env=env,
+        platform=platform,
+        stdin=stdin,
+        stdout=stdout,
+        modules=modules,
+    )
+    return allowed
+
+
+def _try_open_browser(url: str) -> bool:
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
 
 
 def _print_no_tunnel_hint() -> None:
@@ -379,11 +510,49 @@ def _is_ephemeral_url(url: str) -> bool:
     return host == "trycloudflare.com" or host.endswith(".trycloudflare.com")
 
 
-def _sync_runtime_public_url(port: int, token: str, public_url: str, *, persist: bool) -> bool:
-    """Hot-sync live tunnel URL into the running gateway without touching UI CSRF."""
+def _is_non_loopback_https_url(url: str | None) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _sync_runtime_public_url(
+    port: int,
+    token: str,
+    public_url: str | None = None,
+    *,
+    persist: bool = False,
+    tunnel_status: str | None = None,
+    tunnel_detail: str = "",
+) -> bool:
+    """Hot-sync live tunnel URL and/or tunnel_status into the running gateway without touching UI CSRF."""
     if not token:
         return False
-    payload = json.dumps({"public_url": public_url, "persist": bool(persist)}).encode("utf-8")
+    body: dict[str, Any] = {}
+    if public_url is not None:
+        body["public_url"] = public_url
+        body["persist"] = bool(persist)
+    if tunnel_status is not None:
+        body["tunnel_status"] = tunnel_status
+        body["tunnel_detail"] = tunnel_detail
+    if not body:
+        return False
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/_local/api/runtime-url",
         data=payload,
@@ -407,23 +576,164 @@ def _sync_tunnel_after_start(
     env_map: dict[str, str],
     tunnel_mode: str,
     public_url: str,
+    *,
+    tunnel_status: str | None = None,
+    tunnel_detail: str = "",
 ) -> None:
     """
-    Sync live tunnel URL to the running gateway:
+    Sync live tunnel URL & status to the running gateway:
     - Persist TASK_GATEWAY_PUBLIC_URL ONLY for permanent Tailscale Funnel URLs.
     - NEVER persist ephemeral *.trycloudflare.com URLs into gateway.env.
     - Under --tunnel none, hot-clear stale *.trycloudflare.com URLs in runtime memory.
     """
     if public_url:
         is_funnel = (tunnel_mode == "funnel") and (not _is_ephemeral_url(public_url))
-        synced = _sync_runtime_public_url(port, token, public_url, persist=is_funnel)
+        eff_status = tunnel_status or ("ready" if _is_non_loopback_https_url(public_url) else "local_only")
+        synced = _sync_runtime_public_url(
+            port,
+            token,
+            public_url,
+            persist=is_funnel,
+            tunnel_status=eff_status,
+            tunnel_detail=tunnel_detail,
+        )
         if is_funnel and not synced and env_file.is_file():
             cfg.upsert_env_values(env_file, {"TASK_GATEWAY_PUBLIC_URL": public_url})
         return
-    if tunnel_mode == "none":
-        existing_pub = env_map.get("TASK_GATEWAY_PUBLIC_URL", "").strip()
-        if existing_pub and _is_ephemeral_url(existing_pub):
-            _sync_runtime_public_url(port, token, "", persist=False)
+    existing_pub = env_map.get("TASK_GATEWAY_PUBLIC_URL", "").strip()
+    if existing_pub and _is_ephemeral_url(existing_pub):
+        _sync_runtime_public_url(
+            port,
+            token,
+            "",
+            persist=False,
+            tunnel_status=tunnel_status or "local_only",
+            tunnel_detail=tunnel_detail,
+        )
+        return
+    if tunnel_status is not None:
+        _sync_runtime_public_url(
+            port,
+            token,
+            tunnel_status=tunnel_status,
+            tunnel_detail=tunnel_detail,
+        )
+
+
+def _boot_tunnel_with_status(
+    *,
+    port: int,
+    token: str,
+    env_file: Path,
+    env_map: dict[str, str],
+    requested_tunnel: str,
+    tunnel_mode: str,
+    configured_public_url: str,
+    validated_public_url: str,
+    tunnel_protocol: str,
+) -> tuple[str, subprocess.Popen | None, str, str]:
+    """Start tunnel (if requested), sync live tunnel_status transitions, and return (effective_public_url, proc, status, detail)."""
+    if tunnel_mode in ("quick", "funnel"):
+        needed_bin = "cloudflared" if tunnel_mode == "quick" else "tailscale"
+        if shutil.which(needed_bin):
+            start_detail = (
+                "Starting cloudflared quick tunnel..."
+                if tunnel_mode == "quick"
+                else "Starting Tailscale Funnel..."
+            )
+            _sync_runtime_public_url(
+                port,
+                token,
+                tunnel_status="starting",
+                tunnel_detail=start_detail,
+            )
+        info: dict[str, str] = {}
+        pub_url, cf_proc = _start_tunnel(
+            tunnel_mode,
+            port,
+            tunnel_protocol=tunnel_protocol,
+            status_out=info,
+        )
+        if pub_url and _is_non_loopback_https_url(pub_url):
+            _sync_tunnel_after_start(
+                port,
+                token,
+                env_file,
+                env_map,
+                tunnel_mode,
+                pub_url,
+                tunnel_status="ready",
+                tunnel_detail="",
+            )
+            return pub_url, cf_proc, "ready", ""
+
+        reason = info.get("reason", "")
+        detail = info.get("detail", "")
+        if reason == "missing_binary" and not shutil.which("cloudflared") and not shutil.which("tailscale"):
+            final_status = "local_only"
+            final_detail = detail or "Neither cloudflared nor tailscale found on PATH."
+        else:
+            final_status = "error"
+            final_detail = detail or f"Tunnel ({tunnel_mode}) failed to start."
+        _sync_tunnel_after_start(
+            port,
+            token,
+            env_file,
+            env_map,
+            tunnel_mode,
+            "",
+            tunnel_status=final_status,
+            tunnel_detail=final_detail,
+        )
+        return "", cf_proc, final_status, final_detail
+
+    eff_pub = configured_public_url if (configured_public_url and not _is_ephemeral_url(configured_public_url)) else ""
+    if eff_pub and _is_non_loopback_https_url(eff_pub):
+        if validated_public_url:
+            _sync_runtime_public_url(
+                port,
+                token,
+                eff_pub,
+                persist=True,
+                tunnel_status="ready",
+                tunnel_detail="",
+            )
+        else:
+            _sync_runtime_public_url(
+                port,
+                token,
+                tunnel_status="ready",
+                tunnel_detail="",
+            )
+        return eff_pub, None, "ready", ""
+
+    if eff_pub and validated_public_url:
+        detail = "Public URL must use https:// for cloud AI clients."
+        _sync_runtime_public_url(
+            port,
+            token,
+            eff_pub,
+            persist=True,
+            tunnel_status="local_only",
+            tunnel_detail=detail,
+        )
+        return eff_pub, None, "local_only", detail
+
+    if requested_tunnel == "auto" and not shutil.which("cloudflared") and not shutil.which("tailscale"):
+        local_detail = "Neither cloudflared nor tailscale found on PATH."
+    else:
+        local_detail = ""
+    _sync_tunnel_after_start(
+        port,
+        token,
+        env_file,
+        env_map,
+        "none",
+        "",
+        tunnel_status="local_only",
+        tunnel_detail=local_detail,
+    )
+    return eff_pub, None, "local_only", local_detail
 
 
 def _ensure_ripgreprc(home_dir: Path) -> None:
@@ -599,8 +909,8 @@ def _run_up(args: argparse.Namespace) -> int:
         if port_state == "gembridge":
             print(f"[INFO] GemBridge is already running on http://127.0.0.1:{port}/ui")
             print("       Run 'gembridge ui' to open it, 'gembridge status' to inspect, 'gembridge stop' to stop, or pass '--port <other>'.")
-            if getattr(args, "open_browser", False):
-                webbrowser.open(f"http://127.0.0.1:{port}/ui")
+            if getattr(args, "open_browser", None) is True:
+                _try_open_browser(f"http://127.0.0.1:{port}/ui")
             return 2
         if port_state == "other":
             sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
@@ -663,8 +973,8 @@ def _run_up(args: argparse.Namespace) -> int:
             print("=" * 64)
             if args.exit_after_ready:
                 return 0
-            if getattr(args, "open_browser", False):
-                webbrowser.open(f"http://127.0.0.1:{port}/ui")
+            if _should_open_browser(args, is_setup_wizard=True):
+                _try_open_browser(f"http://127.0.0.1:{port}/ui")
             print("Waiting for setup completion in /ui... (Press Ctrl+C to stop)")
 
             tunnel_started = False
@@ -674,7 +984,7 @@ def _run_up(args: argparse.Namespace) -> int:
                     sys.stderr.write(f"[ERROR] task_gateway.py exited unexpectedly (rc={gw_proc.returncode}).\n")
                     return 1
                 now_m = time.monotonic()
-                if not tunnel_started and (now_m - last_poll) >= 1.0:
+                if not tunnel_started and (now_m - last_poll) >= 0.5:
                     last_poll = now_m
                     ov = _fetch_local_overview(port)
                     if ov and ov.get("ok") and not ov.get("setup_required"):
@@ -690,18 +1000,19 @@ def _run_up(args: argparse.Namespace) -> int:
                         except ValueError:
                             cfg_pub = ""
                         t_mode = _resolve_tunnel_mode(args.tunnel, configured_public_url=cfg_pub)
-                        pub_url, cf_proc = _start_tunnel(
-                            t_mode,
-                            port,
+                        pub_url, cf_proc, _t_status, _t_detail = _boot_tunnel_with_status(
+                            port=port,
+                            token=setup_tok,
+                            env_file=env_file,
+                            env_map=post_env,
+                            requested_tunnel=args.tunnel,
+                            tunnel_mode=t_mode,
+                            configured_public_url=cfg_pub,
+                            validated_public_url=validated_public_url,
                             tunnel_protocol=getattr(args, "tunnel_protocol", "http2"),
                         )
                         if cf_proc is not None:
                             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
-                        _sync_tunnel_after_start(port, setup_tok, env_file, post_env, t_mode, pub_url)
-                        if not pub_url and cfg_pub and not _is_ephemeral_url(cfg_pub):
-                            if validated_public_url:
-                                _sync_runtime_public_url(port, setup_tok, cfg_pub, persist=True)
-                            pub_url = cfg_pub
                         mcp_ep = f"{pub_url}/mcp" if pub_url else f"http://127.0.0.1:{port}/mcp"
                         print("")
                         print("=" * 64)
@@ -717,6 +1028,7 @@ def _run_up(args: argparse.Namespace) -> int:
                         print("=" * 64)
                         if args.tunnel == "auto" and t_mode == "none" and not pub_url:
                             _print_no_tunnel_hint()
+                        _print_next_steps_footer()
                         print("Press Ctrl+C to stop GemBridge cleanly.")
                 time.sleep(0.3)
             return 0
@@ -861,8 +1173,8 @@ def _run_up(args: argparse.Namespace) -> int:
     if port_state == "gembridge":
         print(f"[INFO] GemBridge is already running on http://{probe_host}:{port}/ui")
         print("       Run 'gembridge ui' to open it, 'gembridge status' to inspect, 'gembridge stop' to stop, or pass '--port <other>'.")
-        if getattr(args, "open_browser", False):
-            webbrowser.open(f"http://{probe_host}:{port}/ui")
+        if getattr(args, "open_browser", None) is True:
+            _try_open_browser(f"http://{probe_host}:{port}/ui")
         return 2
     if port_state == "other":
         sys.stderr.write(f"[ERROR] Port {port} on {probe_host} is already in use by another process. Try --port {port + 1}.\n")
@@ -931,14 +1243,19 @@ def _run_up(args: argparse.Namespace) -> int:
             sys.stderr.write(f"[ERROR] GemBridge failed to become healthy on http://{probe_host}:{port}/health\n")
             return 1
 
-        public_url, cf_proc = _start_tunnel(
-            tunnel_mode,
-            port,
+        effective_public_url, cf_proc, _t_status, _t_detail = _boot_tunnel_with_status(
+            port=port,
+            token=token,
+            env_file=env_file,
+            env_map=env_map,
+            requested_tunnel=args.tunnel,
+            tunnel_mode=tunnel_mode,
+            configured_public_url=configured_public_url,
+            validated_public_url=validated_public_url,
             tunnel_protocol=getattr(args, "tunnel_protocol", "http2"),
         )
         if cf_proc is not None:
             _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
-        _sync_tunnel_after_start(port, token, env_file, env_map, tunnel_mode, public_url)
 
         prev_env_file = os.environ.get("LAGK_ENV_FILE")
         prev_home = os.environ.get("LAGK_HOME")
@@ -981,9 +1298,6 @@ def _run_up(args: argparse.Namespace) -> int:
             else (f"POWER MODE ({tools_cnt} MCP tools)" if allow_shell_eff else f"STANDARD SAFE ({tools_cnt} MCP tools)")
         )
 
-        effective_public_url = public_url
-        if not effective_public_url and configured_public_url and not _is_ephemeral_url(configured_public_url):
-            effective_public_url = configured_public_url
         mcp_endpoint = f"{effective_public_url}/mcp" if effective_public_url else f"http://127.0.0.1:{port}/mcp"
         print("=" * 64)
         print(f"  GemBridge v{_PKG_VERSION} is LIVE")
@@ -1011,10 +1325,11 @@ def _run_up(args: argparse.Namespace) -> int:
         print("=" * 64)
         if args.tunnel == "auto" and tunnel_mode == "none" and not effective_public_url:
             _print_no_tunnel_hint()
+        _print_next_steps_footer()
         if args.exit_after_ready:
             return 0
-        if getattr(args, "open_browser", False):
-            webbrowser.open(f"http://127.0.0.1:{port}/ui")
+        if _should_open_browser(args, is_setup_wizard=False):
+            _try_open_browser(f"http://127.0.0.1:{port}/ui")
         print("Press Ctrl+C to stop GemBridge cleanly.")
 
         while not stop_evt.is_set():
@@ -1128,7 +1443,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (zero writes, zero shell)")
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
     p_up.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN to clipboard")
-    p_up.add_argument("--open", dest="open_browser", action="store_true", help="Open Local Control Center (/ui) in default browser once ready")
+    p_up.add_argument(
+        "--open",
+        dest="open_browser",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Open Local Control Center (/ui) in default browser once ready (first-run Setup Wizard auto-opens unless --no-open)",
+    )
     p_up.add_argument("--allow-self-workspace", dest="allow_self_workspace", action="store_true", help=argparse.SUPPRESS)
     p_up.add_argument("--allow-broad-workspace", dest="allow_broad_workspace", action="store_true", help=argparse.SUPPRESS)
     p_up.add_argument("--exit-after-ready", action="store_true", help=argparse.SUPPRESS)

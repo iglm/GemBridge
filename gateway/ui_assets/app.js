@@ -66,6 +66,7 @@ let lastMemSummarySig = "";
 const boardDraft = { scope: "global", thread_id: "default", kind: "directive", to_author: "", body: "" };
 let activeGrantFamilyId = "";
 let memDialogState = { mode: "create", id: "", seq: 0 };
+let lastAutoExpandedTrustKey = "";
 
 let lastSig = {
   ovModes: "", glance: "", oauth: "", snippet: "",
@@ -181,6 +182,70 @@ function effectiveProfile(d) {
   if (d.read_only) return "readonly";
   if (d.allow_shell) return "power";
   return "standard";
+}
+
+function isLoopbackHttpUrl(u) {
+  const s = String(u || "").trim().toLowerCase();
+  return /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(s);
+}
+
+function isPublicHttpsUrl(u) {
+  const s = String(u || "").trim().toLowerCase();
+  if (!s.startsWith("https://")) return false;
+  return !/^https:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(s);
+}
+
+function resolveTunnelState(d) {
+  const mcpUrl = String((d && d.mcp_url) || ("http://127.0.0.1:" + ((d && d.port) || 8787) + "/mcp")).trim();
+  const rawStatus = String((d && d.tunnel_status) || "").trim().toLowerCase();
+  const detail = String((d && d.tunnel_detail) || "").trim();
+  const isLoopback = isLoopbackHttpUrl(mcpUrl);
+  const isHttpsPublic = isPublicHttpsUrl(mcpUrl);
+  if (rawStatus === "starting") {
+    return { status: "starting", detail, isLoopback, isHttpsPublic };
+  }
+  if (rawStatus === "error") {
+    return { status: "error", detail, isLoopback, isHttpsPublic };
+  }
+  if (rawStatus === "local_only") {
+    return { status: "local_only", detail, isLoopback, isHttpsPublic };
+  }
+  if (rawStatus === "ready") {
+    return { status: isHttpsPublic ? "ready" : "local_only", detail, isLoopback, isHttpsPublic };
+  }
+  return { status: isHttpsPublic ? "ready" : "local_only", detail, isLoopback, isHttpsPublic };
+}
+
+function computeHeroDotClass(d) {
+  const profile = effectiveProfile(d);
+  const paused = !!(d && d.writes_paused) && !(d && d.read_only);
+  const ro = !!(d && d.read_only) || profile === "readonly";
+  if (paused) return "dot paused";
+  if (ro) return "dot ro";
+  const ts = resolveTunnelState(d).status;
+  if (ts === "starting") return "dot info";
+  if (ts === "local_only" || ts === "error") return "dot warn";
+  return "dot";
+}
+
+function openEnclosingDetails(el) {
+  let cur = el;
+  while (cur) {
+    if (cur.tagName && String(cur.tagName).toUpperCase() === "DETAILS") {
+      cur.open = true;
+    }
+    cur = cur.parentElement;
+  }
+}
+
+function syncPairingOptionsButtonState() {
+  const btn = document.getElementById("btn-pairing-options");
+  if (!btn) return;
+  const aliasEl = document.getElementById("pairing-alias-input");
+  const profEl = document.getElementById("pairing-profile-select");
+  const hasAlias = !!(aliasEl && String(aliasEl.value || "").trim());
+  const hasProfile = !!(profEl && String(profEl.value || "inherit") !== "inherit");
+  btn.classList.toggle("is-configured", hasAlias || hasProfile);
 }
 
 function normalizeMounts(d) {
@@ -358,7 +423,7 @@ function applyStaticLabels() {
   setText("pause-title", L.pauseTitle);
   setText("btn-copy-url", L.copyMcp);
   setText("btn-edit-pub-url", L.editPubUrl);
-  setText("btn-copy-tok-hero", L.copyToken);
+  setText("btn-tunnel-set-url", L.tunnelSetUrlBtn);
   setText("btn-save-pub-url", L.save);
   setText("btn-clear-pub-url", L.pubUrlReset);
   setText("btn-cancel-pub-url", L.cancel);
@@ -370,6 +435,7 @@ function applyStaticLabels() {
   }
   setText("pairing-hint", L.pairHint);
   setText("pairing-active-hint", L.pairActiveHint);
+  setText("btn-pairing-options", L.pairOptionsBtn);
   setText("btn-copy-pair", L.pairCopyBtn);
   const pairAliasIn = document.getElementById("pairing-alias-input");
   if (pairAliasIn) pairAliasIn.placeholder = L.pairAliasPh;
@@ -453,11 +519,13 @@ function applyStaticLabels() {
   setText("ws-trust-title", L.wsTrustTitle);
   setText("ws-trust-desc", L.wsTrustDesc);
   setText("ws-trust-current-btn", L.wsTrustCurrentBtn);
+  setText("ws-trust-browse-btn", L.browseShort);
   setText("ws-trust-add-btn", L.wsTrustAddBtn);
   const trustInp = document.getElementById("ws-trust-input");
   if (trustInp && L.wsTrustPlaceholder) trustInp.placeholder = L.wsTrustPlaceholder;
   setText("ws-skills-title", L.wsSkillsTitle);
   setText("ws-skills-desc", L.wsSkillsDesc);
+  setText("ws-skill-browse-btn", L.browseShort);
   setText("ws-skill-add-btn", L.wsTrustAddBtn);
   const skInp = document.getElementById("ws-skill-custom-input");
   if (skInp && L.wsSkillsPlaceholder) skInp.placeholder = L.wsSkillsPlaceholder;
@@ -720,7 +788,10 @@ function applyStaticLabels() {
     setText("hero-heading", L.heroReady);
     setText("hero-pill-text", L.stateOnline);
     setText("hero-tools-pill", "0 " + L.toolsUnit);
-    if (heroRoPill && L.ovRoHintsOff) heroRoPill.textContent = L.ovRoHintsOff;
+    if (heroRoPill && L.ovRoHintsOff) {
+      heroRoPill.textContent = L.ovRoHintsOff;
+      heroRoPill.hidden = true;
+    }
     setText("pause-sub", L.pauseSub);
     setText("oauth-count-pill", "0 " + L.activeTokUnit);
     setText("ws-desktop-badge", L.wsDesktopBadgeOff);
@@ -1272,25 +1343,73 @@ function renderOverview(d) {
   const heroCard = document.getElementById("hero-card");
   heroCard.classList.toggle("is-paused", paused);
 
+  const tunnelState = resolveTunnelState(d);
   const heroPill = document.getElementById("hero-pill");
   const heroDot = document.getElementById("hero-dot");
   const railDot = document.getElementById("rail-dot");
   const modeObj = L.modes.find(x => x.id === profile);
-  heroPill.className = "pill " + (paused ? "danger" : (ro ? "warn" : ""));
-  heroDot.className = "dot " + (paused ? "paused" : (ro ? "ro" : ""));
+  heroPill.className = "pill " + (paused ? "danger" : (ro ? "warn" : (tunnelState.status === "starting" ? "info" : "")));
+  heroDot.className = computeHeroDotClass(d);
   railDot.className = isGatewayOffline ? "dot offline" : heroDot.className;
 
   setText("hero-pill-text", paused ? L.statePaused : (modeObj ? modeObj.name : L.stateOnline));
-  setText("hero-heading", ro ? L.heroRO : (paused ? L.heroPaused : L.heroReady));
+  const heroHeadingText = ro
+    ? L.heroRO
+    : paused
+      ? L.heroPaused
+      : tunnelState.status === "starting"
+        ? L.heroTunnelStarting
+        : tunnelState.status === "error"
+          ? L.heroTunnelError
+          : tunnelState.status === "local_only"
+            ? L.heroLocalOnly
+            : L.heroReady;
+  setText("hero-heading", heroHeadingText);
   setText("hero-tools-pill", String(d.mcp_tools_count ?? 0) + " " + L.toolsUnit);
   const heroRoPill = document.getElementById("hero-ro-hints-pill");
   if (heroRoPill) {
     const roHintsOn = !!d.mcp_readonly_hints_all;
+    heroRoPill.hidden = !roHintsOn;
     heroRoPill.className = roHintsOn ? "pill ok" : "pill";
     heroRoPill.textContent = roHintsOn ? L.ovRoHintsOn : L.ovRoHintsOff;
     if (L.ovRoHintsTitle) heroRoPill.title = L.ovRoHintsTitle;
   }
   setText("ov-mcp-url", d.mcp_url || ("http://127.0.0.1:" + d.port + "/mcp"));
+  const tunnelBanner = document.getElementById("ov-tunnel-banner");
+  if (tunnelBanner) {
+    const tunnelDetEl = document.getElementById("ov-tunnel-detail");
+    if (tunnelState.status === "ready") {
+      tunnelBanner.hidden = true;
+      tunnelBanner.className = "panel-row tunnel-banner";
+      if (tunnelDetEl) {
+        tunnelDetEl.hidden = true;
+        tunnelDetEl.textContent = "";
+      }
+    } else {
+      tunnelBanner.hidden = false;
+      const toneCls = tunnelState.status === "starting"
+        ? "is-info"
+        : (tunnelState.status === "error" ? "is-danger" : "is-warn");
+      tunnelBanner.className = "panel-row tunnel-banner " + toneCls;
+      setText(
+        "ov-tunnel-title",
+        tunnelState.status === "starting"
+          ? L.tunnelStartingTitle
+          : (tunnelState.status === "error" ? L.tunnelErrorTitle : L.tunnelLocalTitle)
+      );
+      setText(
+        "ov-tunnel-desc",
+        tunnelState.status === "starting"
+          ? L.tunnelStartingDesc
+          : (tunnelState.status === "error" ? L.tunnelErrorDesc : L.tunnelLocalDesc)
+      );
+      if (tunnelDetEl) {
+        tunnelDetEl.hidden = !tunnelState.detail;
+        tunnelDetEl.textContent = tunnelState.detail || "";
+      }
+      setText("btn-tunnel-set-url", L.tunnelSetUrlBtn);
+    }
+  }
   renderConnectSnippet();
 
   const pauseBox = document.getElementById("pause-box");
@@ -1315,6 +1434,7 @@ function renderOverview(d) {
   const wsBase = (!wsTrimmed || /^[A-Za-z]:$/.test(wsTrimmed))
     ? wsRaw
     : (wsTrimmed.split(/[\\/]/).pop() || wsRaw);
+  const cps = Array.isArray(d.checkpoints) ? d.checkpoints : [];
   const hub = normalizeHub(d);
   const enabledHub = hub.servers.filter(s => s.enabled !== false).length;
   const procs = Array.isArray(d.procs) ? d.procs : [];
@@ -1323,15 +1443,23 @@ function renderOverview(d) {
   const activeJobs = jobs.filter(j => j.status === "running" || j.status === "queued").length;
 
   const glanceData = [
-    { view: "workspace", k: L.glanceWs, v: wsBase },
-    { view: "hub", k: L.glanceHub, v: t("glanceHubVal", { en: enabledHub, tot: hub.servers.length }) },
-    { view: "runtime", k: L.glanceRt, v: t("glanceRtVal", { pr: runningProcs, jb: activeJobs }) }
+    { id: "btn-ov-glance-undo", view: "activity", k: L.glanceUndo, v: t("glanceUndoVal", { n: cps.length }) },
+    { id: "btn-ov-glance-hub", view: "hub", k: L.glanceHub, v: t("glanceHubVal", { en: enabledHub, tot: hub.servers.length }) },
+    { id: "btn-ov-glance-rt", view: "runtime", k: L.glanceRt, v: t("glanceRtVal", { pr: runningProcs, jb: activeJobs }) }
   ];
-  const gSig = currentLang + "|" + JSON.stringify(glanceData);
+  const gSig = currentLang + "|" + wsRaw + "|" + wsBase + "|" + JSON.stringify(glanceData);
   if (gSig !== lastSig.glance) {
     lastSig.glance = gSig;
-    document.getElementById("ov-glance").innerHTML = glanceData.map(g =>
-      '<button type="button" class="glance-tile" data-action="jump-view" data-view="' + esc(g.view) + '">' +
+    const wsTileHtml =
+      '<div class="glance-tile glance-tile-split">' +
+        '<button type="button" class="glance-main-btn" data-action="jump-view" data-view="workspace" title="' + esc(wsRaw) + '">' +
+          '<div class="glance-k">' + esc(L.glanceWs) + '</div>' +
+          '<div class="glance-v">' + esc(wsBase) + '</div>' +
+        '</button>' +
+        '<button type="button" class="btn btn-xs glance-act-btn" id="btn-ov-change-ws" data-action="open-folder" data-target="workspace" aria-label="' + esc(L.glanceWsChangeAria || L.browse) + '">' + esc(L.browse) + '</button>' +
+      '</div>';
+    document.getElementById("ov-glance").innerHTML = wsTileHtml + glanceData.map(g =>
+      '<button type="button" class="glance-tile" id="' + esc(g.id) + '" data-action="jump-view" data-view="' + esc(g.view) + '">' +
         '<div style="min-width:0"><div class="glance-k">' + esc(g.k) + '</div><div class="glance-v">' + esc(g.v) + '</div></div>' +
         '<span class="fp-chev" aria-hidden="true">›</span>' +
       '</button>'
@@ -1498,6 +1626,25 @@ function renderWorkspace(d) {
     uiAccBadge.className = lanUiOn ? "pill ok" : "pill";
     uiAccBadge.textContent = lanUiOn ? L.wsUiAccessLan : L.wsUiAccessLocal;
   }
+  const accDeskSt = document.getElementById("ws-acc-desktop-status");
+  if (accDeskSt) {
+    if (roHintsOn) {
+      accDeskSt.hidden = false;
+      accDeskSt.className = "pill warn";
+      accDeskSt.textContent = L.wsRoHintsOn;
+    } else if (desktopOn) {
+      accDeskSt.hidden = false;
+      accDeskSt.className = isRO ? "pill warn" : "pill ok";
+      accDeskSt.textContent = isRO ? L.wsDesktopBadgeRO : L.wsDesktopBadgeOn;
+    } else if (lanUiOn) {
+      accDeskSt.hidden = false;
+      accDeskSt.className = "pill ok";
+      accDeskSt.textContent = L.wsUiAccessLan;
+    } else {
+      accDeskSt.hidden = true;
+      accDeskSt.textContent = "";
+    }
+  }
 
   // Context, Rules & Virtual Skills
   const autoCtxMode = String(d.auto_load_context || "auto").toLowerCase();
@@ -1526,6 +1673,16 @@ function renderWorkspace(d) {
   const trustCurBtn = document.getElementById("ws-trust-current-btn");
   if (trustCurBtn) {
     trustCurBtn.hidden = wsCtxTrusted || wsIsBroad || !d.workspace_root;
+  }
+  const trustRowEl = document.getElementById("ws-trust-row");
+  const trustAutoKey = String(d.workspace_root || "") + "|untrusted";
+  if (!wsCtxTrusted) {
+    if (trustRowEl && lastAutoExpandedTrustKey !== trustAutoKey) {
+      openEnclosingDetails(trustRowEl);
+      lastAutoExpandedTrustKey = trustAutoKey;
+    }
+  } else {
+    lastAutoExpandedTrustKey = "";
   }
   const trustChips = document.getElementById("ws-trust-chips");
   if (trustChips) {
@@ -1560,6 +1717,21 @@ function renderWorkspace(d) {
     skillsBadge.className = activeSkills.length > 0 ? "pill ok" : "pill";
     skillsBadge.textContent =
       activeSkills.length > 0 ? t("wsSkillsOnBadge", { n: activeSkills.length }) : L.wsSkillsOffBadge;
+  }
+  const accCtxSt = document.getElementById("ws-acc-context-status");
+  if (accCtxSt) {
+    if (!wsCtxTrusted) {
+      accCtxSt.hidden = false;
+      accCtxSt.className = "pill warn";
+      accCtxSt.textContent = L.wsTrustReqBadge;
+    } else if (activeSkills.length > 0) {
+      accCtxSt.hidden = false;
+      accCtxSt.className = "pill ok";
+      accCtxSt.textContent = t("wsSkillsOnBadge", { n: activeSkills.length });
+    } else {
+      accCtxSt.hidden = true;
+      accCtxSt.textContent = "";
+    }
   }
   const presetsBox = document.getElementById("ws-skill-presets");
   if (presetsBox) {
@@ -1622,6 +1794,17 @@ function renderWorkspace(d) {
       vBadge.textContent = L.wsVisionBadgeOff;
     }
   }
+  const accVisSt = document.getElementById("ws-acc-vision-status");
+  if (accVisSt) {
+    if (vProv === "off") {
+      accVisSt.hidden = true;
+      accVisSt.textContent = "";
+    } else {
+      accVisSt.hidden = false;
+      accVisSt.className = "pill ok";
+      accVisSt.textContent = vBadge ? vBadge.textContent : vProv;
+    }
+  }
   if (vMeta) {
     if (vProv === "off") {
       vMeta.hidden = true;
@@ -1660,6 +1843,12 @@ function renderWorkspace(d) {
           cur: fmtNum(estTok, currentLang),
           saveTurn: fmtNum(savePerTurn, currentLang)
         });
+  }
+  const accTokSt = document.getElementById("ws-acc-token-status");
+  if (accTokSt && tokBadge) {
+    accTokSt.hidden = false;
+    accTokSt.className = tokBadge.className;
+    accTokSt.textContent = tokBadge.textContent;
   }
   const tokStats = document.getElementById("ws-tok-stats");
   const hubTok = Number(tb.hub_est_tokens || 0);
@@ -2289,7 +2478,7 @@ function renderChromeAndBadges(d) {
 
   const railDot = document.getElementById("rail-dot");
   if (railDot) {
-    railDot.className = isGatewayOffline ? "dot offline" : ("dot " + (paused ? "paused" : (ro ? "ro" : "")));
+    railDot.className = isGatewayOffline ? "dot offline" : computeHeroDotClass(d);
   }
 
   const badgeOv = document.getElementById("nav-badge-overview");
@@ -2378,7 +2567,7 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.2";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.3";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -2476,7 +2665,15 @@ async function refresh(manual) {
 async function openFolderPicker(target, initialPath) {
   folderTarget = target;
   const L = tr();
-  setText("fp-title", target === "mount" ? L.fpTitleMount : (target === "hub-cwd" ? L.fpTitleCwd : L.fpTitleWs));
+  const fpTitles = {
+    mount: L.fpTitleMount,
+    "hub-cwd": L.fpTitleCwd,
+    "trust-root": L.fpTitleTrust || L.fpTitleDefault,
+    "skill-root": L.fpTitleSkill || L.fpTitleDefault,
+    workspace: L.fpTitleWs,
+    onboarding: L.fpTitleWs
+  };
+  setText("fp-title", fpTitles[target] || L.fpTitleDefault);
   setDlgErr("fp-err", "");
   document.getElementById("fp-filter-input").value = "";
   openModal("folder-dialog");
@@ -2551,6 +2748,20 @@ async function selectCurrentFolder() {
     closeModal("folder-dialog");
   } else if (folderTarget === "hub-cwd") {
     document.getElementById("ha-cwd").value = chosen;
+    closeModal("folder-dialog");
+  } else if (folderTarget === "trust-root") {
+    const inp = document.getElementById("ws-trust-input");
+    if (inp) {
+      inp.value = chosen;
+      try { inp.focus(); } catch (e) {}
+    }
+    closeModal("folder-dialog");
+  } else if (folderTarget === "skill-root") {
+    const inp = document.getElementById("ws-skill-custom-input");
+    if (inp) {
+      inp.value = chosen;
+      try { inp.focus(); } catch (e) {}
+    }
     closeModal("folder-dialog");
   }
 }
@@ -3069,14 +3280,14 @@ function buildConnectSnippet(tab) {
     return L.connectWebLine1 + "\nURL: " + url + "\n" + L.connectWebLine2;
   }
   if (tab === "cli") {
-    return 'claude mcp add --transport http gembridge "' + url + '" \\\n  --header "Authorization: Bearer <YOUR_TASK_GATEWAY_TOKEN>"';
+    return 'claude mcp add --transport http gembridge "' + url + '" \\\n  --header "Authorization: Bearer <YOUR_GATEWAY_TOKEN>"';
   }
   return JSON.stringify({
     mcpServers: {
       gembridge: {
         url: url,
         headers: {
-          Authorization: "Bearer <YOUR_TASK_GATEWAY_TOKEN>"
+          Authorization: "Bearer <YOUR_GATEWAY_TOKEN>"
         }
       }
     }
@@ -4014,6 +4225,7 @@ document.addEventListener("click", async (ev) => {
       setView("workspace");
       const row = document.getElementById("ws-ro-hints-row");
       const sw = document.getElementById("ws-ro-hints-switch");
+      if (row) openEnclosingDetails(row);
       if (row && typeof row.scrollIntoView === "function") {
         try { row.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) {}
       }
@@ -4029,6 +4241,20 @@ document.addEventListener("click", async (ev) => {
       const u = latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp");
       await copyText(u);
       showToast(t("toastCopiedUrl", { url: u }));
+      return;
+    }
+
+    if (act === "open-pub-url") {
+      const box = document.getElementById("pub-url-editor");
+      const inp = document.getElementById("pub-url-input");
+      if (!box || !inp) return;
+      box.hidden = false;
+      inp.value = String((latestData && latestData.public_url) || "");
+      if (typeof box.scrollIntoView === "function") {
+        try { box.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) {}
+      }
+      inp.focus();
+      inp.select();
       return;
     }
 
@@ -4071,6 +4297,21 @@ document.addEventListener("click", async (ev) => {
       const d = await apiPost("/_local/api/token", {});
       await copyText(d.token);
       showToast(L.toastCopiedTok);
+      return;
+    }
+
+    if (act === "toggle-pairing-options") {
+      const panel = document.getElementById("pairing-options-panel");
+      if (!panel) return;
+      const willOpen = panel.hidden;
+      panel.hidden = !willOpen;
+      actEl.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) {
+        const aliasIn = document.getElementById("pairing-alias-input");
+        if (aliasIn) {
+          try { aliasIn.focus(); } catch (e) {}
+        }
+      }
       return;
     }
 
@@ -4127,10 +4368,19 @@ document.addEventListener("click", async (ev) => {
 
     if (act === "open-folder") {
       const target = actEl.dataset.target || "workspace";
-      const initP = target === "onboarding"
-        ? document.getElementById("ob-ws-input").value.trim()
-        : (target === "mount" ? document.getElementById("mdlg-path").value.trim()
-        : (target === "hub-cwd" ? document.getElementById("ha-cwd").value.trim() : undefined));
+      let initP;
+      if (target === "onboarding") {
+        initP = (document.getElementById("ob-ws-input").value || "").trim();
+      } else if (target === "mount") {
+        initP = (document.getElementById("mdlg-path").value || "").trim();
+      } else if (target === "hub-cwd") {
+        initP = (document.getElementById("ha-cwd").value || "").trim();
+      } else if (target === "trust-root") {
+        const curTrust = (document.getElementById("ws-trust-input").value || "").trim();
+        initP = curTrust || (latestData && latestData.workspace_root) || "";
+      } else if (target === "skill-root") {
+        initP = (document.getElementById("ws-skill-custom-input").value || "").trim();
+      }
       await openFolderPicker(target, initP);
       return;
     }
@@ -4728,6 +4978,11 @@ if (gaAliasInput) {
     }
   });
 }
+
+const pairingAliasEl = document.getElementById("pairing-alias-input");
+if (pairingAliasEl) pairingAliasEl.addEventListener("input", syncPairingOptionsButtonState);
+const pairingProfileEl = document.getElementById("pairing-profile-select");
+if (pairingProfileEl) pairingProfileEl.addEventListener("change", syncPairingOptionsButtonState);
 
 const memSearchInput = document.getElementById("mem-search");
 if (memSearchInput) {
