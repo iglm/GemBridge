@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.12.0")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.12.2")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 
 _GEMINI_WEB_REDIRECT_HOSTS = frozenset(
@@ -196,7 +196,12 @@ def _remember_session_protocol_version(
             store.popitem(last=False)
 
 
-def forget_session_protocol_version(rt: MCPServerRuntime, session_id: str) -> None:
+def forget_session_protocol_version(
+    rt: MCPServerRuntime,
+    session_id: str,
+    *,
+    principal_key: str | None = None,
+) -> None:
     if not session_id:
         return
     lock = getattr(rt, "_session_clients_lock", None)
@@ -205,13 +210,21 @@ def forget_session_protocol_version(rt: MCPServerRuntime, session_id: str) -> No
             store = getattr(rt, "_session_proto_versions", None)
             if not store:
                 return
-            for k in [k for k in store if k[1] == session_id]:
+            for k in [
+                k
+                for k in store
+                if k[1] == session_id and (principal_key is None or k[0] == principal_key)
+            ]:
                 store.pop(k, None)
     else:
         store = getattr(rt, "_session_proto_versions", None)
         if not store:
             return
-        for k in [k for k in store if k[1] == session_id]:
+        for k in [
+            k
+            for k in store
+            if k[1] == session_id and (principal_key is None or k[0] == principal_key)
+        ]:
             store.pop(k, None)
 
 
@@ -245,6 +258,33 @@ def _lookup_session_protocol_version(rt: MCPServerRuntime | None, request: Reque
     return ""
 
 
+def _classify_mcp_client(request: Request) -> str:
+    """Return `'web_ai'` for known cloud Web-AI MCP clients, else `'local'`."""
+    req_state = getattr(request, "state", None)
+    caller = getattr(req_state, "caller_identity", None) if req_state is not None else None
+    if caller is not None:
+        if _is_web_ai_host(str(getattr(caller, "redirect_host", "") or "")):
+            return "web_ai"
+        if _is_web_ai_name(str(getattr(caller, "client_name", "") or "")):
+            return "web_ai"
+    if req_state is not None:
+        for attr in ("mcp_session_client_info_name", "mcp_session_client_name"):
+            if _is_web_ai_name(str(getattr(req_state, attr, "") or "")):
+                return "web_ai"
+    hdrs = getattr(request, "headers", None)
+    if hdrs is not None:
+        for hdr_name in ("origin", "referer"):
+            raw_hdr = (hdrs.get(hdr_name) or "").strip()
+            if raw_hdr:
+                try:
+                    host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
+                except Exception:
+                    host = ""
+                if _is_web_ai_host(host):
+                    return "web_ai"
+    return "local"
+
+
 def _should_emit_native_structured_content(
     request: Request,
     *,
@@ -269,29 +309,7 @@ def _should_emit_native_structured_content(
     if proto_ver in _LEGACY_STRUCTURED_CONTENT_VERSIONS:
         return False
 
-    req_state = getattr(request, "state", None)
-    caller = getattr(req_state, "caller_identity", None) if req_state is not None else None
-    if caller is not None:
-        if _is_web_ai_host(str(getattr(caller, "redirect_host", "") or "")):
-            return False
-        if _is_web_ai_name(str(getattr(caller, "client_name", "") or "")):
-            return False
-    if req_state is not None:
-        for attr in ("mcp_session_client_info_name", "mcp_session_client_name"):
-            if _is_web_ai_name(str(getattr(req_state, attr, "") or "")):
-                return False
-    hdrs = getattr(request, "headers", None)
-    if hdrs is not None:
-        for hdr_name in ("origin", "referer"):
-            raw_hdr = (hdrs.get(hdr_name) or "").strip()
-            if raw_hdr:
-                try:
-                    host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
-                except Exception:
-                    host = ""
-                if _is_web_ai_host(host):
-                    return False
-    return True
+    return _classify_mcp_client(request) != "web_ai"
 
 
 def _should_coalesce_text_blocks(request: Request) -> bool:
@@ -405,6 +423,8 @@ async def dispatch_internal(
         "x-forwarded-proto",
         "x-gembridge-client",
         "mcp-session-id",
+        "origin",
+        "referer",
     ):
         v = orig_request.headers.get(k)
         if v is not None:
@@ -429,11 +449,19 @@ async def dispatch_internal(
         "_orig_request": orig_request,
     }
     sub_req = Request(scope, _recv)
+    sub_req.state.mcp_client_class = _classify_mcp_client(orig_request)
+    sub_req.state.mcp_principal_key = rt._session_client_principal_key(orig_request)
+    raw_sid = (orig_request.headers.get("mcp-session-id") or "").strip()[:128]
+    if raw_sid:
+        sub_req.state.mcp_session_id = raw_sid
     orig_state = getattr(orig_request, "state", None)
     if orig_state is not None:
         sess_cname = getattr(orig_state, "mcp_session_client_name", None)
         if sess_cname:
             sub_req.state.mcp_session_client_name = sess_cname
+        sess_cinfo = getattr(orig_state, "mcp_session_client_info_name", None)
+        if sess_cinfo:
+            sub_req.state.mcp_session_client_info_name = sess_cinfo
         caller_ident = getattr(orig_state, "caller_identity", None)
         if caller_ident is not None:
             sub_req.state.caller_identity = caller_ident

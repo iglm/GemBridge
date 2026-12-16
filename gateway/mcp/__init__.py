@@ -69,6 +69,8 @@ class MCPServerRuntime:
         shutdown_event: asyncio.Event | None = None,
         notification_hub: MCPNotificationHub | None = None,
         on_tool_result: Callable[..., None] | None = None,
+        on_session_end: Callable[[str | None, str], None] | None = None,
+        on_principal_revoke: Callable[[str | None], None] | None = None,
         control_executor: concurrent.futures.Executor | None = None,
     ) -> None:
         self.oauth_store = oauth_store
@@ -95,6 +97,8 @@ class MCPServerRuntime:
         self.instance_id = str(instance_id or "").strip()
         self.shutdown_event = shutdown_event
         self.on_tool_result = on_tool_result
+        self.on_session_end = on_session_end
+        self.on_principal_revoke = on_principal_revoke
         self._control_executor = control_executor
 
         self._issued_sessions_lock = threading.Lock()
@@ -183,6 +187,11 @@ class MCPServerRuntime:
                 for k in stale_info:
                     self._session_client_info.pop(k, None)
             self._prune_write_sems_by_prefix(f"{p_key}:")
+            if callable(self.on_principal_revoke):
+                try:
+                    self.on_principal_revoke(p_key)
+                except Exception:
+                    pass
             return
         self.notify_hub.close_all()
         with self._issued_sessions_lock:
@@ -192,6 +201,18 @@ class MCPServerRuntime:
             self._session_client_info.clear()
         with self._write_sems_lock:
             self._write_sems.clear()
+        if callable(self.on_principal_revoke):
+            try:
+                self.on_principal_revoke(None)
+            except Exception:
+                pass
+
+    def notify_session_ended(self, principal_key: str | None, session_id: str) -> None:
+        if callable(self.on_session_end) and session_id:
+            try:
+                self.on_session_end(principal_key, session_id)
+            except Exception:
+                pass
 
     def bind_callbacks(self) -> None:
         if self.mcp_hub is not None:
@@ -424,6 +445,8 @@ def build_mcp_and_oauth_routes(
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
     on_tool_result: Callable[..., None] | None = None,
+    on_session_end: Callable[[str | None, str], None] | None = None,
+    on_principal_revoke: Callable[[str | None], None] | None = None,
     control_executor: concurrent.futures.Executor | None = None,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
@@ -452,6 +475,8 @@ def build_mcp_and_oauth_routes(
         shutdown_event=shutdown_event,
         notification_hub=notification_hub,
         on_tool_result=on_tool_result,
+        on_session_end=on_session_end,
+        on_principal_revoke=on_principal_revoke,
         control_executor=control_executor,
     )
     rt.bind_callbacks()

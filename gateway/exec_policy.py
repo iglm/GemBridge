@@ -49,6 +49,9 @@ from .security import (
     _is_sensitive_path,
     _resolve_relative_to_cwd,
     _resolve_relative_to_cwd_with_root,
+    classify_governance_write_policy,
+    is_protected_rule_dir_path,
+    validate_mutable_subtree,
 )
 
 _FALLBACK_WINDOWS_CORE_ENV_KEYS: frozenset[str] = frozenset(
@@ -853,7 +856,7 @@ def _validate_git_path_arg(
             if protected_root is not None and not disp_rel.startswith("@") and disp_rel.lower() in protected_root:
                 raise GatewayPermissionError(
                     f"Write protected governance file: {arg}",
-                    hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+                    hint="Root AGENTS.md, CLAUDE.md, and GEMINI.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
                 )
         return
     if allow_rev_colon and "/" not in s and "\\" not in s and ":" not in s and (s.endswith("...") or s.endswith("..")):
@@ -866,7 +869,7 @@ def _validate_git_path_arg(
     if protected_root is not None and not disp_rel.startswith("@") and disp_rel.lower() in protected_root:
         raise GatewayPermissionError(
             f"Write protected governance file: {arg}",
-            hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+            hint="Root AGENTS.md, CLAUDE.md, and GEMINI.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
         )
 
 
@@ -1287,7 +1290,9 @@ def _build_git_argv(
                     )
 
     elif subcmd in ("mv", "rm"):
-        for p_arg in (*non_flag_args, *post_dashdash_args):
+        all_args = [*non_flag_args, *post_dashdash_args]
+        _git_skip_dirs = (".git", "node_modules", ".venv", "venv", "__pycache__")
+        for p_arg in all_args:
             _validate_git_path_arg(
                 ctx,
                 p_arg,
@@ -1295,16 +1300,100 @@ def _build_git_argv(
                 for_write=True,
                 allow_rev_colon=False,
                 base_root=active_root,
-                effective_profile=effective_profile,
+                effective_profile=eff_prof_norm,
             )
+            if eff_prof_norm != "power":
+                src_cand = (effective_cwd / p_arg).resolve(strict=False)
+                if src_cand.is_dir():
+                    validate_mutable_subtree(
+                        ctx,
+                        src_cand,
+                        active_root,
+                        src_root_prefix=active_prefix,
+                        effective_profile=eff_prof_norm,
+                        check_links=False,
+                        check_sensitive=False,
+                        check_hardlinks=False,
+                        skip_dirs=_git_skip_dirs,
+                        action=f"git {subcmd}",
+                    )
+        if subcmd == "mv" and eff_prof_norm != "power" and len(all_args) >= 2:
+            dst_cand = (effective_cwd / all_args[-1]).resolve(strict=False)
+            dst_is_existing_dir = dst_cand.is_dir()
+            for src_arg in all_args[:-1]:
+                src_cand = (effective_cwd / src_arg).resolve(strict=False)
+                mapped_target = (dst_cand / src_cand.name) if dst_is_existing_dir else dst_cand
+                if src_cand.is_dir():
+                    validate_mutable_subtree(
+                        ctx,
+                        src_cand,
+                        active_root,
+                        dst_dir=mapped_target,
+                        dst_base_root=active_root,
+                        src_root_prefix=active_prefix,
+                        dst_root_prefix=active_prefix,
+                        effective_profile=eff_prof_norm,
+                        check_links=False,
+                        check_sensitive=False,
+                        check_hardlinks=False,
+                        skip_dirs=_git_skip_dirs,
+                        action="git mv",
+                    )
+                else:
+                    try:
+                        mapped_rel = mapped_target.relative_to(active_root.resolve(strict=False)).as_posix()
+                    except ValueError:
+                        mapped_rel = ""
+                    if mapped_rel:
+                        dst_gov = classify_governance_write_policy(
+                            ctx,
+                            mapped_rel,
+                            root_prefix=active_prefix,
+                            effective_profile=eff_prof_norm,
+                        )
+                        if dst_gov is not None:
+                            raise GatewayPermissionError(
+                                f"git mv into protected path '{mapped_rel}': {dst_gov[0]}",
+                                hint=dst_gov[1],
+                            )
 
     elif subcmd in ("checkout", "restore"):
-        protected_names = _effective_write_protected_root_files(ctx, effective_profile=effective_profile)
+        protected_names = _effective_write_protected_root_files(ctx, effective_profile=eff_prof_norm)
+        _git_skip_dirs = (".git", "node_modules", ".venv", "venv", "__pycache__")
         root_protected_present = (
             not active_prefix
             and effective_cwd == active_root
-            and any((active_root / nm).exists() for nm in ("AGENTS.md", "ACTIVE_SESSIONS.md", "CLAUDE.md") if nm.lower() in protected_names)
+            and any(
+                (active_root / nm).exists()
+                for nm in ("AGENTS.md", "ACTIVE_SESSIONS.md", "CLAUDE.md", "GEMINI.md")
+                if nm.lower() in protected_names
+            )
         )
+
+        def _check_git_restore_dir_subtree(p_arg_val: str) -> None:
+            if eff_prof_norm == "power":
+                return
+            tgt_cand = (effective_cwd / p_arg_val).resolve(strict=False)
+            if tgt_cand.is_dir():
+                validate_mutable_subtree(
+                    ctx,
+                    tgt_cand,
+                    active_root,
+                    src_root_prefix=active_prefix,
+                    effective_profile=eff_prof_norm,
+                    check_links=False,
+                    check_sensitive=False,
+                    check_hardlinks=False,
+                    skip_dirs=_git_skip_dirs,
+                    action=f"git {subcmd}",
+                )
+
+        def _rel_from_active_root(p_arg_val: str) -> str:
+            try:
+                return (effective_cwd / p_arg_val).resolve(strict=False).relative_to(active_root.resolve(strict=False)).as_posix()
+            except ValueError:
+                return p_arg_val
+
         for p_arg in post_dashdash_args:
             if p_arg in (".", "./") and root_protected_present:
                 raise GatewayPermissionError(
@@ -1318,20 +1407,25 @@ def _build_git_argv(
                 for_write=True,
                 allow_rev_colon=False,
                 base_root=active_root,
-                effective_profile=effective_profile,
+                effective_profile=eff_prof_norm,
             )
+            _check_git_restore_dir_subtree(p_arg)
         for p_arg in non_flag_args:
             if p_arg in (".", "./") and root_protected_present:
                 raise GatewayPermissionError(
                     f"git {subcmd} '.' at workspace root could overwrite write-protected governance files",
                     hint="Specify explicit file/directory paths or run inside a project subdirectory.",
                 )
-            if (
+            rel_probe = _rel_from_active_root(p_arg)
+            is_path_like = (
                 p_arg.lower() in protected_names
                 or p_arg.startswith(("/", "\\"))
                 or ".." in p_arg.replace("\\", "/").split("/")
+                or is_protected_rule_dir_path(p_arg)
+                or is_protected_rule_dir_path(rel_probe)
                 or (effective_cwd / p_arg).exists()
-            ):
+            )
+            if is_path_like:
                 _validate_git_path_arg(
                     ctx,
                     p_arg,
@@ -1339,8 +1433,9 @@ def _build_git_argv(
                     for_write=True,
                     allow_rev_colon=False,
                     base_root=active_root,
-                    effective_profile=effective_profile,
+                    effective_profile=eff_prof_norm,
                 )
+                _check_git_restore_dir_subtree(p_arg)
 
     elif subcmd == "add":
         for p_arg in (*non_flag_args, *post_dashdash_args):

@@ -153,13 +153,13 @@ def build_initialize_instructions(
             )
 
     spec_includes = (
-        "['tree','git','runtime','hub','memory','docs']"
+        "['tree','git','runtime','hub','memory','docs','skills']"
         if eff_builtin_memory
-        else "['tree','git','runtime','hub','docs']"
+        else "['tree','git','runtime','hub','docs','skills']"
     )
     parts.append(
-        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}) (docs=AGENTS.md/CLAUDE.md); "
-        "batch read/search/glob/outline/list/git in 1 RTT via files_search_batch or files_read_batch(symbol=...)."
+        f"Orient in 1 call via workspace_spec(path=..., include={spec_includes}) (docs=AGENTS.md/CLAUDE.md/GEMINI.md); "
+        "batch reads/searches/git via files_search_batch or files_read_batch(symbol=...)."
     )
     ext_mem_raw = st.get("external_memory_servers")
     ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []

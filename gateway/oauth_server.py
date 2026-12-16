@@ -38,7 +38,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Awaitable, Callable
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -80,6 +80,8 @@ MAX_OAUTH_CLIENTS = 200
 MAX_OAUTH_TOKENS = 500
 MAX_DCR_PER_IP_5M = 20
 MAX_FORM_BODY_BYTES = 32 * 1024
+SUPPORTED_TOKEN_AUTH_METHODS: tuple[str, ...] = ("none", "client_secret_post", "client_secret_basic")
+_CONFIDENTIAL_TOKEN_AUTH_METHODS: frozenset[str] = frozenset({"client_secret_post", "client_secret_basic"})
 
 RESERVED_ALIASES = frozenset(
     {
@@ -494,7 +496,9 @@ class OAuthStore:
                     client_id TEXT PRIMARY KEY,
                     client_name TEXT NOT NULL,
                     redirect_uris_json TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+                    client_secret_hash TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS oauth_csrf (
                     csrf_hash TEXT PRIMARY KEY,
@@ -545,6 +549,11 @@ class OAuthStore:
                 );
                 """
             )
+            clcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_clients)").fetchall()}
+            if "token_endpoint_auth_method" not in clcols:
+                conn.execute("ALTER TABLE oauth_clients ADD COLUMN token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none'")
+            if "client_secret_hash" not in clcols:
+                conn.execute("ALTER TABLE oauth_clients ADD COLUMN client_secret_hash TEXT NOT NULL DEFAULT ''")
             cols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_csrf)").fetchall()}
             if "binding_hash" not in cols:
                 conn.execute("ALTER TABLE oauth_csrf ADD COLUMN binding_hash TEXT NOT NULL DEFAULT ''")
@@ -643,15 +652,40 @@ class OAuthStore:
                 self._dcr_hits.pop(oldest, None)
             return True
 
-    def register_client(self, client_name: str, redirect_uris: list[str]) -> dict[str, Any]:
+    def register_client(
+        self,
+        client_name: str,
+        redirect_uris: list[str],
+        *,
+        token_endpoint_auth_method: str = "none",
+    ) -> dict[str, Any]:
+        auth_method = str(token_endpoint_auth_method or "none").strip()
+        if auth_method not in SUPPORTED_TOKEN_AUTH_METHODS:
+            raise ValueError(f"Unsupported token_endpoint_auth_method: {auth_method!r}")
         client_id = f"lagk_cli_{secrets.token_hex(12)}"
+        client_secret = ""
+        client_secret_hash = ""
+        if auth_method in _CONFIDENTIAL_TOKEN_AUTH_METHODS:
+            client_secret = f"lagk_cs_{secrets.token_hex(32)}"
+            client_secret_hash = _sha256_hex(client_secret)
         now = time.time()
         with self._db_lock:
             conn = self._connect()
             try:
                 conn.execute(
-                    "INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at) VALUES (?,?,?,?)",
-                    (client_id, client_name[:120], json.dumps(redirect_uris, ensure_ascii=False), now),
+                    """
+                    INSERT INTO oauth_clients
+                      (client_id, client_name, redirect_uris_json, created_at, token_endpoint_auth_method, client_secret_hash)
+                    VALUES (?,?,?,?,?,?)
+                    """,
+                    (
+                        client_id,
+                        client_name[:120],
+                        json.dumps(redirect_uris, ensure_ascii=False),
+                        now,
+                        auth_method,
+                        client_secret_hash,
+                    ),
                 )
                 conn.execute(
                     """
@@ -666,15 +700,19 @@ class OAuthStore:
                 conn.commit()
             finally:
                 conn.close()
-        return {
+        resp: dict[str, Any] = {
             "client_id": client_id,
             "client_name": client_name[:120],
             "client_id_issued_at": int(now),
             "redirect_uris": redirect_uris,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
+            "token_endpoint_auth_method": auth_method,
         }
+        if client_secret:
+            resp["client_secret"] = client_secret
+            resp["client_secret_expires_at"] = 0
+        return resp
 
     def get_client(self, client_id: str) -> dict[str, Any] | None:
         if not client_id:
@@ -688,9 +726,69 @@ class OAuthStore:
                 "client_id": row["client_id"],
                 "client_name": row["client_name"],
                 "redirect_uris": json.loads(row["redirect_uris_json"]),
+                "token_endpoint_auth_method": str(row["token_endpoint_auth_method"] or "none"),
+                "client_secret_hash": str(row["client_secret_hash"] or ""),
             }
         finally:
             conn.close()
+
+    def get_refresh_token_client_id(self, refresh_token: str) -> str:
+        if not refresh_token:
+            return ""
+        rh = _sha256_hex(refresh_token)
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT client_id FROM oauth_tokens WHERE refresh_hash=?", (rh,)).fetchone()
+            return str(row["client_id"] or "") if row else ""
+        finally:
+            conn.close()
+
+    def verify_client_credentials(
+        self,
+        *,
+        client_id: str,
+        client_secret: str,
+        auth_scheme: str,
+        refresh_token: str = "",
+    ) -> tuple[bool, str, str]:
+        """Verify confidential client credentials for /oauth/token (RFC 6749 §2.3 / RFC 7591).
+
+        Returns (ok, error_code, error_description).
+        """
+        client = self.get_client(client_id) if client_id else None
+        owner_client = None
+        if refresh_token:
+            owner_cid = self.get_refresh_token_client_id(refresh_token)
+            if owner_cid:
+                if owner_cid == client_id and client is not None:
+                    owner_client = client
+                else:
+                    owner_client = self.get_client(owner_cid)
+
+        # If a refresh token belongs to a confidential client, caller MUST authenticate as that client.
+        if owner_client is not None and owner_client["token_endpoint_auth_method"] in _CONFIDENTIAL_TOKEN_AUTH_METHODS:
+            target = owner_client
+            if not client_id or client_id != target["client_id"]:
+                return False, "invalid_client", "Confidential client authentication required."
+        elif client is None:
+            if auth_scheme in ("basic", "post"):
+                return False, "invalid_client", "Unknown client_id."
+            return True, "", ""
+        else:
+            target = client
+
+        reg_method = str(target.get("token_endpoint_auth_method") or "none")
+        secret_hash = str(target.get("client_secret_hash") or "")
+        if reg_method in _CONFIDENTIAL_TOKEN_AUTH_METHODS:
+            if reg_method == "client_secret_basic" and auth_scheme != "basic":
+                return False, "invalid_client", "Client must authenticate using client_secret_basic."
+            if reg_method == "client_secret_post" and auth_scheme != "post":
+                return False, "invalid_client", "Client must authenticate using client_secret_post."
+            if not client_secret or not secret_hash:
+                return False, "invalid_client", "Missing client_secret."
+            if not hmac.compare_digest(_sha256_hex(client_secret), secret_hash):
+                return False, "invalid_client", "Invalid client_secret."
+        return True, "", ""
 
     def create_pairing_code(
         self,
@@ -1906,15 +2004,31 @@ def _resolve_public_base_url(
     return f"{scheme}://{host}"
 
 
-def _extract_basic_client_id(request: Request) -> str:
+def _extract_basic_client_credentials(request: Request) -> tuple[bool, bool, str, str]:
+    """Parse RFC 6749 §2.3.1 HTTP Basic client credentials.
+
+    Returns (present, valid, client_id, client_secret).
+    """
     auth = request.headers.get("authorization", "")
-    if not auth.startswith("Basic "):
-        return ""
+    if len(auth) < 6 or auth[:6].lower() != "basic ":
+        return False, True, "", ""
+    token = auth[6:].strip()
+    if not token:
+        return True, False, "", ""
     try:
-        decoded = base64.b64decode(auth[6:].strip()).decode("utf-8", errors="replace")
-        return decoded.split(":", 1)[0]
+        raw_bytes = base64.b64decode(token.encode("ascii"), validate=True)
+        decoded = raw_bytes.decode("utf-8")
     except Exception:
-        return ""
+        return True, False, "", ""
+    if ":" not in decoded:
+        return True, False, "", ""
+    raw_cid, raw_sec = decoded.split(":", 1)
+    return True, True, unquote_plus(raw_cid), unquote_plus(raw_sec)
+
+
+def _extract_basic_client_id(request: Request) -> str:
+    present, valid, cid, _sec = _extract_basic_client_credentials(request)
+    return cid if (present and valid) else ""
 
 
 async def _read_bounded_bytes(request: Request, max_bytes: int) -> bytes:
@@ -2542,11 +2656,48 @@ def build_oauth_routes(
                 )
             clean_uris.append(u.strip())
 
+        raw_auth_method = body.get("token_endpoint_auth_method")
+        if raw_auth_method is None or (isinstance(raw_auth_method, str) and not raw_auth_method.strip()):
+            auth_method = "none"
+        elif isinstance(raw_auth_method, str) and raw_auth_method.strip() in SUPPORTED_TOKEN_AUTH_METHODS:
+            auth_method = raw_auth_method.strip()
+        else:
+            return _no_store_json(
+                {
+                    "error": "invalid_client_metadata",
+                    "error_description": "Unsupported token_endpoint_auth_method. Supported: none, client_secret_post, client_secret_basic.",
+                },
+                status_code=400,
+                request=request,
+                allow_methods="POST, OPTIONS",
+            )
+
         client_name = str(body.get("client_name") or "Remote MCP Client").strip() or "Remote MCP Client"
-        reg = await run_in_control_executor(
-            oauth_store.register_client, client_name, clean_uris, executor=control_executor
+        if auth_method == "none":
+            reg = await run_in_control_executor(
+                oauth_store.register_client, client_name, clean_uris, executor=control_executor
+            )
+        else:
+            reg = await run_in_control_executor(
+                functools.partial(
+                    oauth_store.register_client,
+                    client_name,
+                    clean_uris,
+                    token_endpoint_auth_method=auth_method,
+                ),
+                executor=control_executor,
+            )
+        audit_event(
+            ip,
+            "POST",
+            "/oauth/register",
+            201,
+            {
+                "client_id": reg["client_id"],
+                "client_name": reg["client_name"],
+                "token_endpoint_auth_method": reg.get("token_endpoint_auth_method", "none"),
+            },
         )
-        audit_event(ip, "POST", "/oauth/register", 201, {"client_id": reg["client_id"], "client_name": reg["client_name"]})
         return _no_store_json(reg, status_code=201, request=request, allow_methods="POST, OPTIONS")
 
     async def _validate_authorize_params(params: dict[str, str], base_url: str) -> tuple[dict[str, Any] | None, str, str]:
@@ -2855,13 +3006,63 @@ def build_oauth_routes(
             )
 
         grant_type = params.get("grant_type", "")
-        cid = params.get("client_id", "") or _extract_basic_client_id(request)
+        basic_present, basic_valid, basic_cid, basic_sec = _extract_basic_client_credentials(request)
+        body_cid = params.get("client_id", "")
+        body_sec = params.get("client_secret", "")
+        if basic_present and not basic_valid:
+            return _no_store_json(
+                {"error": "invalid_client", "error_description": "Malformed Basic Authorization header"},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="gembridge"'},
+                request=request,
+                allow_methods="POST, OPTIONS",
+            )
+        if basic_present and body_sec:
+            return _no_store_json(
+                {"error": "invalid_request", "error_description": "Multiple client authentication methods must not be used"},
+                status_code=400,
+                request=request,
+                allow_methods="POST, OPTIONS",
+            )
+        if basic_present and body_cid and body_cid != basic_cid:
+            return _no_store_json(
+                {"error": "invalid_request", "error_description": "Conflicting client_id between Authorization header and request body"},
+                status_code=400,
+                request=request,
+                allow_methods="POST, OPTIONS",
+            )
+        if basic_present:
+            cid, csec, auth_scheme = basic_cid, basic_sec, "basic"
+        elif body_sec:
+            cid, csec, auth_scheme = body_cid, body_sec, "post"
+        else:
+            cid, csec, auth_scheme = body_cid, "", "none"
 
         if grant_type == "authorization_code":
             if oauth_is_limited(ip):
                 return _no_store_json(
                     {"error": "invalid_request", "error_description": "Rate limited"},
                     status_code=429,
+                    request=request,
+                    allow_methods="POST, OPTIONS",
+                )
+            cred_ok, cred_err, cred_desc = await run_in_control_executor(
+                functools.partial(
+                    oauth_store.verify_client_credentials,
+                    client_id=cid,
+                    client_secret=csec,
+                    auth_scheme=auth_scheme,
+                ),
+                executor=control_executor,
+            )
+            if not cred_ok:
+                oauth_record_fail(ip)
+                audit_event(ip, "POST", "/oauth/token", 401, {"grant_type": grant_type, "result": "invalid_client", "client_id": cid[:48]})
+                hdrs = {"WWW-Authenticate": 'Basic realm="gembridge"'} if (basic_present or "client_secret_basic" in cred_desc) else None
+                return _no_store_json(
+                    {"error": cred_err or "invalid_client", "error_description": cred_desc or "Client authentication failed"},
+                    status_code=401,
+                    headers=hdrs,
                     request=request,
                     allow_methods="POST, OPTIONS",
                 )
@@ -2898,6 +3099,27 @@ def build_oauth_routes(
             )
 
         if grant_type == "refresh_token":
+            cred_ok, cred_err, cred_desc = await run_in_control_executor(
+                functools.partial(
+                    oauth_store.verify_client_credentials,
+                    client_id=cid,
+                    client_secret=csec,
+                    auth_scheme=auth_scheme,
+                    refresh_token=params.get("refresh_token", ""),
+                ),
+                executor=control_executor,
+            )
+            if not cred_ok:
+                record_auth_failure(ip)
+                audit_event(ip, "POST", "/oauth/token", 401, {"grant_type": grant_type, "result": "invalid_client", "client_id": cid[:48]})
+                hdrs = {"WWW-Authenticate": 'Basic realm="gembridge"'} if (basic_present or "client_secret_basic" in cred_desc) else None
+                return _no_store_json(
+                    {"error": cred_err or "invalid_client", "error_description": cred_desc or "Client authentication failed"},
+                    status_code=401,
+                    headers=hdrs,
+                    request=request,
+                    allow_methods="POST, OPTIONS",
+                )
             tok = await run_in_control_executor(
                 functools.partial(
                     oauth_store.refresh,

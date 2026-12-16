@@ -1923,8 +1923,8 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                     self.assertIn("delegated to external memory MCP", instr2)
                     self.assertIn("magpie-memory", instr2)
                     self.assertIn("collab_board", instr2)
-                    self.assertNotIn("include=['tree','git','runtime','hub','memory','docs']", instr2)
-                    self.assertIn("include=['tree','git','runtime','hub','docs']", instr2)
+                    self.assertNotIn("include=['tree','git','runtime','hub','memory','docs','skills']", instr2)
+                    self.assertIn("include=['tree','git','runtime','hub','docs','skills']", instr2)
                     self.assertNotIn("when calling memory tools", instr2)
                     self.assertIn("auto-promote to background hub_* jobs", instr2)
 

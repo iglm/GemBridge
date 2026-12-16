@@ -24,9 +24,9 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "include": {
                     "type": "array",
-                    "maxItems": 7,
-                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "docs"]},
-                    "description": "Sections: tree, git, runtime, ports, hub, memory, docs.",
+                    "maxItems": 8,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory", "docs", "skills"]},
+                    "description": "Sections: tree, git, runtime, ports, hub, memory, docs, skills.",
                 },
                 "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
                 "path": {"type": "string", "description": "Subdir or @mount to scope tree/git/memory."},
@@ -149,6 +149,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "end_line": {"type": "integer", "minimum": 1},
                 "line_numbers": {"type": "boolean", "default": False, "description": "Prefix 'L<n>: '."},
                 "known_etag": {"type": "string", "description": "Prior files_read ETag; unchanged returns receipt only."},
+                "include_rules": {"type": "boolean"},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -179,6 +180,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                 },
                 "line_numbers": {"type": "boolean", "default": False},
+                "include_rules": {"type": "boolean"},
             },
             "required": ["items"],
             "additionalProperties": False,

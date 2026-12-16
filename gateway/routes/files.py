@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse
 from .. import code_tools
 from .. import vision_bridge
 from ..context import PY_SEARCH_SKIP_DIRS, GatewayContext
+from ..context_substrate import attach_workspace_context
 from ..exec_policy import (
     _build_git_argv,
     _decode_bytes,
@@ -65,6 +66,7 @@ from ..security import (
     resolve_effective_profile,
     resolve_workspace_path,
     resolve_workspace_path_with_root,
+    validate_mutable_subtree,
 )
 from ._common import (
     _finalize_patch_with_verify,
@@ -428,7 +430,9 @@ def _execute_files_read_sync(
     known_etag: Any = None,
 ) -> tuple[int, dict[str, Any], dict[str, Any]]:
     """Resolve, read (slice or symbol), redact, and compute ETag off the asyncio event loop."""
-    resolved, rel = resolve_workspace_path(ctx, raw_path, must_exist=True, reject_links=True)
+    resolved, rel, read_base_root, read_root_prefix = resolve_workspace_path_with_root(
+        ctx, raw_path, must_exist=True, reject_links=True, allow_virtual_skills=True
+    )
     if not resolved.is_file():
         return 400, {"ok": False, "error": "Not a file"}, {}
     matched_symbol: dict[str, Any] | None = None
@@ -479,7 +483,12 @@ def _execute_files_read_sync(
     )
     content = ctx.redact("\n".join(formatted_lines))
     etag = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
-    audit_meta: dict[str, Any] = {"path": rel, "lines": f"{start_line}-{actual_end}"}
+    audit_meta: dict[str, Any] = {
+        "path": rel,
+        "lines": f"{start_line}-{actual_end}",
+        "_resolved": resolved,
+        "_is_virtual_skill": read_root_prefix.lower().startswith("@skill:"),
+    }
     if matched_symbol is not None:
         audit_meta["symbol"] = matched_symbol.get("name")
     resp_payload: dict[str, Any] = {
@@ -492,6 +501,14 @@ def _execute_files_read_sync(
         "next_start_line": next_start,
         "etag": etag,
     }
+    if not (isinstance(known_etag, str) and known_etag == etag):
+        if resolved.name.lower() == "skill.md" and ctx.context_engine is not None:
+            try:
+                sk_res_list = ctx.context_engine.list_skill_resources(ctx, resolved, read_base_root, read_root_prefix)
+                if sk_res_list:
+                    resp_payload["skill_resources"] = sk_res_list
+            except Exception:
+                pass
     if isinstance(known_etag, str) and known_etag == etag:
         resp_payload["unchanged"] = True
         resp_payload["saved_chars"] = len(content)
@@ -529,7 +546,7 @@ async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONRespon
 
         def _do_list() -> tuple[str, list[dict[str, str]], bool, bool, list[str]] | None:
             resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(
-                ctx, path_raw, must_exist=True
+                ctx, path_raw, must_exist=True, allow_virtual_skills=True
             )
             if not resolved.is_dir():
                 return None
@@ -565,6 +582,21 @@ async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONRespon
                 f"Directory listing {'timed out' if timed_out else 'truncated'} at {len(entries)} entries; "
                 "narrow path or reduce depth."
             )
+        if not rel.lower().startswith("@skill:"):
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        attach_workspace_context,
+                        ctx,
+                        request,
+                        resp_body,
+                        trigger="list",
+                        target_rel_paths=[rel],
+                    ),
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
         return JSONResponse(resp_body)
     except PermissionError as e:
         audit_event(ctx, ip, "GET", "/v1/files/list", 403, {"error": str(e)})
@@ -753,7 +785,9 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                     max_syms = max(1, min(500, int(q.get("max_symbols", 150) or 150)))
 
                     def _do_out() -> dict[str, Any]:
-                        resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
+                        resolved, rel = resolve_workspace_path(
+                            ctx, raw_p, must_exist=True, reject_links=True, allow_virtual_skills=True
+                        )
                         if not resolved.is_file():
                             return {"ok": False, "index": idx, "type": "outline", "error": "Target path is not a regular file"}
                         st_size = resolved.stat().st_size
@@ -787,7 +821,7 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
 
                     def _do_batch_list() -> dict[str, Any]:
                         resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(
-                            ctx, path_arg, must_exist=True
+                            ctx, path_arg, must_exist=True, allow_virtual_skills=True
                         )
                         if not resolved.is_dir():
                             return {"ok": False, "index": idx, "type": "list", "error": "Target path is not a directory"}
@@ -845,7 +879,12 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                         )
                     if sc >= 400:
                         return {"ok": False, "index": idx, "type": "read", "status": sc, **payload}
-                    return {"index": idx, "type": "read", **payload}
+                    out_read: dict[str, Any] = {"index": idx, "type": "read", **payload}
+                    if isinstance(_audit, dict) and not _audit.get("_is_virtual_skill"):
+                        res_p = _audit.get("_resolved")
+                        if isinstance(res_p, Path):
+                            out_read["_resolved_path"] = res_p
+                    return out_read
                 if qtype == "git":
                     raw_args = q.get("args")
                     if not isinstance(raw_args, list) or not raw_args or not all(isinstance(a, str) for a in raw_args):
@@ -960,12 +999,26 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                     ),
                 )
 
+        read_targets_sb: list[Path] = []
+        for item in raw_results:
+            if isinstance(item, dict) and "_resolved_path" in item:
+                rp_obj = item.pop("_resolved_path", None)
+                if isinstance(rp_obj, Path) and not item.get("unchanged"):
+                    read_targets_sb.append(rp_obj)
+
+        ctx_reserve_sb = 0
+        if read_targets_sb and ctx.context_engine is not None:
+            allowed_sb, _, _ = ctx.context_engine.evaluate_ambient_policy(ctx, request, include_rules=None)
+            if allowed_sb:
+                ctx_reserve_sb = min(4096, max_total_chars // 4)
+        items_budget_sb = max(1000, max_total_chars - ctx_reserve_sb)
+
         raw_sizes = [len(json.dumps(item, ensure_ascii=False)) for item in raw_results]
-        budget_truncated = sum(raw_sizes) > max_total_chars
+        budget_truncated = sum(raw_sizes) > items_budget_sb
         if not budget_truncated:
             final_results = raw_results
         else:
-            allocs = _allocate_water_filling(raw_sizes, max_total_chars)
+            allocs = _allocate_water_filling(raw_sizes, items_budget_sb)
             final_results = []
             for idx_r, item in enumerate(raw_results):
                 if raw_sizes[idx_r] <= allocs[idx_r]:
@@ -998,6 +1051,22 @@ async def handle_files_search_batch(ctx: GatewayContext, request: Request) -> JS
                 "One or more batch queries were truncated or timed out; "
                 "narrow paths or inspect per-query warnings for full coverage."
             )
+        if read_targets_sb and ctx_reserve_sb > 0:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        attach_workspace_context,
+                        ctx,
+                        request,
+                        resp_batch,
+                        trigger="read",
+                        target_paths=read_targets_sb,
+                        max_budget_chars=ctx_reserve_sb,
+                    ),
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
         return JSONResponse(resp_batch)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -1078,7 +1147,9 @@ async def handle_files_outline(ctx: GatewayContext, request: Request) -> JSONRes
         path_raw = str(body.get("path", ""))
 
         def _do_outline() -> tuple[int, str, dict[str, Any]]:
-            resolved, rel = resolve_workspace_path(ctx, path_raw, must_exist=True, reject_links=True)
+            resolved, rel = resolve_workspace_path(
+                ctx, path_raw, must_exist=True, reject_links=True, allow_virtual_skills=True
+            )
             if not resolved.is_file():
                 return 400, rel, {"error": "Target path is not a regular file"}
             st_size = resolved.stat().st_size
@@ -1148,10 +1219,13 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     raw_ln_flag = it.get("line_numbers")
                     item_line_numbers = bool(default_line_numbers if raw_ln_flag is None else raw_ln_flag)
                     sym_q = str(it.get("symbol") or "").strip()
-                    resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
+                    resolved, rel, item_base_root, item_root_prefix = resolve_workspace_path_with_root(
+                        ctx, raw_p, must_exist=True, reject_links=True, allow_virtual_skills=True
+                    )
                     if not resolved.is_file():
                         results[idx] = {"ok": False, "path": rel, "error": "Not a file"}
                         continue
+                    is_vskill = item_root_prefix.lower().startswith("@skill:")
                     if sym_q:
                         sym_req_s = int(it["start_line"]) if ("start_line" in it and it.get("start_line") is not None) else None
                         sym_req_e = int(it["end_line"]) if ("end_line" in it and it.get("end_line") is not None) else None
@@ -1165,6 +1239,9 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                                 "raw_p": raw_p,
                                 "resolved": resolved,
                                 "rel": rel,
+                                "base_root": item_base_root,
+                                "root_prefix": item_root_prefix,
+                                "is_vskill": is_vskill,
                                 "line_numbers": item_line_numbers,
                                 "sym_q": sym_q,
                                 "sym_req_s": sym_req_s,
@@ -1193,6 +1270,9 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                                 "raw_p": raw_p,
                                 "resolved": resolved,
                                 "rel": rel,
+                                "base_root": item_base_root,
+                                "root_prefix": item_root_prefix,
+                                "is_vskill": is_vskill,
                                 "line_numbers": item_line_numbers,
                                 "sym_q": "",
                                 "start_line": start_line,
@@ -1284,6 +1364,15 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                         sym_saved = max(0, sym_full_chars - len(item_res["content"]))
                         if sym_saved > 0:
                             item_res["symbol_saved_chars"] = sym_saved
+                    if resolved.name.lower() == "skill.md" and ctx.context_engine is not None:
+                        try:
+                            sk_r = ctx.context_engine.list_skill_resources(
+                                ctx, resolved, plan["base_root"], plan["root_prefix"]
+                            )
+                            if sk_r:
+                                item_res["skill_resources"] = sk_r
+                        except Exception:
+                            pass
                     results[idx] = item_res
                 except PermissionError as exc:
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
@@ -1291,9 +1380,17 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
                 except Exception as exc:
                     results[idx] = {"ok": False, "path": raw_p, "error": ctx.redact(str(exc))}
-            return [r for r in results if r is not None], budget_exhausted
+            ok_resolved = [
+                p["resolved"]
+                for p in plans
+                if not p.get("is_vskill")
+                and isinstance(p.get("resolved"), Path)
+                and isinstance(results[p["idx"]], dict)
+                and results[p["idx"]].get("ok") is True
+            ]
+            return [r for r in results if r is not None], budget_exhausted, ok_resolved
 
-        results, budget_exhausted = await asyncio.to_thread(_process_batch)
+        results, budget_exhausted, ok_resolved_paths = await asyncio.to_thread(_process_batch)
         ok_cnt = sum(1 for r in results if r.get("ok"))
         audit_event(ctx, ip, "POST", "/v1/files/read_batch", 200, {"count": len(items), "requested": len(items), "succeeded": ok_cnt})
         resp_batch_read: dict[str, Any] = {"ok": True, "count": len(results), "succeeded": ok_cnt, "results": results}
@@ -1302,6 +1399,23 @@ async def handle_files_read_batch(ctx: GatewayContext, request: Request) -> JSON
                 "One or more batch items returned partial slices or hit the batch line budget; "
                 "check per-item has_more/next_start_line before editing."
             )
+        inc_rules_rb = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
+        if ok_resolved_paths:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        attach_workspace_context,
+                        ctx,
+                        request,
+                        resp_batch_read,
+                        trigger="read",
+                        target_paths=ok_resolved_paths,
+                        include_rules=inc_rules_rb,
+                    ),
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
         return JSONResponse(resp_batch_read)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -1336,6 +1450,26 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
         )
         if sc != 200:
             return JSONResponse(resp_payload, status_code=sc)
+        resolved_read = audit_meta.pop("_resolved", None)
+        is_vskill_read = bool(audit_meta.pop("_is_virtual_skill", False))
+        inc_rules_r = body.get("include_rules") if isinstance(body.get("include_rules"), bool) else None
+        is_unchanged = bool(resp_payload.get("unchanged"))
+        if isinstance(resolved_read, Path) and not is_vskill_read and (not is_unchanged or inc_rules_r is True):
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        attach_workspace_context,
+                        ctx,
+                        request,
+                        resp_payload,
+                        trigger="read",
+                        target_paths=[resolved_read],
+                        include_rules=inc_rules_r,
+                    ),
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
         audit_event(ctx, ip, "POST", "/v1/files/read", 200, audit_meta)
         return JSONResponse(resp_payload)
     except BodyTooLargeError as e:
@@ -1378,6 +1512,8 @@ async def handle_files_patch_multi(ctx: GatewayContext, request: Request) -> JSO
             post_hashes_out=post_hashes,
             effective_profile=eff_profile,
         )
+        if getattr(resp, "status_code", 0) == 200:
+            ctx.invalidate_context_cache()
         return await _finalize_patch_with_verify(
             ctx,
             ip,
@@ -1517,6 +1653,7 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
         if plan.get("created"):
             base_payload["created"] = True
         base_payload.update(advisories)
+        ctx.invalidate_context_cache()
         base_resp = JSONResponse(base_payload)
         return await _finalize_patch_with_verify(
             ctx,
@@ -1593,6 +1730,7 @@ async def handle_files_write(ctx: GatewayContext, request: Request) -> JSONRespo
         rel, out_len, cp_id, err_status, err_msg, err_hint, advisories = await asyncio.to_thread(_locked_write)
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg, hint=err_hint)
+        ctx.invalidate_context_cache()
         audit_event(ctx, ip, "POST", "/v1/files/write", 200, {"path": rel, "bytes": out_len})
         await _record_auto_activity_async(
             ctx,
@@ -1775,7 +1913,7 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
         if not src_raw or not dst_raw:
             return _error_json(ctx, 400, "Both 'src' and 'dst' paths are required")
         overwrite = bool(body.get("overwrite", False))
-        src_res, src_rel, src_base_root, _ = await asyncio.to_thread(
+        src_res, src_rel, src_base_root, src_root_prefix = await asyncio.to_thread(
             resolve_workspace_path_with_root,
             ctx,
             src_raw,
@@ -1784,7 +1922,7 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
             reject_links=True,
             effective_profile=eff_profile,
         )
-        dst_res, dst_rel, _, _ = await asyncio.to_thread(
+        dst_res, dst_rel, dst_base_root, dst_root_prefix = await asyncio.to_thread(
             resolve_workspace_path_with_root,
             ctx,
             dst_raw,
@@ -1817,7 +1955,17 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
                         or (len(src_res.parts) == 2 and src_res.parts[1].lower() in ("users", "home"))
                     ):
                         return None, 403, f"Refusing to move protected system or home directory: {src_rel}", {}
-                    _validate_recursive_delete_subtree(ctx, src_res, src_base_root)
+                    validate_mutable_subtree(
+                        ctx,
+                        src_res,
+                        src_base_root,
+                        dst_dir=dst_res,
+                        dst_base_root=dst_base_root,
+                        src_root_prefix=src_root_prefix,
+                        dst_root_prefix=dst_root_prefix,
+                        effective_profile=eff_profile,
+                        action="move",
+                    )
                 if dst_res.exists():
                     if dst_res.is_dir():
                         return None, 409, "Cannot overwrite an existing directory", {}
@@ -1859,6 +2007,7 @@ async def handle_files_move(ctx: GatewayContext, request: Request) -> JSONRespon
         cp_id, err_status, err_msg, advisories = await asyncio.to_thread(_locked_move)
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg)
+        ctx.invalidate_context_cache()
         audit_event(ctx, ip, "POST", "/v1/files/move", 200, {"src": src_rel, "dst": dst_rel, "overwrite": overwrite})
         await _record_auto_activity_async(
             ctx,
@@ -1901,7 +2050,7 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
             return _error_json(ctx, 400, "'path' is required")
         allow_empty_dir = bool(body.get("allow_empty_dir", False))
         recursive = bool(body.get("recursive", False))
-        resolved, rel, base_root, _ = await asyncio.to_thread(
+        resolved, rel, base_root, del_root_prefix = await asyncio.to_thread(
             resolve_workspace_path_with_root,
             ctx,
             raw_path,
@@ -1928,7 +2077,13 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
                             or (len(resolved.parts) == 2 and resolved.parts[1].lower() in ("users", "home"))
                         ):
                             return None, "", 403, f"Refusing recursive delete of protected system or home directory: {rel}", "", {}
-                        _validate_recursive_delete_subtree(ctx, resolved, base_root)
+                        _validate_recursive_delete_subtree(
+                            ctx,
+                            resolved,
+                            base_root,
+                            effective_profile=eff_profile,
+                            root_prefix=del_root_prefix,
+                        )
                         cp_local = _safe_create_checkpoint(
                             ctx, "files_delete", [(resolved, rel)], effective_profile=eff_profile
                         )
@@ -1972,6 +2127,7 @@ async def handle_files_delete(ctx: GatewayContext, request: Request) -> JSONResp
         cp_id, deleted_type, err_status, err_msg, err_hint, advisories = await asyncio.to_thread(_locked_delete)
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg, hint=err_hint)
+        ctx.invalidate_context_cache()
         audit_event(ctx, ip, "POST", "/v1/files/delete", 200, {"path": rel, "deleted_type": deleted_type})
         await _record_auto_activity_async(
             ctx,

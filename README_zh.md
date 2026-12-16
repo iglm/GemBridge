@@ -202,6 +202,14 @@ GemBridge 可以将本地 `stdio` MCP 与远程 **Streamable HTTP MCP** 统一�
   <img alt="GemBridge 本地 MCP 聚合" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light-zh.png">
 </picture>
 
+### 网页 AI 无痕项目规则加载与虚拟技能空间（`@skill:<id>`）
+
+Gemini 网页端、Claude 网页端等云端客户端不像本地 CLI 那样自动读取层级 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`、路径作用域规则（`.claude/rules/`、`.cursor/rules/`、`.gemini/rules/`、`.github/instructions/`）及本机/项目 `SKILL.md`。GemBridge 内置纯标准库 **统一上下文底座（`gateway/context_substrate.py`）**，在不增加新工具且无需挂载 `$HOME` 的前提下无痕补齐这项能力：
+
+- **三阶段渐进披露（`TASK_GATEWAY_AUTO_LOAD_CONTEXT=auto|on|off`，默认 `auto`）**：在 `auto` 模式下，仅向带会话 ID 的网页 AI 附带单一紧凑 `workspace_context` JSON 信封（每会话+项目作用域附带一次 L0 技能索引与紧凑根规则；`files_read` / `files_read_batch` / `files_search_batch` 仅按路径下发 L1 增量规则，ETag 去重、热改自动重发；L2 按需读取 `SKILL.md` 时顺带返回同目录非敏感引用文件路径 `skill_resources`）。本地 CLI 客户端在 `auto` 下自动跳过零冗余，`/mcp/ro` 只读入口默认关闭。
+- **智能默认信任门禁（`TASK_GATEWAY_TRUSTED_RULE_ROOTS`）**：单项目工作区默认自动信任；多仓父目录、`@mount` 及新克隆子仓默认仅返回路径元数据（`trust_required: true`），直到你在 `/ui` -> **「工作区与权限」** 一键信任对应目录，防止未知仓库触发零点击间接提示词注入。宽根目录与整盘挂载下同时自动屏蔽 `$HOME/{.claude,.codex,.gemini,.cursor,.agents}` 敏感目录。
+- **只读虚拟技能命名空间（`TASK_GATEWAY_SKILL_ROOTS`，默认关闭）**：在 `/ui` -> **「工作区与权限」** 按需勾选本机技能预设（`~/.agents/skills`、`~/.gemini/config/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.cursor/skills`）或自定义目录后，模型可直接用现有 `files_read("@skill:<id>/SKILL.md")` 只读读取技能，完全无需挂载 `$HOME` 或暴露 `~/.claude` / `~/.gemini` 凭据，且工作站私人技能永不被仓库覆盖。
+
 ### Gemini 网页端多模态图片说明与内置视觉兜底
 
 `files_read_image` 与通过本地 MCP 聚合桥接的截图工具（如 `chrome-devtools`、`playwright`）均按 MCP 规范返回标准 `ImageContent` 图片块，在 Claude 网页端、Cursor、Claude Code 和 Antigravity 中可直接原生识图。
@@ -227,7 +235,7 @@ GemBridge 可以将本地 `stdio` MCP 与远程 **Streamable HTTP MCP** 统一�
 | `gateway/mcp/` 与 `gateway/oauth_server.py` | 原生 MCP Streamable HTTP（`/mcp`：`schemas`、`instructions`、`dispatch`、`transport`；`mcp_server.py` 兼容门面）、SSE 工具变更推送、OAuth 2.1 PKCE/DCR 与 2 分钟配对码 |
 | `gateway/hub/` 与 `gateway/mcp_hub.py` | 模块化 MCP 聚合器（`manager`、`stdio_transport`、`http_transport`、`oauth_client`、`net_guard`、`jobs`、SWR 缓存；`mcp_hub.py` 兼容门面），支持本地 `stdio` + 远程 HTTP + 多机联邦 |
 | `gateway/local_ui.py` 与 `ui_assets/` | 零构建控制面板（`/ui`），内置 `UiAccessGuard`（默认纯本机回环 + 可选 `--ui-lan` Token 登录）、代理头 `404` 拦截、CSRF 与 nonce CSP |
-| `gateway/code_tools.py`、`office_ops.py`、`vision_bridge.py`、`runtime_extras.py` | 保留原换行符/BOM 且失败回滚的多文件补丁、可选加固版 `[office]` 读写、纯标准库视觉/系统 OCR 兜底、变更快照与持久后台进程池 |
+| `gateway/code_tools.py`、`context_substrate.py`、`office_ops.py`、`vision_bridge.py`、`runtime_extras.py` | 保留原换行符/BOM 且失败回滚的多文件补丁、统一标准库上下文/规则/`@skill:` 底座、可选加固版 `[office]` 读写、纯标准库视觉/系统 OCR 兜底、变更快照与持久后台进程池 |
 | `gateway/desktop_bridge.py` | 按需开启的本机桌面交接桥（安全打开链接/非可执行文件、限频通知与剪贴板） |
 | `gateway/cli.py`、`doctor.py`、`service.py`、`task_gateway_ctl.py` | 统一 `gembridge` CLI、本地诊断、跨平台后台服务管理与进程树守护 |
 | `gateway/session_sync.py` 与 `wt.py` | SQLite WAL 跨端会话同步（`ACTIVE_SESSIONS.md`）与防冲突 Git Worktree 管理 |
