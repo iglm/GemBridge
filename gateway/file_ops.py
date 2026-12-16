@@ -68,12 +68,15 @@ from .security import (
     _is_link_or_junction,
     _is_sensitive_path,
     audit_event,
+    classify_governance_write_policy,
     resolve_workspace_path,
     resolve_workspace_path_with_root,
+    safe_read_regular_in_root,
+    validate_mutable_subtree,
 )
 
 _VALID_SEARCH_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
-_EXCERPT_ENTRY_DOC_NAMES = frozenset({"agents.md", "claude.md"})
+_EXCERPT_ENTRY_DOC_NAMES = frozenset({"agents.md", "claude.md", "gemini.md"})
 
 
 def _fallback_is_stat_link_or_junction(st: os.stat_result) -> bool:
@@ -1201,14 +1204,16 @@ def _checkpoint_path_validator(
             return False
         if _is_sensitive_path(ctx, resolved, rel_posix, base_root=matched_root):
             return False
-        low_rel = rel_posix.lower()
-        if not matched_prefix and low_rel in _effective_write_protected_root_files(ctx, effective_profile=effective_profile):
+        if (
+            classify_governance_write_policy(
+                ctx,
+                rel_posix,
+                root_prefix=matched_prefix,
+                effective_profile=effective_profile,
+            )
+            is not None
+        ):
             return False
-        if ctx.protect_subdir_governance:
-            if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
-                low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
-            ):
-                return False
         return True
     except Exception:
         return False
@@ -1718,55 +1723,23 @@ async def _execute_multi_file_patch(
     return JSONResponse(resp_body)
 
 
-def _validate_recursive_delete_subtree(ctx: GatewayContext, target_dir: Path, base_root: Path) -> None:
-    """Pre-scan subtree without following links; block symlinks, junctions, sensitive files, hardlinks."""
-    seen = 0
-    for root_s, dirnames, filenames in os.walk(target_dir, followlinks=False):
-        root_p = Path(root_s)
-        for name in (*dirnames, *filenames):
-            seen += 1
-            if seen > ctx.max_recursive_delete_entries:
-                raise GatewayPermissionError(
-                    f"Recursive delete exceeds maximum entry cap ({ctx.max_recursive_delete_entries})",
-                    hint="Delete large build/cache trees via shell or smaller subdirectories.",
-                )
-            p = root_p / name
-            if _is_link_or_junction(p):
-                raise GatewayPermissionError(
-                    f"Refusing recursive delete containing symlink/junction: {p.name}",
-                    hint="Remove symlinks/junctions before deleting the parent directory.",
-                )
-            p_res = p.resolve(strict=False)
-            try:
-                p_rel = p_res.relative_to(base_root).as_posix()
-            except ValueError as exc:
-                raise GatewayPermissionError(
-                    f"Refusing recursive delete escaping root: {p.name}",
-                    hint="Target directory contains an entry outside the allowed root.",
-                ) from exc
-            if _is_sensitive_path(ctx, p_res, p_rel, base_root=base_root):
-                raise GatewayPermissionError(
-                    f"Refusing recursive delete containing sensitive path: {p_rel}",
-                    hint="Directories containing .git, .env, keys, or secret configs cannot be deleted recursively.",
-                )
-            if ctx.protect_subdir_governance:
-                low_rel = p_rel.lower()
-                if p_res.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
-                    low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
-                ):
-                    raise GatewayPermissionError(
-                        f"Refusing recursive delete containing protected governance file: {p_rel}",
-                        hint="TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE=1 blocks deleting governance files.",
-                    )
-            if p.is_file():
-                try:
-                    if os.stat(p).st_nlink > 1:
-                        raise GatewayPermissionError(
-                            f"Refusing recursive delete containing hardlinked file: {p_rel}",
-                            hint="Hardlinked files are blocked from recursive deletion.",
-                        )
-                except OSError:
-                    pass
+def _validate_recursive_delete_subtree(
+    ctx: GatewayContext,
+    target_dir: Path,
+    base_root: Path,
+    *,
+    effective_profile: str | None = None,
+    root_prefix: str = "",
+) -> None:
+    """Pre-scan subtree without following links; block symlinks, junctions, sensitive, governance, hardlinks."""
+    validate_mutable_subtree(
+        ctx,
+        target_dir,
+        base_root,
+        src_root_prefix=root_prefix,
+        effective_profile=effective_profile,
+        action="recursive delete",
+    )
 
 
 @functools.lru_cache(maxsize=4)
@@ -2021,17 +1994,11 @@ def collect_entry_docs_excerpt(
     entry_docs: Sequence[dict[str, Any] | str] | None,
     max_chars: int = 2500,
 ) -> dict[str, Any]:
-    """Return bounded, secret-redacted excerpt of AGENTS.md / CLAUDE.md only (never README.md)."""
+    """Return bounded, secret-redacted excerpt of AGENTS.md / CLAUDE.md / GEMINI.md only (never README.md)."""
     cap = max(200, min(8000, int(max_chars or 2500)))
     if not entry_docs:
         return {"count": 0, "total_chars": 0, "max_chars": cap, "truncated": False, "files": []}
 
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
     read_byte_cap = min(cap * 4 + 4096, 65536)
     files_out: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
@@ -2056,28 +2023,17 @@ def collect_entry_docs_excerpt(
             break
 
         try:
-            resolved, disp_rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
+            resolved, disp_rel, doc_base_root, _ = resolve_workspace_path_with_root(
+                ctx, raw_p, must_exist=True, reject_links=True
+            )
             if not resolved.is_file():
                 continue
-            fd = os.open(str(resolved), open_flags)
-            try:
-                fh = os.fdopen(fd, "rb")
-            except BaseException:
-                os.close(fd)
-                raise
-            with fh:
-                fst = os.fstat(fh.fileno())
-                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
-                    continue
-                raw = fh.read(read_byte_cap + 1)
+            read_res = safe_read_regular_in_root(resolved, doc_base_root, max_bytes=read_byte_cap)
+            if read_res is None:
+                continue
+            raw, bytes_truncated = read_res
         except (PermissionError, FileNotFoundError, OSError, ValueError):
             continue
-
-        if b"\x00" in raw[:4096]:
-            continue
-        bytes_truncated = len(raw) > read_byte_cap
-        if bytes_truncated:
-            raw = raw[:read_byte_cap]
 
         decoded_lines: list[str] = []
         in_pem = False
@@ -2093,6 +2049,7 @@ def collect_entry_docs_excerpt(
             if has_end:
                 in_pem = False
         redacted = ctx.redact("\n".join(decoded_lines)).strip()
+        etag = hashlib.sha256(redacted.encode("utf-8")).hexdigest()[:16]
         doc_truncated = bytes_truncated
         if len(redacted) > remaining:
             doc_truncated = True
@@ -2122,6 +2079,7 @@ def collect_entry_docs_excerpt(
         files_out.append(
             {
                 "path": disp_rel,
+                "etag": etag,
                 "chars": len(excerpt),
                 "truncated": doc_truncated,
                 "content": excerpt,

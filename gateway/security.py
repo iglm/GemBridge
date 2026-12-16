@@ -20,9 +20,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -254,10 +255,375 @@ SAFE_ENGINEERING_TXT_NAMES = frozenset(
 )
 SAFE_ENGINEERING_TXT_PREFIXES = ("requirements", "constraints")
 ALWAYS_WRITE_PROTECTED_ROOT_FILES = {"active_sessions.md"}
-STANDARD_WRITE_PROTECTED_ROOT_FILES = {"agents.md", "claude.md"}
+STANDARD_WRITE_PROTECTED_ROOT_FILES = {"agents.md", "claude.md", "gemini.md"}
 WRITE_PROTECTED_ROOT_FILES = ALWAYS_WRITE_PROTECTED_ROOT_FILES | STANDARD_WRITE_PROTECTED_ROOT_FILES
-SUBDIR_GOVERNANCE_NAMES = {"agents.md", "claude.md", ".cursorrules", "copilot-instructions.md"}
+SUBDIR_GOVERNANCE_NAMES = {"agents.md", "claude.md", "gemini.md", ".cursorrules", "copilot-instructions.md"}
 SUBDIR_GOVERNANCE_SUBPATHS = (".vscode/tasks.json", ".claude/settings.json")
+PROTECTED_RULE_DIR_PREFIXES = (
+    ".claude/rules/",
+    ".cursor/rules/",
+    ".github/instructions/",
+    ".gemini/rules/",
+    ".agents/skills/",
+    ".codex/skills/",
+    ".claude/skills/",
+    ".gemini/skills/",
+    ".cursor/skills/",
+)
+_BROAD_MOUNT_HOME_SHIELD_SUBPATHS = (
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".agents",
+    ".config/claude",
+    ".config/codex",
+)
+_VIRTUAL_SKILL_PREFIX = "@skill:"
+_SAFE_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+
+
+def is_protected_rule_dir_path(rel_posix: str) -> bool:
+    """Return True if `rel_posix` targets or resides inside a protected rule/skill directory."""
+    low = (rel_posix or "").replace("\\", "/").lower().strip("/")
+    if not low:
+        return False
+    for pref in PROTECTED_RULE_DIR_PREFIXES:
+        trimmed = pref.rstrip("/")
+        if low == trimmed or low.startswith(pref) or ("/" + pref) in low or low.endswith("/" + trimmed):
+            return True
+    return False
+
+
+def classify_governance_write_policy(
+    ctx: GatewayContext,
+    rel_posix: str,
+    *,
+    root_prefix: str = "",
+    effective_profile: str | None = None,
+) -> tuple[str, str] | None:
+    """Single-seam write-protection policy check; returns `(error, hint)` if blocked else `None`."""
+    low_rel = (rel_posix or "").replace("\\", "/").lower().strip("/")
+    if not low_rel:
+        return (
+            "Write protected root directory",
+            "Workspace and mount root directories cannot be overwritten or deleted directly.",
+        )
+    if not root_prefix and low_rel in ALWAYS_WRITE_PROTECTED_ROOT_FILES:
+        return (
+            "Write protected path",
+            "ACTIVE_SESSIONS.md is always read-only; use tool='session_sync' to update it.",
+        )
+    eff_prof = (
+        effective_profile if effective_profile is not None else ctx.runtime.get_security_profile()
+    ).strip().lower()
+    if not root_prefix and low_rel in STANDARD_WRITE_PROTECTED_ROOT_FILES and eff_prof != "power":
+        return (
+            "Write protected governance file",
+            "Root AGENTS.md, CLAUDE.md, and GEMINI.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+        )
+    if eff_prof != "power" and is_protected_rule_dir_path(low_rel):
+        return (
+            "Write protected rule/skill file",
+            "Protected rule and skill directories (.claude/rules/, .cursor/rules/, .github/instructions/, .gemini/rules/, .*/skills/) are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
+        )
+    if ctx.protect_subdir_governance:
+        base_name = low_rel.rsplit("/", 1)[-1]
+        if base_name in SUBDIR_GOVERNANCE_NAMES or any(
+            low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
+        ):
+            return (
+                "Write protected governance file",
+                "TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE=1 blocks modifying subdirectory governance/IDE task files.",
+            )
+    return None
+
+
+def _win_get_final_path_for_fd(fd: int) -> Path | None:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(fd)
+        k32 = ctypes.windll.kernel32
+        fn = k32.GetFinalPathNameByHandleW
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+        fn.restype = ctypes.c_uint32
+        buf_len = 512
+        for _ in range(3):
+            buf = ctypes.create_unicode_buffer(buf_len)
+            res = int(fn(ctypes.c_void_p(handle), buf, ctypes.c_uint32(buf_len), ctypes.c_uint32(0)))
+            if res == 0:
+                return None
+            if res < buf_len:
+                s = buf.value
+                if s.startswith("\\\\?\\UNC\\"):
+                    s = "\\\\" + s[8:]
+                elif s.startswith("\\\\?\\"):
+                    s = s[4:]
+                return Path(s)
+            buf_len = res + 2
+    except Exception:
+        return None
+    return None
+
+
+def safe_read_regular_in_root(
+    target_path: Path,
+    base_root: Path,
+    *,
+    max_bytes: int,
+) -> tuple[bytes, bool] | None:
+    """TOCTOU-hardened regular text file read strictly anchored inside `base_root` (Windows & POSIX)."""
+    if max_bytes <= 0:
+        return None
+    try:
+        root_res = base_root.resolve(strict=False)
+        if not os.path.lexists(root_res) or _is_link_or_junction(root_res):
+            return None
+        try:
+            rel_parts = target_path.relative_to(base_root).parts
+        except ValueError:
+            try:
+                rel_parts = target_path.relative_to(root_res).parts
+            except ValueError:
+                return None
+        if not rel_parts or any(p in ("", ".", "..") for p in rel_parts):
+            return None
+
+        # Pre-check every path component from base_root down to target_path for symlinks/junctions.
+        probe = root_res
+        for part in rel_parts:
+            probe = probe / part
+            if not os.path.lexists(probe) or _is_link_or_junction(probe):
+                return None
+
+        if os.name != "nt" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            dfd = os.open(str(root_res), dir_flags)
+            try:
+                for part in rel_parts[:-1]:
+                    nxt = os.open(part, dir_flags, dir_fd=dfd)
+                    os.close(dfd)
+                    dfd = nxt
+                fd = os.open(rel_parts[-1], file_flags, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+            try:
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                    return None
+                raw = fh.read(max_bytes + 1)
+        else:
+            lst = os.lstat(probe)
+            if not stat.S_ISREG(lst.st_mode) or (lst.st_nlink > 1):
+                return None
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(str(probe), open_flags)
+            try:
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                    return None
+                if lst.st_ino and fst.st_ino and (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+                    return None
+                if os.name == "nt":
+                    final_p = _win_get_final_path_for_fd(fh.fileno())
+                    if final_p is None or not cfg._paths_same_or_inside(final_p, root_res, excluded_resolved=True):
+                        return None
+                raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if b"\x00" in raw[:4096]:
+        return None
+    truncated = len(raw) > max_bytes
+    return (raw[:max_bytes] if truncated else raw), truncated
+
+
+def derive_session_cache_key(
+    ctx: GatewayContext,
+    request: Request | None,
+) -> tuple[str, str, str] | None:
+    """Return `(principal_key, effective_profile, session_id)` for session-scoped context ledgers."""
+    if request is None:
+        return None
+    state = getattr(request, "state", None)
+    raw_sid = str(getattr(state, "mcp_session_id", "") or "").strip() if state is not None else ""
+    if not raw_sid:
+        hdrs = getattr(request, "headers", None)
+        raw_sid = (hdrs.get("mcp-session-id") or "").strip() if hdrs is not None else ""
+    sid = raw_sid[:128]
+    if not sid:
+        return None
+    pk = str(getattr(state, "mcp_principal_key", "") or "").strip() if state is not None else ""
+    if not pk:
+        ident = getattr(state, "caller_identity", None) if state is not None else None
+        pid = str(getattr(ident, "principal_id", "") or "")
+        if pid.startswith("oauth:") and pid != "oauth:unknown":
+            pk = pid
+        else:
+            hdrs = getattr(request, "headers", None)
+            auth_hdr = (hdrs.get("authorization") or "") if hdrs is not None else ""
+            tok = _extract_bearer_token(auth_hdr)
+            pk = f"bearer:{_sha256_hex(tok)[:16]}" if tok else "anon"
+    eff_profile = resolve_effective_profile(ctx, request)
+    return (pk, eff_profile, sid)
+
+
+def validate_mutable_subtree(
+    ctx: GatewayContext,
+    src_dir: Path,
+    src_base_root: Path,
+    *,
+    dst_dir: Path | None = None,
+    dst_base_root: Path | None = None,
+    src_root_prefix: str = "",
+    dst_root_prefix: str = "",
+    effective_profile: str | None = None,
+    max_entries: int | None = None,
+    check_links: bool = True,
+    check_sensitive: bool = True,
+    check_hardlinks: bool = True,
+    skip_dirs: Sequence[str] = (),
+    action: str = "modify",
+) -> None:
+    """Bounded single-seam subtree validator for recursive delete, directory move, and mutating git."""
+    limit = int(max_entries if max_entries is not None else ctx.max_recursive_delete_entries)
+    skip_set = frozenset(d.lower() for d in skip_dirs)
+    src_root_res = src_base_root.resolve(strict=False)
+    dst_root_res = (dst_base_root or src_base_root).resolve(strict=False)
+    seen = 0
+
+    # Also validate src_dir and dst_dir themselves (catches empty protected dirs on move/delete).
+    try:
+        src_self_rel = src_dir.resolve(strict=False).relative_to(src_root_res).as_posix()
+    except ValueError:
+        src_self_rel = ""
+    if src_self_rel and src_self_rel != ".":
+        src_self_gov = classify_governance_write_policy(
+            ctx, src_self_rel, root_prefix=src_root_prefix, effective_profile=effective_profile
+        )
+        if src_self_gov is not None:
+            raise GatewayPermissionError(
+                f"Refusing {action} on protected path '{src_self_rel}': {src_self_gov[0]}",
+                hint=src_self_gov[1],
+            )
+    if dst_dir is not None:
+        try:
+            dst_self_rel = dst_dir.resolve(strict=False).relative_to(dst_root_res).as_posix()
+        except ValueError as exc:
+            raise GatewayPermissionError(
+                f"Refusing {action} targeting path outside root: {dst_dir.name}",
+                hint="Destination subtree must remain strictly inside the allowed root.",
+            ) from exc
+        if dst_self_rel and dst_self_rel != ".":
+            dst_self_gov = classify_governance_write_policy(
+                ctx, dst_self_rel, root_prefix=dst_root_prefix, effective_profile=effective_profile
+            )
+            if dst_self_gov is not None:
+                raise GatewayPermissionError(
+                    f"Refusing {action} into protected path '{dst_self_rel}': {dst_self_gov[0]}",
+                    hint=dst_self_gov[1],
+                )
+
+    for root_s, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        if skip_set:
+            dirnames[:] = [d for d in dirnames if d.lower() not in skip_set]
+        root_p = Path(root_s)
+        try:
+            rel_sub = root_p.relative_to(src_dir)
+        except ValueError:
+            rel_sub = Path(".")
+        for name in (*dirnames, *filenames):
+            seen += 1
+            if seen > limit:
+                raise GatewayPermissionError(
+                    f"Subtree {action} exceeds maximum entry cap ({limit})",
+                    hint="Use narrower target paths or smaller subdirectories.",
+                )
+            p = root_p / name
+            if check_links and _is_link_or_junction(p):
+                raise GatewayPermissionError(
+                    f"Refusing {action} containing symlink/junction: {p.name}",
+                    hint="Remove symlinks/junctions before modifying the parent directory.",
+                )
+            p_res = p.resolve(strict=False)
+            try:
+                p_rel = p_res.relative_to(src_root_res).as_posix()
+            except ValueError as exc:
+                raise GatewayPermissionError(
+                    f"Refusing {action} escaping root: {p.name}",
+                    hint="Target directory contains an entry outside the allowed root.",
+                ) from exc
+            if check_sensitive and _is_sensitive_path(ctx, p_res, p_rel, base_root=src_root_res, resolved_already=True):
+                raise GatewayPermissionError(
+                    f"Refusing {action} containing sensitive path: {p_rel}",
+                    hint="Directories containing .git, .env, keys, or secret configs cannot be modified recursively.",
+                )
+            gov_err = classify_governance_write_policy(
+                ctx,
+                p_rel,
+                root_prefix=src_root_prefix,
+                effective_profile=effective_profile,
+            )
+            if gov_err is not None:
+                raise GatewayPermissionError(
+                    f"Refusing {action} containing protected path '{p_rel}': {gov_err[0]}",
+                    hint=gov_err[1],
+                )
+            if dst_dir is not None:
+                mapped_dst = (dst_dir / rel_sub / name).resolve(strict=False)
+                try:
+                    mapped_rel = mapped_dst.relative_to(dst_root_res).as_posix()
+                except ValueError as exc:
+                    raise GatewayPermissionError(
+                        f"Refusing {action} targeting path outside root: {mapped_dst.name}",
+                        hint="Destination subtree must remain strictly inside the allowed root.",
+                    ) from exc
+                if check_sensitive and _is_sensitive_path(
+                    ctx, mapped_dst, mapped_rel, base_root=dst_root_res, resolved_already=True
+                ):
+                    raise GatewayPermissionError(
+                        f"Refusing {action} into sensitive destination path: {mapped_rel}",
+                        hint="Cannot move entries into sensitive or credential paths.",
+                    )
+                dst_gov = classify_governance_write_policy(
+                    ctx,
+                    mapped_rel,
+                    root_prefix=dst_root_prefix,
+                    effective_profile=effective_profile,
+                )
+                if dst_gov is not None:
+                    raise GatewayPermissionError(
+                        f"Refusing {action} into protected path '{mapped_rel}': {dst_gov[0]}",
+                        hint=dst_gov[1],
+                    )
+            if check_hardlinks and not _is_link_or_junction(p) and p.is_file():
+                try:
+                    if os.stat(p).st_nlink > 1:
+                        raise GatewayPermissionError(
+                            f"Refusing {action} containing hardlinked file: {p_rel}",
+                            hint="Hardlinked files are blocked from recursive modification.",
+                        )
+                except OSError:
+                    pass
 
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -1335,6 +1701,21 @@ def _is_sensitive_path(
     if _is_os_protected_system_path(resolved):
         return True
     eff_root = base_root if base_root is not None else ctx.get_workspace_root()
+    # Broad-mount $HOME shield: prevent silent access to personal agent configs/creds via drive/~ mounts.
+    if cfg.is_broad_root_dir(eff_root):
+        try:
+            user_home = Path.home().resolve(strict=False)
+            for sub in _BROAD_MOUNT_HOME_SHIELD_SUBPATHS:
+                shield_dir = user_home / sub
+                if cfg._paths_same_or_inside(
+                    resolved,
+                    shield_dir,
+                    candidate_resolved=resolved_already,
+                    excluded_resolved=False,
+                ):
+                    return True
+        except (RuntimeError, OSError):
+            pass
     low_rel = rel_posix.lower().strip("/")
     try:
         rel_parts = [p.lower() for p in resolved.relative_to(eff_root).parts]
@@ -1395,18 +1776,44 @@ def _format_display_rel(ctx: GatewayContext, resolved: Path) -> str:
     return "."
 
 
-def _split_mount_prefix(ctx: GatewayContext, raw_path: str) -> tuple[Path, str, str]:
+def _split_mount_prefix(
+    ctx: GatewayContext,
+    raw_path: str,
+    *,
+    allow_virtual_skills: bool = False,
+) -> tuple[Path, str, str]:
     s = (raw_path or "").strip()
     if s.startswith("@"):
         norm = s.replace("\\", "/")
         parts = norm.split("/", 1)
-        alias = parts[0][1:].strip().lower()
+        head = parts[0]
         sub = parts[1] if len(parts) > 1 else "."
+        if head.lower().startswith(_VIRTUAL_SKILL_PREFIX):
+            if not allow_virtual_skills:
+                raise GatewayPermissionError(
+                    f"Virtual skill namespace is read-only and restricted to file inspection: {head}",
+                    hint="Use files_read / files_list / files_outline to inspect @skill:<id>/SKILL.md.",
+                )
+            skill_id = head[len(_VIRTUAL_SKILL_PREFIX) :].strip().lower()
+            if not skill_id or not _SAFE_SKILL_ID_RE.fullmatch(skill_id):
+                raise GatewayPermissionError(
+                    f"Invalid virtual skill identifier: {head}",
+                    hint="Skill IDs must match [a-z0-9][a-z0-9._-]{0,79}.",
+                )
+            resolver = getattr(ctx, "resolve_virtual_skill_dir", None)
+            skill_dir = resolver(skill_id) if callable(resolver) else None
+            if skill_dir is None:
+                raise GatewayPermissionError(
+                    f"Unknown or disabled virtual skill: {_VIRTUAL_SKILL_PREFIX}{skill_id}",
+                    hint="Enable workstation skill roots in /ui -> Workspace (TASK_GATEWAY_SKILL_ROOTS) or check workspace_spec(include=['skills']).",
+                )
+            return Path(skill_dir).resolve(strict=False), f"{_VIRTUAL_SKILL_PREFIX}{skill_id}", (sub or ".")
+        alias = head[1:].strip().lower()
         extra_roots = ctx.runtime.get_extra_roots()
         if not alias or alias not in extra_roots:
             avail = ", ".join(f"@{k}" for k in sorted(extra_roots)) or "(none configured)"
             raise GatewayPermissionError(
-                f"Unknown extra workspace mount: {parts[0]}",
+                f"Unknown extra workspace mount: {head}",
                 hint=f"Available extra mounts: {avail}. Configure TASK_GATEWAY_EXTRA_ROOTS='alias=/path' in gateway.env or /ui.",
             )
         return extra_roots[alias], f"@{alias}", (sub or ".")
@@ -1416,6 +1823,8 @@ def _split_mount_prefix(ctx: GatewayContext, raw_path: str) -> tuple[Path, str, 
 def _get_mount_mode(ctx: GatewayContext, root_prefix: str) -> str:
     if not root_prefix or not root_prefix.startswith("@"):
         return "rw"
+    if root_prefix.lower().startswith(_VIRTUAL_SKILL_PREFIX):
+        return "ro"
     alias = root_prefix[1:].strip().lower()
     return ctx.runtime.get_mount_modes().get(alias, "rw")
 
@@ -1441,10 +1850,18 @@ def resolve_workspace_path_with_root(
     must_exist: bool = False,
     reject_links: bool = False,
     effective_profile: str | None = None,
+    allow_virtual_skills: bool = False,
 ) -> tuple[Path, str, Path, str]:
     ws_root = ctx.get_workspace_root()
     extra_roots = ctx.runtime.get_extra_roots()
-    base_root, root_prefix, inner_raw = _split_mount_prefix(ctx, raw_path)
+    base_root, root_prefix, inner_raw = _split_mount_prefix(
+        ctx,
+        raw_path,
+        allow_virtual_skills=(allow_virtual_skills and not for_write),
+    )
+    is_virtual_skill = root_prefix.lower().startswith(_VIRTUAL_SKILL_PREFIX)
+    if is_virtual_skill:
+        reject_links = True
     cleaned = _validate_raw_path_hygiene(inner_raw)
     if root_prefix and (Path(cleaned).is_absolute() or cleaned.startswith(("/", "\\"))):
         raise GatewayPermissionError(
@@ -1499,37 +1916,14 @@ def resolve_workspace_path_with_root(
                 f"Mount {root_prefix} is read-only (:ro): {raw_path}",
                 hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace or TASK_GATEWAY_EXTRA_ROOTS to modify files under it.",
             )
-        low_rel = rel_posix.lower()
-        if rel_posix == "":
-            raise GatewayPermissionError(
-                f"Write protected root directory: {raw_path}",
-                hint="Workspace and mount root directories cannot be overwritten or deleted directly.",
-            )
-        if not root_prefix and low_rel in ALWAYS_WRITE_PROTECTED_ROOT_FILES:
-            raise GatewayPermissionError(
-                f"Write protected path: {raw_path}",
-                hint="ACTIVE_SESSIONS.md is always read-only; use tool='session_sync' to update it.",
-            )
-        eff_prof = (
-            effective_profile if effective_profile is not None else ctx.runtime.get_security_profile()
-        ).strip().lower()
-        if (
-            not root_prefix
-            and low_rel in STANDARD_WRITE_PROTECTED_ROOT_FILES
-            and eff_prof != "power"
-        ):
-            raise GatewayPermissionError(
-                f"Write protected governance file: {raw_path}",
-                hint="Root AGENTS.md and CLAUDE.md are write-protected in Standard/Read-Only mode; switch to Power mode in /ui to edit them.",
-            )
-        if ctx.protect_subdir_governance:
-            if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
-                low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
-            ):
-                raise GatewayPermissionError(
-                    f"Write protected governance file: {raw_path}",
-                    hint="TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE=1 blocks modifying subdirectory governance/IDE task files.",
-                )
+        gov_err = classify_governance_write_policy(
+            ctx,
+            rel_posix,
+            root_prefix=root_prefix,
+            effective_profile=effective_profile,
+        )
+        if gov_err is not None:
+            raise GatewayPermissionError(f"{gov_err[0]}: {raw_path}", hint=gov_err[1])
 
     if resolved.exists() and resolved.is_file() and os.stat(resolved).st_nlink > 1:
         raise GatewayPermissionError(
@@ -1555,6 +1949,7 @@ def resolve_workspace_path(
     must_exist: bool = False,
     reject_links: bool = False,
     effective_profile: str | None = None,
+    allow_virtual_skills: bool = False,
 ) -> tuple[Path, str]:
     resolved, display_rel, _, _ = resolve_workspace_path_with_root(
         ctx,
@@ -1563,6 +1958,7 @@ def resolve_workspace_path(
         must_exist=must_exist,
         reject_links=reject_links,
         effective_profile=effective_profile,
+        allow_virtual_skills=allow_virtual_skills,
     )
     return resolved, display_rel
 

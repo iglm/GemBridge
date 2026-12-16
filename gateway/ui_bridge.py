@@ -147,6 +147,9 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_disabled_toolsets: tuple[str, ...] | None = None
         new_auto_compact: bool | None = None
         new_mcp_readonly_hints_all: bool | None = None
+        new_auto_load_context: str | None = None
+        new_trusted_rule_roots: tuple[str, ...] | None = None
+        new_skill_roots: tuple[str, ...] | None = None
         new_vision_provider: str | None = None
         new_vision_base_url: str | None = None
         new_vision_model: str | None = None
@@ -195,6 +198,22 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
                 payload["mcp_readonly_hints_all"], "mcp_readonly_hints_all"
             )
             env_updates["TASK_GATEWAY_MCP_READONLY_HINTS_ALL"] = "1" if new_mcp_readonly_hints_all else "0"
+
+        if "auto_load_context" in payload and payload["auto_load_context"] is not None:
+            new_auto_load_context = cfg.normalize_auto_load_context_mode(payload["auto_load_context"], strict=True)
+            env_updates["TASK_GATEWAY_AUTO_LOAD_CONTEXT"] = new_auto_load_context
+
+        if "trusted_rule_roots" in payload and payload["trusted_rule_roots"] is not None:
+            new_trusted_rule_roots = cfg.normalize_trusted_rule_roots(payload["trusted_rule_roots"], strict=True)
+            env_updates["TASK_GATEWAY_TRUSTED_RULE_ROOTS"] = (
+                cfg.format_semicolon_list(new_trusted_rule_roots) if new_trusted_rule_roots else None
+            )
+
+        if "skill_roots" in payload and payload["skill_roots"] is not None:
+            new_skill_roots = cfg.normalize_skill_roots(payload["skill_roots"], strict=True)
+            env_updates["TASK_GATEWAY_SKILL_ROOTS"] = (
+                cfg.format_semicolon_list(new_skill_roots) if new_skill_roots else None
+            )
 
         if "vision_provider" in payload and payload["vision_provider"] is not None:
             new_vision_provider = vision_bridge.normalize_vision_provider(payload["vision_provider"], strict=True)
@@ -342,6 +361,9 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             disabled_toolsets=new_disabled_toolsets,
             auto_compact_large_outputs=new_auto_compact,
             mcp_readonly_hints_all=new_mcp_readonly_hints_all,
+            auto_load_context=new_auto_load_context,
+            trusted_rule_roots=new_trusted_rule_roots,
+            skill_roots=new_skill_roots,
             vision_provider=new_vision_provider,
             vision_base_url=new_vision_base_url,
             vision_model=new_vision_model,
@@ -353,6 +375,16 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         )
         if changed_tools:
             ctx.notify_hub.notify_tools_changed()
+        if (
+            updated_snap["workspace_root"] != snap["workspace_root"]
+            or updated_snap["security_profile"] != snap["security_profile"]
+            or updated_snap.get("extra_mounts") != snap.get("extra_mounts")
+            or updated_snap.get("allow_broad_roots") != snap.get("allow_broad_roots")
+            or updated_snap.get("auto_load_context") != snap.get("auto_load_context")
+            or updated_snap.get("trusted_rule_roots") != snap.get("trusted_rule_roots")
+            or updated_snap.get("skill_roots") != snap.get("skill_roots")
+        ):
+            ctx.invalidate_context_cache(clear_sessions=True)
         if (
             updated_snap["workspace_root"] != snap["workspace_root"]
             or updated_snap["security_profile"] != snap["security_profile"]
@@ -378,6 +410,9 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "disabled_toolsets": list(updated_snap["disabled_toolsets"]),
             "auto_compact_large_outputs": updated_snap["auto_compact_large_outputs"],
             "mcp_readonly_hints_all": updated_snap["mcp_readonly_hints_all"],
+            "auto_load_context": updated_snap["auto_load_context"],
+            "trusted_rule_roots": list(updated_snap["trusted_rule_roots"]),
+            "skill_roots": list(updated_snap["skill_roots"]),
             "vision_provider": updated_snap["vision_provider"],
             "vision_base_url": updated_snap["vision_base_url"],
             "vision_model": updated_snap["vision_model"],
@@ -885,6 +920,16 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "disabled_toolsets": list(eff_disabled_toolsets),
         "auto_compact_large_outputs": eff_auto_compact,
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
+        "auto_load_context": str(snap.get("auto_load_context") or "auto"),
+        "trusted_rule_roots": list(snap.get("trusted_rule_roots") or ()),
+        "workspace_context_trusted": bool(
+            ctx.context_engine.is_project_trusted(ctx, None, snap["workspace_root"])
+            if ctx.context_engine is not None
+            else False
+        ),
+        "workspace_is_broad": cfg.is_broad_root_dir(snap["workspace_root"]),
+        "skill_roots": list(snap.get("skill_roots") or ()),
+        "workstation_skill_presets": cfg.detect_workstation_skill_presets(),
         "token_budget": token_budget,
         "vision_provider": str(snap.get("vision_provider") or "off"),
         "vision_base_url": str(snap.get("vision_base_url") or ""),

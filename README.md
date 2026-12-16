@@ -224,6 +224,14 @@ GemBridge aggregates both local `stdio` MCP servers and remote **Streamable HTTP
   <img alt="GemBridge Local MCP Hub" src="https://raw.githubusercontent.com/iglm/GemBridge/main/assets/console-hub-light.png">
 </picture>
 
+### Ambient project rules & virtual workstation skills (`@skill:<id>`)
+
+Web AI clients (Gemini Web, Claude Web, ChatGPT) do not natively read nested `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` files, path-scoped `.claude/rules/` / `.cursor/rules/` / `.gemini/rules/` / `.github/instructions/` rules, or installed `SKILL.md` directories. GemBridge's unified stdlib **Context Substrate (`gateway/context_substrate.py`)** closes this gap seamlessly with zero new MCP tools and zero `$HOME` mounting:
+
+- **Progressive JSON delivery (`TASK_GATEWAY_AUTO_LOAD_CONTEXT=auto|on|off`, default `auto`)**: Under `auto`, Web AI MCP sessions receive a compact, session-deduplicated `workspace_context` envelope (L0 skills index + root rule once per session/scope; L1 path-matched rule deltas on `files_read` / `files_read_batch` / `files_search_batch`; L2 on-demand full `SKILL.md` reads with `skill_resources` sibling discovery). Local CLI clients (Claude Code, Codex, Cursor, Gemini CLI) are skipped automatically in `auto` mode to avoid duplicate noise, and `/mcp/ro` / `readonly` stays OFF by default.
+- **Smart-Default Trust Gate (`TASK_GATEWAY_TRUSTED_RULE_ROOTS`)**: A single-project workspace is trusted automatically; multi-repo parent folders, `@mounts`, and newly cloned sub-repos emit safe path-only metadata (`trust_required: true`) until you click **Trust current workspace** (or add a folder) in `/ui` -> **Workspace**, preventing zero-click indirect prompt injection. Broad drive/home mounts also shield `$HOME/{.claude,.codex,.gemini,.cursor,.agents}` automatically.
+- **Read-only virtual skill namespace (`TASK_GATEWAY_SKILL_ROOTS`, default OFF)**: Enable detected workstation skill presets (`agents`, `codex`, `claude`, `gemini`, `gemini_config`, `cursor`) or custom skill directories in `/ui` -> **Workspace**. Selected skills are exposed strictly read-only via `@skill:<id>/SKILL.md` on `files_read` / `files_list` / `files_outline` without mounting `$HOME` or exposing `~/.claude` / `~/.gemini` credentials, and repository skills never overwrite workstation skills.
+
 ### Gemini Web multimodal image note & built-in vision fallback
 
 `files_read_image` and bridged MCP Hub screenshot tools (such as `chrome-devtools` and `playwright`) return standard MCP `ImageContent` blocks, which work natively in Claude Web, Cursor, Claude Code, and Antigravity.
@@ -249,7 +257,7 @@ GemBridge aggregates both local `stdio` MCP servers and remote **Streamable HTTP
 | `gateway/mcp/` & `gateway/oauth_server.py` | Native MCP Streamable HTTP (`/mcp`: `schemas`, `instructions`, `dispatch`, `transport`; `mcp_server.py` facade), SSE notifications, OAuth 2.1 PKCE/DCR & 2-minute pairing codes |
 | `gateway/hub/` & `gateway/mcp_hub.py` | Modular MCP Hub (`manager`, `stdio_transport`, `http_transport`, `oauth_client`, `net_guard`, `jobs`, SWR cache; `mcp_hub.py` facade), editor discovery, 1-click presets, `direct`/`catalog` routing, multi-device federation |
 | `gateway/local_ui.py` & `ui_assets/` | Zero-build Local Control Center (`/ui`) with `UiAccessGuard` (loopback-only default + opt-in `--ui-lan` token login), strict proxy `404`, CSRF, and nonce CSP |
-| `gateway/code_tools.py`, `office_ops.py`, `vision_bridge.py`, `runtime_extras.py` | EOL/BOM-preserving atomic file patching, optional hardened `[office]` ops, stdlib vision/OS OCR fallback, checkpoints, persistent process pool |
+| `gateway/code_tools.py`, `context_substrate.py`, `office_ops.py`, `vision_bridge.py`, `runtime_extras.py` | EOL/BOM-preserving atomic file patching, unified stdlib context/rules/`@skill:` substrate, optional hardened `[office]` ops, stdlib vision/OS OCR fallback, checkpoints, persistent process pool |
 | `gateway/desktop_bridge.py` | Opt-in local desktop handoff (`open_url`, non-exec `open_file`, rate-limited `notify`, clipboard) |
 | `gateway/cli.py`, `doctor.py`, `service.py`, `task_gateway_ctl.py` | Unified `gembridge` CLI, diagnostics, OS background services, and process-tree supervisor |
 | `gateway/session_sync.py` & `wt.py` | SQLite WAL cross-agent session handoff (`ACTIVE_SESSIONS.md`) and Git worktree manager |

@@ -295,6 +295,8 @@ def create_app(
         on_tool_result=lambda _name, out_c, out_saved_c, schema_saved_c=0: ctx.record_mcp_tool_call(
             out_c, out_saved_c, schema_saved_c
         ),
+        on_session_end=ctx.context_engine.purge_session if ctx.context_engine is not None else None,
+        on_principal_revoke=ctx.context_engine.purge_principal if ctx.context_engine is not None else None,
         handlers=mcp_handlers,
     )
 

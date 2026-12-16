@@ -1075,6 +1075,7 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
         if rt.consume_issued_session(raw_sid):
             rt.forget_session_by_id(raw_sid)
             forget_session_protocol_version(rt, raw_sid)
+            rt.notify_session_ended(None, raw_sid)
             closed = rt.notify_hub.close_session(f"sid:{raw_sid}", sid_only=True)
         if closed > 0:
             rt.audit_event(ip, "DELETE", ep_path, 204, {"unauth_teardown": True, "closed_streams": closed})
@@ -1099,9 +1100,17 @@ async def handle_mcp_delete(rt: MCPServerRuntime, request: Request) -> Response:
     raw_sid = request.headers.get("mcp-session-id", "").strip()
     existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
     if existing_sid:
-        rt.forget_session_by_id(existing_sid)
-        forget_session_protocol_version(rt, existing_sid)
-        rt.consume_issued_session(existing_sid)
+        pk = rt._session_client_principal_key(request)
+        if _SERVER_ISSUED_SESSION_ID_RE.match(existing_sid) and rt.consume_issued_session(existing_sid):
+            # Server-issued 96-bit session IDs act as session capability tokens and must clear across rotated tokens.
+            rt.forget_session_by_id(existing_sid)
+            forget_session_protocol_version(rt, existing_sid)
+            rt.notify_session_ended(None, existing_sid)
+        else:
+            # Caller-supplied or unissued session IDs stay strictly principal-scoped to prevent cross-principal teardown.
+            rt.forget_session_client_name(request, existing_sid)
+            forget_session_protocol_version(rt, existing_sid, principal_key=pk)
+            rt.notify_session_ended(pk, existing_sid)
     closed = rt.notify_hub.close_session(existing_sid) if existing_sid else 0
     rt.audit_event(rt.client_ip(request), "DELETE", ep_path, 200, {"session_id": existing_sid, "closed_streams": closed})
     return _no_store_json({"ok": True, "closed_streams": closed}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")

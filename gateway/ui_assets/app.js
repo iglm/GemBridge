@@ -443,6 +443,24 @@ function applyStaticLabels() {
   setText("ws-copy-lan-cmd-btn", L.wsCopyLanCmdBtn);
   setText("ws-vision-sec", L.wsVisionSec);
   setText("ws-vision-sub", L.wsVisionSub);
+  setText("ws-ctx-sec", L.wsCtxSec);
+  setText("ws-ctx-sub", L.wsCtxSub);
+  setText("ws-auto-ctx-title", L.wsAutoCtxTitle);
+  setText("ws-auto-ctx-desc", L.wsAutoCtxDesc);
+  setText("ws-auto-ctx-opt-auto", L.wsAutoCtxOptAuto);
+  setText("ws-auto-ctx-opt-on", L.wsAutoCtxOptOn);
+  setText("ws-auto-ctx-opt-off", L.wsAutoCtxOptOff);
+  setText("ws-trust-title", L.wsTrustTitle);
+  setText("ws-trust-desc", L.wsTrustDesc);
+  setText("ws-trust-current-btn", L.wsTrustCurrentBtn);
+  setText("ws-trust-add-btn", L.wsTrustAddBtn);
+  const trustInp = document.getElementById("ws-trust-input");
+  if (trustInp && L.wsTrustPlaceholder) trustInp.placeholder = L.wsTrustPlaceholder;
+  setText("ws-skills-title", L.wsSkillsTitle);
+  setText("ws-skills-desc", L.wsSkillsDesc);
+  setText("ws-skill-add-btn", L.wsTrustAddBtn);
+  const skInp = document.getElementById("ws-skill-custom-input");
+  if (skInp && L.wsSkillsPlaceholder) skInp.placeholder = L.wsSkillsPlaceholder;
   setText("ws-vision-title", L.wsVisionTitle);
   setText("ws-vision-desc", L.wsVisionDesc);
   setText("ws-vision-config-btn", L.wsVisionConfigBtn);
@@ -1481,6 +1499,110 @@ function renderWorkspace(d) {
     uiAccBadge.textContent = lanUiOn ? L.wsUiAccessLan : L.wsUiAccessLocal;
   }
 
+  // Context, Rules & Virtual Skills
+  const autoCtxMode = String(d.auto_load_context || "auto").toLowerCase();
+  const autoCtxSel = document.getElementById("ws-auto-ctx-select");
+  if (autoCtxSel && !autoCtxSel.disabled && autoCtxSel.value !== autoCtxMode) {
+    autoCtxSel.value = autoCtxMode;
+  }
+  const autoCtxBadge = document.getElementById("ws-auto-ctx-badge");
+  if (autoCtxBadge) {
+    autoCtxBadge.className = autoCtxMode === "off" ? "pill" : "pill ok";
+    autoCtxBadge.textContent =
+      autoCtxMode === "on"
+        ? L.wsAutoCtxOptOn
+        : autoCtxMode === "off"
+          ? L.wsAutoCtxOptOff
+          : L.wsAutoCtxOptAuto;
+  }
+  const trustedRoots = Array.isArray(d.trusted_rule_roots) ? d.trusted_rule_roots : [];
+  const wsCtxTrusted = !!d.workspace_context_trusted;
+  const wsIsBroad = !!d.workspace_is_broad;
+  const trustBadge = document.getElementById("ws-trust-badge");
+  if (trustBadge) {
+    trustBadge.className = wsCtxTrusted ? "pill ok" : "pill warn";
+    trustBadge.textContent = wsCtxTrusted ? L.wsTrustAutoBadge : L.wsTrustReqBadge;
+  }
+  const trustCurBtn = document.getElementById("ws-trust-current-btn");
+  if (trustCurBtn) {
+    trustCurBtn.hidden = wsCtxTrusted || wsIsBroad || !d.workspace_root;
+  }
+  const trustChips = document.getElementById("ws-trust-chips");
+  if (trustChips) {
+    trustChips.replaceChildren();
+    for (const rPath of trustedRoots) {
+      const chip = document.createElement("span");
+      chip.className = "pill ok mono";
+      chip.style.display = "inline-flex";
+      chip.style.alignItems = "center";
+      chip.style.gap = "6px";
+      const lbl = document.createElement("span");
+      lbl.textContent = String(rPath);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "x";
+      rm.className = "btn btn-xs";
+      rm.style.padding = "0 5px";
+      rm.dataset.action = "remove-trusted-root";
+      rm.dataset.path = String(rPath);
+      chip.appendChild(lbl);
+      chip.appendChild(rm);
+      trustChips.appendChild(chip);
+    }
+  }
+  const activeSkills = Array.isArray(d.skill_roots) ? d.skill_roots : [];
+  const activeSkillSet = new Set(activeSkills.map((x) => String(x)));
+  const activeSkillLowSet = new Set(activeSkills.map((x) => String(x).toLowerCase()));
+  const presets = Array.isArray(d.workstation_skill_presets) ? d.workstation_skill_presets : [];
+  const presetIds = new Set(presets.map((p) => String(p.id || "").toLowerCase()));
+  const skillsBadge = document.getElementById("ws-skills-badge");
+  if (skillsBadge) {
+    skillsBadge.className = activeSkills.length > 0 ? "pill ok" : "pill";
+    skillsBadge.textContent =
+      activeSkills.length > 0 ? t("wsSkillsOnBadge", { n: activeSkills.length }) : L.wsSkillsOffBadge;
+  }
+  const presetsBox = document.getElementById("ws-skill-presets");
+  if (presetsBox) {
+    presetsBox.replaceChildren();
+    for (const p of presets) {
+      const pid = String(p.id || "");
+      const isOn = activeSkillLowSet.has(pid.toLowerCase());
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = isOn ? "btn btn-xs primary" : "btn btn-xs";
+      btn.dataset.action = "toggle-skill-preset";
+      btn.dataset.presetId = pid;
+      const cntTxt = p.exists ? ` (${Number(p.skill_count || 0)})` : "";
+      btn.textContent = `${isOn ? "[ON] " : ""}${String(p.label || pid)}${cntTxt}`;
+      if (!p.exists && !isOn) btn.style.opacity = "0.65";
+      presetsBox.appendChild(btn);
+    }
+  }
+  const customBox = document.getElementById("ws-skill-custom-chips");
+  if (customBox) {
+    customBox.replaceChildren();
+    for (const sPath of activeSkills) {
+      if (presetIds.has(String(sPath).toLowerCase())) continue;
+      const chip = document.createElement("span");
+      chip.className = "pill ok mono";
+      chip.style.display = "inline-flex";
+      chip.style.alignItems = "center";
+      chip.style.gap = "6px";
+      const lbl = document.createElement("span");
+      lbl.textContent = String(sPath);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "x";
+      rm.className = "btn btn-xs";
+      rm.style.padding = "0 5px";
+      rm.dataset.action = "remove-skill-root";
+      rm.dataset.path = String(sPath);
+      chip.appendChild(lbl);
+      chip.appendChild(rm);
+      customBox.appendChild(chip);
+    }
+  }
+
   // Opt-In Image Vision Fallback
   const vProv = String(d.vision_provider || "off").toLowerCase();
   const vBadge = document.getElementById("ws-vision-badge");
@@ -2256,7 +2378,7 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.0";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.2";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -4055,6 +4177,69 @@ document.addEventListener("click", async (ev) => {
       refresh(false);
       return;
     }
+    if (act === "trust-current-workspace") {
+      const wsPath = String((latestData && latestData.workspace_root) || "").trim();
+      if (!wsPath) return;
+      const cur = Array.isArray(latestData && latestData.trusted_rule_roots) ? [...latestData.trusted_rule_roots] : [];
+      if (!cur.includes(wsPath)) cur.push(wsPath);
+      await apiPost("/_local/api/config", { trusted_rule_roots: cur });
+      showToast(L.toastTrustSaved);
+      refresh(false);
+      return;
+    }
+    if (act === "add-trusted-root") {
+      const inp = document.getElementById("ws-trust-input");
+      const val = String((inp && inp.value) || "").trim();
+      if (!val) return;
+      const cur = Array.isArray(latestData && latestData.trusted_rule_roots) ? [...latestData.trusted_rule_roots] : [];
+      if (!cur.includes(val)) cur.push(val);
+      await apiPost("/_local/api/config", { trusted_rule_roots: cur });
+      if (inp) inp.value = "";
+      showToast(L.toastTrustSaved);
+      refresh(false);
+      return;
+    }
+    if (act === "remove-trusted-root") {
+      const targetPath = String(actEl.dataset.path || "");
+      const cur = Array.isArray(latestData && latestData.trusted_rule_roots) ? latestData.trusted_rule_roots : [];
+      const next = cur.filter((x) => String(x) !== targetPath);
+      await apiPost("/_local/api/config", { trusted_rule_roots: next });
+      showToast(L.toastTrustSaved);
+      refresh(false);
+      return;
+    }
+    if (act === "toggle-skill-preset") {
+      const pid = String(actEl.dataset.presetId || "").trim().toLowerCase();
+      if (!pid) return;
+      const cur = Array.isArray(latestData && latestData.skill_roots) ? [...latestData.skill_roots] : [];
+      const has = cur.some((x) => String(x).toLowerCase() === pid);
+      const next = has ? cur.filter((x) => String(x).toLowerCase() !== pid) : [...cur, pid];
+      await apiPost("/_local/api/config", { skill_roots: next });
+      showToast(L.toastSkillRootsSaved);
+      refresh(false);
+      return;
+    }
+    if (act === "add-skill-root") {
+      const inp = document.getElementById("ws-skill-custom-input");
+      const val = String((inp && inp.value) || "").trim();
+      if (!val) return;
+      const cur = Array.isArray(latestData && latestData.skill_roots) ? [...latestData.skill_roots] : [];
+      if (!cur.includes(val)) cur.push(val);
+      await apiPost("/_local/api/config", { skill_roots: cur });
+      if (inp) inp.value = "";
+      showToast(L.toastSkillRootsSaved);
+      refresh(false);
+      return;
+    }
+    if (act === "remove-skill-root") {
+      const targetPath = String(actEl.dataset.path || "");
+      const cur = Array.isArray(latestData && latestData.skill_roots) ? latestData.skill_roots : [];
+      const next = cur.filter((x) => String(x) !== targetPath);
+      await apiPost("/_local/api/config", { skill_roots: next });
+      showToast(L.toastSkillRootsSaved);
+      refresh(false);
+      return;
+    }
     if (act === "copy-ui-lan-cmd") {
       const wsRaw = String((latestData && latestData.workspace_root) || "/path/to/your/code");
       const cmd = `gembridge up --workspace "${wsRaw}" --ui-lan`;
@@ -4598,6 +4783,21 @@ if (collabForm) {
 }
 
 document.addEventListener("change", async (ev) => {
+  if (ev.target && ev.target.id === "ws-auto-ctx-select") {
+    const selEl = ev.target;
+    const mode = String(selEl.value || "auto").toLowerCase();
+    selEl.disabled = true;
+    try {
+      await apiPost("/_local/api/config", { auto_load_context: mode });
+      showToast(t("toastAutoCtxSaved"));
+    } catch (e) {
+      showToast(t("toastErr", { msg: e && e.message ? e.message : String(e) }));
+    } finally {
+      selEl.disabled = false;
+      await refresh(false);
+    }
+    return;
+  }
   const langSel = ev.target && ev.target.closest ? ev.target.closest("select[data-lang-select]") : null;
   if (langSel) {
     setLang(langSel.value);

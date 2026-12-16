@@ -19,9 +19,12 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
+from urllib.parse import quote_plus, urlencode
+
 from starlette.applications import Starlette
 from starlette.requests import Request
 
+from gateway import config as cfg
 from gateway import context, oauth_server, security, task_gateway
 
 
@@ -815,6 +818,396 @@ class TestAsyncAuditWriterAndLifespan(unittest.TestCase):
             finally:
                 td.cleanup()
             self.assertFalse(root.exists())
+
+        asyncio.run(_run())
+
+
+class TestRFC7591ConfidentialClientDCR(unittest.TestCase):
+    def _make_oauth_app(self, td: str) -> tuple[Starlette, oauth_server.OAuthStore, str]:
+        tok = "tok_" + secrets.token_hex(24)
+        store = oauth_server.OAuthStore(Path(td) / "oauth.db", tok)
+        routes = oauth_server.build_oauth_routes(
+            oauth_store=store,
+            workspace_root=Path(td),
+            public_url_configured="https://gw.example",
+            bind_port=18787,
+            trusted_proxy_hops=1,
+            api_token=tok,
+            record_auth_failure=lambda _ip: None,
+            is_ip_rate_limited=lambda _ip: False,
+            client_ip=lambda _req: "127.0.0.1",
+            audit_event=lambda *_a, **_k: None,
+        )
+        return Starlette(routes=routes), store, tok
+
+    def test_client_secret_post_dcr_and_token_exchange_matches_google_openauth(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="gb_dcr_post_") as td:
+                app, store, _tok = self._make_oauth_app(td)
+                try:
+                    cb_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-demo"
+                    dcr_body = json.dumps(
+                        {
+                            "client_name": "Google",
+                            "redirect_uris": [cb_uri],
+                            "response_types": ["code"],
+                            "grant_types": ["authorization_code", "refresh_token"],
+                            "token_endpoint_auth_method": "client_secret_post",
+                        }
+                    ).encode("utf-8")
+                    st, _, raw = await _asgi_request(
+                        app, "POST", "/oauth/register", body=dcr_body, headers={"Content-Type": "application/json"}
+                    )
+                    self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
+                    reg = json.loads(raw.decode("utf-8"))
+                    self.assertEqual(reg["token_endpoint_auth_method"], "client_secret_post")
+                    self.assertEqual(reg["client_secret_expires_at"], 0)
+                    cid = reg["client_id"]
+                    csec = reg["client_secret"]
+                    self.assertTrue(csec.startswith("lagk_cs_"), csec)
+                    # Built-in secret redactor must redact lagk_cs_ client secrets
+                    self.assertNotIn(csec, cfg.redact_secrets(f"secret={csec}"))
+
+                    # Plaintext secret must never be persisted in SQLite
+                    raw_db_bytes = (Path(td) / "oauth.db").read_bytes()
+                    self.assertNotIn(csec.encode("ascii"), raw_db_bytes)
+
+                    verifier, challenge = _pkce_pair()
+                    code = store.create_code(
+                        client_id=cid,
+                        redirect_uri=cb_uri,
+                        code_challenge=challenge,
+                        resource="https://gw.example/mcp",
+                        scope="mcp:tools",
+                    )
+
+                    # 1. Missing client_secret -> 401 invalid_client (and code is NOT consumed)
+                    st_miss, _, raw_miss = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "client_id": cid,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_miss, 401, raw_miss.decode("utf-8", "replace"))
+                    self.assertEqual(json.loads(raw_miss)["error"], "invalid_client")
+
+                    # 2. Wrong client_secret -> 401 invalid_client
+                    st_bad, _, _ = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "client_id": cid,
+                                "client_secret": "lagk_cs_" + "0" * 64,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_bad, 401)
+
+                    # 3. Wrong method (Basic instead of post) -> 401 invalid_client
+                    basic_val = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
+                    st_mism, _, _ = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Authorization": f"Basic {basic_val}",
+                        },
+                    )
+                    self.assertEqual(st_mism, 401)
+
+                    # 4. Dual authentication (Basic + body client_secret) -> 400 invalid_request
+                    st_dual, _, raw_dual = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "client_id": cid,
+                                "client_secret": csec,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Authorization": f"Basic {basic_val}",
+                        },
+                    )
+                    self.assertEqual(st_dual, 400)
+                    self.assertEqual(json.loads(raw_dual)["error"], "invalid_request")
+
+                    # 5. Valid client_secret_post + PKCE S256 -> 200 OK
+                    st_ok, _, raw_ok = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "client_id": cid,
+                                "client_secret": csec,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_ok, 200, raw_ok.decode("utf-8", "replace"))
+                    toks = json.loads(raw_ok)
+                    rt = toks["refresh_token"]
+
+                    # 6. Refresh token WITHOUT client_id/client_secret -> 401 invalid_client (no bypass!)
+                    st_r_omit, _, _ = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode({"grant_type": "refresh_token", "refresh_token": rt}).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_r_omit, 401)
+
+                    # 7. Refresh token with wrong client_secret -> 401 (does NOT destroy refresh token)
+                    st_r_bad, _, _ = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "refresh_token",
+                                "refresh_token": rt,
+                                "client_id": cid,
+                                "client_secret": "wrong",
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_r_bad, 401)
+
+                    # 8. Refresh token with valid client_secret_post -> 200 OK
+                    st_r_ok, _, raw_r_ok = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "refresh_token",
+                                "refresh_token": rt,
+                                "client_id": cid,
+                                "client_secret": csec,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_r_ok, 200, raw_r_ok.decode("utf-8", "replace"))
+                    self.assertTrue(json.loads(raw_r_ok)["access_token"].startswith("lagk_at_"))
+                finally:
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_client_secret_basic_dcr_and_rfc6749_basic_auth(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="gb_dcr_basic_") as td:
+                app, store, _tok = self._make_oauth_app(td)
+                try:
+                    cb_uri = "https://client.example/cb"
+                    st, _, raw = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/register",
+                        body=json.dumps(
+                            {
+                                "client_name": "BasicClient",
+                                "redirect_uris": [cb_uri],
+                                "token_endpoint_auth_method": "client_secret_basic",
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st, 201)
+                    reg = json.loads(raw)
+                    self.assertEqual(reg["token_endpoint_auth_method"], "client_secret_basic")
+                    cid, csec = reg["client_id"], reg["client_secret"]
+                    verifier, challenge = _pkce_pair()
+                    code = store.create_code(
+                        client_id=cid,
+                        redirect_uri=cb_uri,
+                        code_challenge=challenge,
+                        resource="https://gw.example/mcp",
+                        scope="mcp:tools",
+                    )
+
+                    # Reject body post for basic-registered client with WWW-Authenticate: Basic
+                    st_post, hdr_post, _ = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "client_id": cid,
+                                "client_secret": csec,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    self.assertEqual(st_post, 401)
+                    self.assertIn("Basic", hdr_post.get("www-authenticate", ""))
+
+                    # Reject malformed Basic header
+                    st_badb, _, _ = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode({"grant_type": "authorization_code", "code": code}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Authorization": "Basic !!!not-base64!!!",
+                        },
+                    )
+                    self.assertEqual(st_badb, 401)
+
+                    # Valid RFC 6749 URL-encoded Basic auth (with matching client_id in body, no body secret) -> 200 OK
+                    enc_basic = base64.b64encode(f"{quote_plus(cid)}:{quote_plus(csec)}".encode("utf-8")).decode("ascii")
+                    st_ok, _, raw_ok = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "client_id": cid,
+                                "redirect_uri": cb_uri,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Authorization": f"Basic {enc_basic}",
+                        },
+                    )
+                    self.assertEqual(st_ok, 200, raw_ok.decode("utf-8", "replace"))
+                    rt = json.loads(raw_ok)["refresh_token"]
+
+                    # Refresh with valid Basic auth -> 200 OK
+                    st_ref, _, raw_ref = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/token",
+                        body=urlencode({"grant_type": "refresh_token", "refresh_token": rt}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Authorization": f"Basic {enc_basic}",
+                        },
+                    )
+                    self.assertEqual(st_ref, 200, raw_ref.decode("utf-8", "replace"))
+                finally:
+                    store.close()
+
+        asyncio.run(_run())
+
+    def test_unsupported_auth_method_rejected_and_legacy_db_migrates(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="gb_dcr_mig_") as td:
+                db_path = Path(td) / "oauth.db"
+                # Seed a legacy 4-column oauth_clients table before opening OAuthStore
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    conn.execute(
+                        """
+                        CREATE TABLE oauth_clients (
+                            client_id TEXT PRIMARY KEY,
+                            client_name TEXT NOT NULL,
+                            redirect_uris_json TEXT NOT NULL,
+                            created_at REAL NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        "INSERT INTO oauth_clients VALUES (?,?,?,?)",
+                        ("lagk_cli_legacy123", "LegacyPublic", '["https://legacy.example/cb"]', 1700000000.0),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                app, store, _tok = self._make_oauth_app(td)
+                try:
+                    legacy = store.get_client("lagk_cli_legacy123")
+                    self.assertIsNotNone(legacy)
+                    assert legacy is not None
+                    self.assertEqual(legacy["token_endpoint_auth_method"], "none")
+                    self.assertEqual(legacy["client_secret_hash"], "")
+
+                    # Unsupported token_endpoint_auth_method -> 400 invalid_client_metadata
+                    st_unsup, _, raw_unsup = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/register",
+                        body=json.dumps(
+                            {
+                                "client_name": "BadAuth",
+                                "redirect_uris": ["https://client.example/cb"],
+                                "token_endpoint_auth_method": "private_key_jwt",
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st_unsup, 400)
+                    self.assertEqual(json.loads(raw_unsup)["error"], "invalid_client_metadata")
+
+                    # Explicit none -> public client without client_secret
+                    st_pub, _, raw_pub = await _asgi_request(
+                        app,
+                        "POST",
+                        "/oauth/register",
+                        body=json.dumps(
+                            {
+                                "client_name": "PubClient",
+                                "redirect_uris": ["https://client.example/cb"],
+                                "token_endpoint_auth_method": "none",
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st_pub, 201)
+                    pub_reg = json.loads(raw_pub)
+                    self.assertEqual(pub_reg["token_endpoint_auth_method"], "none")
+                    self.assertNotIn("client_secret", pub_reg)
+                finally:
+                    store.close()
 
         asyncio.run(_run())
 
