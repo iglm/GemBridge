@@ -4,6 +4,14 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-16
+
+### Fixed
+- **RFC 7591 Confidential Client DCR (`client_secret_post` / `client_secret_basic`) & Token Endpoint Authentication (`gateway/oauth_server.py`, `gateway/config.py`, `gateway/cli.py`, fixes [#50](https://github.com/mingzi206-gh/GemBridge/issues/50), thanks `@ossphil`)**:
+  - Updated `POST /oauth/register` to honor `token_endpoint_auth_method` (`client_secret_post`, `client_secret_basic`, and `none`) instead of always downgrading confidential DCR requests (such as Google `OpenAuth`'s `token_endpoint_auth_method: "client_secret_post"`) to public `"none"`. Confidential registrations now generate a 256-bit `lagk_cs_...` `client_secret` (returned with `client_secret_expires_at: 0`, persisted strictly as SHA-256 `client_secret_hash` via automatic SQLite migration, and auto-redacted by `redact_secrets`).
+  - Enforced strict RFC 6749 §2.3 client authentication on `POST /oauth/token` for both `authorization_code` and `refresh_token` grants (including URL-decoded HTTP Basic credentials, method matching, dual-auth rejection, and preventing secretless refresh bypass when `client_id` is omitted) while keeping mandatory PKCE `S256` and backward-compatible public `"none"` flows.
+  - Added a one-line `--public-url` hint to `gembridge pair` when running behind manual Tailscale Funnel or reverse proxies with `--tunnel none`.
+
 ## [0.12.1] - 2026-12-16
 
 ### Added

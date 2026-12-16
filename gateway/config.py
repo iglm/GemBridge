@@ -1877,7 +1877,7 @@ _SECRET_PATTERN_SPECS: tuple[
         (),
     ),
     (
-        re.compile(r"lagk_(?:at|rt)_[0-9a-f]{40,}"),
+        re.compile(r"lagk_(?:at|rt|cs)_[0-9a-f]{40,}"),
         False,
         ("lagk_",),
         (),

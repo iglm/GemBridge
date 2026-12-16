@@ -1096,6 +1096,8 @@ def _run_pair(args: argparse.Namespace) -> int:
     if eff_profile != "inherit":
         print(f"  Profile Cap    : {eff_profile}")
     print(f"  MCP Endpoint   : {mcp_url}")
+    if mcp_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        print("  Hint           : Using manual Tailscale Funnel or reverse proxy? Pass --public-url https://<host> to 'gembridge up'.")
     print("=" * 64)
     return 0
 
