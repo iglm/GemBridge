@@ -288,7 +288,7 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                 self.assertIn("Active mounts:", instr, f"{name} truncated Active mounts: {instr}")
                 self.assertIn("MCP Hub:", instr, f"{name} truncated MCP Hub: {instr}")
             if name == "realistic":
-                self.assertIn("include=['tree','git','runtime','hub','memory','docs']", instr)
+                self.assertIn("include=['tree','git','runtime','hub','memory','docs','skills']", instr)
                 self.assertNotIn("'ports'", instr)
                 self.assertIn("files_search_batch", instr)
                 self.assertIn("create_if_missing", instr)

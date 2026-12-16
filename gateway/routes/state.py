@@ -17,6 +17,7 @@ from .. import memory_store
 from .. import office_ops
 from ..collab_store import MAX_RESUME_STALE_AFTER_SEC
 from ..context import GatewayContext
+from ..context_substrate import attach_workspace_context
 from ..exec_policy import (
     NPM_BUN_ALLOWED_SCRIPTS,
     _active_git_allowed_subcommands,
@@ -316,7 +317,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     include_raw = (request.query_params.get("include") or "").strip()
     if include_raw:
         requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
-        valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory", "docs")
+        valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory", "docs", "skills")
         wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
         try:
             tree_max = max(10, min(120, int(request.query_params.get("tree_max_entries", "60"))))
@@ -359,10 +360,28 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
 
                     data = await asyncio.wait_for(asyncio.to_thread(_collect_memory_sec), timeout=2.5)
                 elif sec_name == "docs":
-                    data = await asyncio.wait_for(
-                        asyncio.to_thread(collect_entry_docs_excerpt, ctx, entry_docs, 2500),
-                        timeout=2.5,
-                    )
+                    def _collect_docs_sec() -> dict[str, Any]:
+                        res = collect_entry_docs_excerpt(ctx, entry_docs, 2500)
+                        if ctx.context_engine is not None:
+                            ctx.context_engine.record_docs_handoff(
+                                ctx, request, res, resolve_workspace_path_with_root
+                            )
+                        return res
+
+                    data = await asyncio.wait_for(asyncio.to_thread(_collect_docs_sec), timeout=2.5)
+                elif sec_name == "skills":
+                    if ctx.context_engine is not None:
+                        data = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                ctx.context_engine.collect_skills_section,
+                                ctx,
+                                request,
+                                project_res=proj_res,
+                            ),
+                            timeout=2.5,
+                        )
+                    else:
+                        data = {"ok": True, "scope": proj_res.scope, "total": 0, "truncated": False, "items": []}
                 else:
                     return sec_name, {"ok": False, "error": f"Unknown section: {sec_name}"}
                 return sec_name, data
@@ -418,6 +437,22 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
                 spec_payload["auto_handoff"] = auto_h
         except Exception:
             pass
+
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                attach_workspace_context,
+                ctx,
+                request,
+                spec_payload,
+                trigger="spec",
+                project_res=proj_res,
+                skip_skills=("skills" in spec_payload),
+            ),
+            timeout=1.5,
+        )
+    except Exception:
+        pass
 
     return JSONResponse(spec_payload)
 

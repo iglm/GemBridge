@@ -172,6 +172,9 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_DISABLED_TOOLSETS",
         "TASK_GATEWAY_AUTO_COMPACT",
         "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
+        "TASK_GATEWAY_AUTO_LOAD_CONTEXT",
+        "TASK_GATEWAY_TRUSTED_RULE_ROOTS",
+        "TASK_GATEWAY_SKILL_ROOTS",
         "TASK_GATEWAY_VISION_PROVIDER",
         "TASK_GATEWAY_VISION_BASE_URL",
         "TASK_GATEWAY_VISION_MODEL",
@@ -643,6 +646,151 @@ def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: P
     (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
     """
     return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
+
+
+AUTO_LOAD_CONTEXT_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
+
+WORKSTATION_SKILL_PRESETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("agents", "~/.agents/skills", (".agents", "skills")),
+    ("codex", "~/.codex/skills", (".codex", "skills")),
+    ("claude", "~/.claude/skills", (".claude", "skills")),
+    ("gemini", "~/.gemini/skills", (".gemini", "skills")),
+    ("gemini_config", "~/.gemini/config/skills", (".gemini", "config", "skills")),
+    ("cursor", "~/.cursor/skills", (".cursor", "skills")),
+)
+_WORKSTATION_SKILL_PRESET_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
+    key: (label, parts) for key, label, parts in WORKSTATION_SKILL_PRESETS
+}
+
+
+def normalize_auto_load_context_mode(raw: Any, *, strict: bool = False) -> str:
+    """Normalize TASK_GATEWAY_AUTO_LOAD_CONTEXT to `'auto'`, `'on'`, or `'off'`."""
+    val = str(raw if raw is not None else "").strip().lower()
+    if not val:
+        return "auto"
+    if val in ("1", "true", "yes", "on", "always"):
+        return "on"
+    if val in ("0", "false", "no", "off", "never"):
+        return "off"
+    if val == "auto":
+        return "auto"
+    if strict:
+        raise ValueError(f"Invalid auto_load_context mode: {raw!r}; expected 'auto', 'on', or 'off'")
+    return "auto"
+
+
+def _split_delimited_items(raw: Any, *, max_items: int = 32) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip() for x in raw]
+    else:
+        items = [p.strip() for p in re.split(r"[;\r\n]+", str(raw))]
+    out: list[str] = []
+    for it in items:
+        if not it or any(ord(ch) < 32 or ord(ch) == 127 for ch in it):
+            continue
+        out.append(it)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def normalize_trusted_rule_roots(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
+    """Normalize TASK_GATEWAY_TRUSTED_RULE_ROOTS into deduplicated non-broad absolute directory paths."""
+    seen: dict[str, None] = {}
+    for item in _split_delimited_items(raw, max_items=32):
+        try:
+            resolved = Path(item).expanduser().resolve(strict=False)
+        except OSError as exc:
+            if strict:
+                raise ValueError(f"Invalid trusted rule root: {item!r}") from exc
+            continue
+        if is_broad_root_dir(resolved):
+            if strict:
+                raise ValueError(f"Broad drive or home directory cannot be trusted for ambient rules: {item!r}")
+            continue
+        seen[str(resolved)] = None
+    return tuple(seen.keys())
+
+
+def resolve_skill_root_entry(token: str) -> tuple[str, Path | None]:
+    """Resolve a preset ID (`agents`, `gemini_config`, ...) or explicit directory path."""
+    s = (token or "").strip()
+    if not s:
+        return "", None
+    low = s.lower()
+    if low in _WORKSTATION_SKILL_PRESET_MAP:
+        _label, parts = _WORKSTATION_SKILL_PRESET_MAP[low]
+        try:
+            return low, Path.home().joinpath(*parts)
+        except (RuntimeError, OSError):
+            return low, None
+    try:
+        return s, Path(s).expanduser()
+    except OSError:
+        return s, None
+
+
+def normalize_skill_roots(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
+    """Normalize TASK_GATEWAY_SKILL_ROOTS (preset keys and/or explicit non-broad directory paths)."""
+    seen: dict[str, None] = {}
+    for item in _split_delimited_items(raw, max_items=16):
+        low = item.lower()
+        if low in _WORKSTATION_SKILL_PRESET_MAP:
+            seen[low] = None
+            continue
+        try:
+            resolved = Path(item).expanduser().resolve(strict=False)
+        except OSError as exc:
+            if strict:
+                raise ValueError(f"Invalid skill root: {item!r}") from exc
+            continue
+        if is_broad_root_dir(resolved):
+            if strict:
+                raise ValueError(f"Broad drive or home directory cannot be used as a skill root: {item!r}")
+            continue
+        seen[str(resolved)] = None
+    return tuple(seen.keys())
+
+
+def format_semicolon_list(items: tuple[str, ...] | list[str]) -> str:
+    return ";".join(str(x).strip() for x in items if str(x).strip())
+
+
+def detect_workstation_skill_presets() -> list[dict[str, Any]]:
+    """Probe standard workstation skill directories (1-level dir count, zero file reads) for `/ui` presets."""
+    out: list[dict[str, Any]] = []
+    try:
+        home = Path.home()
+    except (RuntimeError, OSError):
+        return out
+    for key, display_path, parts in WORKSTATION_SKILL_PRESETS:
+        target = home.joinpath(*parts)
+        exists = False
+        skill_count = 0
+        try:
+            if os.path.lexists(target) and not is_link_or_junction(target) and target.is_dir():
+                exists = True
+                with os.scandir(target) as it:
+                    for idx, ent in enumerate(it):
+                        if idx >= 256:
+                            break
+                        if not ent.is_symlink() and ent.is_dir(follow_symlinks=False):
+                            if os.path.lexists(os.path.join(ent.path, "SKILL.md")):
+                                skill_count += 1
+        except OSError:
+            exists = False
+            skill_count = 0
+        out.append(
+            {
+                "id": key,
+                "label": display_path,
+                "exists": exists,
+                "skill_count": skill_count,
+            }
+        )
+    return out
 
 
 _PUBLIC_URL_PLACEHOLDER_HOSTS = ("your-host", "your-tailnet")
