@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import sys
 import threading
 import time
 from typing import Any
+import urllib.parse
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -47,6 +49,86 @@ from .security import (
 
 _LOCAL_NO_STORE = {"Cache-Control": "no-store"}
 UiEventBroadcaster = local_ui.UiEventBroadcaster
+VALID_TUNNEL_STATUSES = frozenset({"starting", "ready", "local_only", "error"})
+_MAX_TUNNEL_DETAIL_CHARS = 240
+
+
+def _is_non_loopback_https_url(url: str | None) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _sanitize_tunnel_detail(ctx: GatewayContext, raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = " ".join(str(raw).replace("\r", " ").replace("\n", " ").split())
+    text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+    if not text:
+        return ""
+    redacted = ctx.redact(text)
+    if len(redacted) > _MAX_TUNNEL_DETAIL_CHARS:
+        return redacted[: _MAX_TUNNEL_DETAIL_CHARS - 3].rstrip() + "..."
+    return redacted
+
+
+def _set_runtime_tunnel_state(
+    ctx: GatewayContext,
+    status: str | None,
+    detail: str = "",
+) -> None:
+    """Store or clear per-context live tunnel status (caller must hold ctx.ui_config_lock)."""
+    if status is None:
+        setattr(ctx, "_tunnel_state", None)
+        return
+    norm = str(status).strip().lower()
+    if norm not in VALID_TUNNEL_STATUSES:
+        raise ValueError(
+            f"Invalid tunnel_status: {status!r} (expected one of: {', '.join(sorted(VALID_TUNNEL_STATUSES))})"
+        )
+    setattr(ctx, "_tunnel_state", (norm, _sanitize_tunnel_detail(ctx, detail)))
+
+
+def _resolve_tunnel_state_unlocked(
+    ctx: GatewayContext,
+    *,
+    public_url: str,
+    mcp_url: str,
+) -> tuple[str, str]:
+    explicit = getattr(ctx, "_tunnel_state", None)
+    has_https = _is_non_loopback_https_url(public_url) or _is_non_loopback_https_url(mcp_url)
+    if isinstance(explicit, tuple) and len(explicit) == 2:
+        st, det = str(explicit[0]), str(explicit[1])
+        if st in VALID_TUNNEL_STATUSES:
+            if st == "ready" and not has_https:
+                return "local_only", det
+            return st, det
+    return ("ready", "") if has_https else ("local_only", "")
+
+
+def _resolve_tunnel_state(
+    ctx: GatewayContext,
+    *,
+    public_url: str,
+    mcp_url: str,
+) -> tuple[str, str]:
+    with ctx.ui_config_lock:
+        return _resolve_tunnel_state_unlocked(ctx, public_url=public_url, mcp_url=mcp_url)
 
 
 def notify_ui_changed(ctx: GatewayContext, reason: str = "state") -> int:
@@ -395,7 +477,17 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
                     invalidate_fn()
                 except Exception:
                     pass
+        if new_public_url is not None:
+            _set_runtime_tunnel_state(ctx, None)
         notify_ui_changed(ctx, "config")
+
+        eff_pub_cfg = str(updated_snap.get("public_url") or "")
+        eff_mcp_cfg = _compute_live_mcp_url(ctx)
+        cfg_tunnel_status, cfg_tunnel_detail = _resolve_tunnel_state_unlocked(
+            ctx,
+            public_url=eff_pub_cfg,
+            mcp_url=eff_mcp_cfg,
+        )
 
         return {
             "ok": True,
@@ -418,8 +510,10 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "vision_model": updated_snap["vision_model"],
             "vision_has_api_key": updated_snap["vision_has_api_key"],
             "vision_auto": updated_snap["vision_auto"],
-            "public_url": str(updated_snap.get("public_url") or ""),
-            "mcp_url": _compute_live_mcp_url(ctx),
+            "public_url": eff_pub_cfg,
+            "mcp_url": eff_mcp_cfg,
+            "tunnel_status": cfg_tunnel_status,
+            "tunnel_detail": cfg_tunnel_detail,
             "workspace_root": str(updated_snap["workspace_root"]),
             "extra_mounts": [
                 {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
@@ -730,6 +824,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     except ValueError:
         pub = ""
     mcp_url = f"{pub}/mcp" if pub else f"http://127.0.0.1:{ctx.bind_port}/mcp"
+    tunnel_status, tunnel_detail = _resolve_tunnel_state(ctx, public_url=pub, mcp_url=mcp_url)
 
     hub_raw = ctx.mcp_hub.get_ui_summary()
     hub_servers: list[dict[str, Any]] = []
@@ -902,6 +997,8 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "ui_allow_lan": bool(ctx.ui_allow_lan),
         "public_url": pub,
         "mcp_url": mcp_url,
+        "tunnel_status": tunnel_status,
+        "tunnel_detail": tunnel_detail,
         "setup_required": bool(snap["setup_required"]),
         "security_profile": snap["security_profile"],
         "workspace_root": str(snap["workspace_root"]),
@@ -1297,32 +1394,71 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             body = await _read_json_body(request, max_bytes=16 * 1024)
         except Exception:
             return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
-        if "public_url" not in body or body["public_url"] is None:
-            return JSONResponse({"ok": False, "error": "'public_url' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
-        try:
-            pub = cfg.normalize_public_url(str(body.get("public_url", "")))
-        except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
-        persist = bool(body.get("persist", False))
+        has_pub_field = "public_url" in body and body["public_url"] is not None
+        has_status_field = "tunnel_status" in body and body["tunnel_status"] is not None
+        if not has_pub_field and not has_status_field:
+            return JSONResponse({"ok": False, "error": "'public_url' or 'tunnel_status' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
+        pub: str | None = None
+        if has_pub_field:
+            try:
+                pub = cfg.normalize_public_url(str(body.get("public_url", "")))
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_LOCAL_NO_STORE)
+        req_tunnel_status: str | None = None
+        if has_status_field:
+            raw_st = str(body.get("tunnel_status", "")).strip().lower()
+            if raw_st not in VALID_TUNNEL_STATUSES:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": f"Invalid tunnel_status (expected one of: {', '.join(sorted(VALID_TUNNEL_STATUSES))})",
+                    },
+                    status_code=400,
+                    headers=_LOCAL_NO_STORE,
+                )
+            req_tunnel_status = raw_st
+        req_tunnel_detail = str(body.get("tunnel_detail") or "") if "tunnel_detail" in body else ""
+        persist = bool(body.get("persist", False)) if has_pub_field else False
 
         def _apply() -> None:
             with ctx.ui_config_lock:
-                if persist:
-                    ctx.home_dir.mkdir(parents=True, exist_ok=True)
-                    cfg.tighten_file_acl(ctx.home_dir, is_dir=True)
-                    cfg.upsert_env_values(ctx.env_file, {"TASK_GATEWAY_PUBLIC_URL": pub})
-                ctx.runtime.apply_update(public_url=pub)
+                if has_pub_field and pub is not None:
+                    if persist:
+                        ctx.home_dir.mkdir(parents=True, exist_ok=True)
+                        cfg.tighten_file_acl(ctx.home_dir, is_dir=True)
+                        cfg.upsert_env_values(ctx.env_file, {"TASK_GATEWAY_PUBLIC_URL": pub})
+                    ctx.runtime.apply_update(public_url=pub)
+                if req_tunnel_status is not None:
+                    _set_runtime_tunnel_state(ctx, req_tunnel_status, req_tunnel_detail)
+                elif has_pub_field:
+                    _set_runtime_tunnel_state(ctx, None)
 
         try:
             await asyncio.to_thread(_apply)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
+        eff_pub = str(ctx.runtime.get_public_url() or "").strip().rstrip("/")
         mcp_url = _compute_live_mcp_url(ctx)
-        audit_event(ctx, peer_str, "POST", "/_local/api/runtime-url", 200, {"persist": persist, "has_url": bool(pub)})
+        tunnel_status, tunnel_detail = _resolve_tunnel_state(ctx, public_url=eff_pub, mcp_url=mcp_url)
+        audit_event(
+            ctx,
+            peer_str,
+            "POST",
+            "/_local/api/runtime-url",
+            200,
+            {"persist": persist, "has_url": bool(eff_pub), "tunnel_status": tunnel_status},
+        )
         notify_ui_changed(ctx, "config")
         return JSONResponse(
-            {"ok": True, "public_url": pub, "mcp_url": mcp_url, "persisted": persist},
+            {
+                "ok": True,
+                "public_url": eff_pub,
+                "mcp_url": mcp_url,
+                "persisted": persist,
+                "tunnel_status": tunnel_status,
+                "tunnel_detail": tunnel_detail,
+            },
             status_code=200,
             headers=_LOCAL_NO_STORE,
         )

@@ -811,6 +811,56 @@ body {
   line-height: 1.45;
 }
 
+/* HTTPS Tunnel Status Banner */
+.tunnel-banner {
+  padding: 11px 16px;
+  gap: 10px 14px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.tunnel-banner.is-info {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+.tunnel-banner.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.tunnel-banner.is-danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.tunnel-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 220px;
+}
+.tunnel-banner-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: inherit;
+}
+.tunnel-banner-desc {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--text-2);
+  line-height: 1.48;
+}
+.tunnel-detail {
+  margin: 2px 0 0;
+  font-size: 0.74rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+.tunnel-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Contextual Gemini Web Permission Guide */
 .gemini-tip-row {
   padding: 12px 16px;
@@ -1000,10 +1050,10 @@ details.guide[open] summary::before { transform: rotate(90deg); }
   text-align: right;
 }
 
-/* Unified 3-Metric Strip */
+/* Unified Metric Strip */
 .glance-row {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--card-bg);
@@ -1023,10 +1073,38 @@ details.guide[open] summary::before { transform: rotate(90deg); }
   font-family: inherit;
   text-align: left;
   cursor: pointer;
+  min-width: 0;
   transition: background-color 120ms var(--ease);
 }
 .glance-tile:last-child { border-right: none; }
 .glance-tile:hover { background: var(--subtle-bg); }
+.glance-tile-split {
+  padding: 0;
+  cursor: default;
+  gap: 4px;
+}
+.glance-tile-split:hover { background: transparent; }
+.glance-main-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  flex: 1;
+  min-width: 0;
+  padding: 12px 8px 12px 15px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease);
+}
+.glance-main-btn:hover { background: var(--subtle-bg); }
+.glance-act-btn {
+  flex-shrink: 0;
+  margin-right: 10px;
+}
 .glance-k { font-size: 0.76rem; color: var(--muted); }
 .glance-v {
   font-size: 0.88rem;
@@ -1036,8 +1114,66 @@ details.guide[open] summary::before { transform: rotate(90deg); }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 210px;
+  max-width: 100%;
   font-variant-numeric: tabular-nums;
+}
+
+/* Workspace Progressive Disclosure Accordions */
+details.ws-accordion {
+  display: block;
+}
+.ws-acc-summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 11px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  box-shadow: var(--inset-hi), var(--shadow-xs);
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+.ws-acc-summary::-webkit-details-marker { display: none; }
+.ws-acc-summary:hover {
+  background: var(--subtle-bg);
+  border-color: var(--border-strong);
+}
+.ws-acc-summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+details.ws-accordion[open] > .ws-acc-summary {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  background: var(--subtle-bg);
+}
+details.ws-accordion > .panel {
+  border-top: none;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.ws-acc-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ws-acc-chev {
+  display: inline-block;
+  font-size: 0.78rem;
+  color: var(--muted);
+  transition: transform 130ms var(--ease), color 120ms var(--ease);
+  flex-shrink: 0;
+}
+details.ws-accordion[open] > .ws-acc-summary .ws-acc-chev {
+  transform: rotate(90deg);
+  color: var(--text);
+}
+.ws-acc-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 /* Workspace & Broad-Root Setting Rows */
@@ -1782,6 +1918,30 @@ a.btn { text-decoration: none; }
 /* 2-Minute Pairing Code Row */
 .pairing-row {
   background: var(--card-bg);
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.pairing-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  width: 100%;
+}
+.pairing-options-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+}
+.btn.is-configured {
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--subtle-bg);
 }
 .pairing-left {
   display: flex;
@@ -2038,6 +2198,10 @@ a.btn { text-decoration: none; }
 /* Hidden Helper Overrides for Flex/Grid Containers */
 .stack[hidden],
 .field[hidden],
+.pill[hidden],
+.tunnel-banner[hidden],
+.tunnel-detail[hidden],
+.pairing-options-panel[hidden],
 .mem-disabled-banner[hidden],
 .lease-panel[hidden],
 .seg-badge[hidden],
@@ -2476,6 +2640,13 @@ details.mem-details summary:hover { color: var(--text); }
   flex-wrap: wrap;
   align-items: center;
   gap: 5px 8px;
+}
+
+@media (max-width: 980px) and (min-width: 821px) {
+  .glance-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .glance-tile { border-bottom: 1px solid var(--border); }
+  .glance-tile:nth-child(2n) { border-right: none; }
+  .glance-tile:nth-last-child(-n+2) { border-bottom: none; }
 }
 
 /* Responsive Collapse */
