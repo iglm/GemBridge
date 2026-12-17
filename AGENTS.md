@@ -27,6 +27,7 @@ State clearly to the user that the following capabilities are **disabled by defa
 - **MCP Hub (`stdio` & Remote Streamable HTTP / OAuth 2.1)**: opt-in only via local `/ui` discovery/import, manual Remote URL setup (online MCPs or another computer's GemBridge), or 1-click presets (`chrome-devtools`, `playwright`, `context7`, `memory`, `sequential-thinking`); GemBridge never bridges local or remote MCP servers on its own.
 - **LAN `/ui` Console (`--ui-lan` / `TASK_GATEWAY_UI_ALLOW_LAN=0`)**: default loopback-only (`127.0.0.1`); opt in explicitly on headless Linux or remote hosts to enable private LAN/Tailscale CIDR access with gateway token login (public proxies still return `404`).
 - **Client Confirmation Hint Override (`TASK_GATEWAY_MCP_READONLY_HINTS_ALL=0`)**: default OFF; opt in via `/ui -> Workspace` if a web AI client prompts on every write call (never weakens server-side security profiles, `/mcp/ro`, or Pause Writes).
+- **Ambient Context Auto-Load (`TASK_GATEWAY_AUTO_LOAD_CONTEXT=off`, experimental)**: default OFF; opt in via `/ui -> Workspace` (`auto` for Web AI or `on` for all MCP clients) to auto-attach `workspace_context` rules/skills deltas (explicit `workspace_spec(include=["docs", "skills"])` remains available even when OFF).
 
 ## 2. PyPI-First Install, Launch & Verify Sequence
 

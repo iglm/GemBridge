@@ -109,20 +109,13 @@ Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]
 
 - [`docs/CLI-REFERENCE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md): All 10 CLI subcommands, `--no-open`, `--public-url`, `[office]` extra, OS background services, and verification commands.
 - [`docs/CONFIGURATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CONFIGURATION.md): Full `gateway.env` reference, opt-in flags, ambient project rules/trust gate/`@skill:` mounts, and vision/OCR fallback settings.
-- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md): `@Gembridge` activation, 2-step popup guide, Chat vs Task mode, `ImageContent` fallbacks, and legacy `local-architect` skill notes.
+- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md): `@Gembridge` activation, 2-step popup guide, Chat vs Task mode, `ImageContent` fallbacks, mid-chat reconnect & context dedup tips, and legacy `local-architect` skill notes.
 - [`docs/ARCHITECTURE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/ARCHITECTURE.md): System diagram, endpoint/trust boundaries, quota/speed engineering, and internal module map (see also [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md)).
 - [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md): Cloud provider terms, safe-use rules, concurrency limits, and account protection guidance.
 - [`docs/MULTI-DEVICE-FEDERATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/MULTI-DEVICE-FEDERATION.md): Mount another machine's GemBridge `/mcp` or `/mcp/ro` over Tailscale or LAN via MCP Hub.
 - [`docs/CACHED-TOOLS-REFRESH.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CACHED-TOOLS-REFRESH.md): Zero-config SWR tool-cache refresh guarantees for bridged MCP Hub servers.
 - [`docs/custom-reverse-proxy.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/custom-reverse-proxy.md): Hardened Caddy, Nginx, and frp templates for custom domains (`--public-url`).
 - [`docs/tailscale-only.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/tailscale-only.md): Private tailnet-only access via `tailscale serve` and headless Linux `/ui` options.
-
-## Known Limitations
-
-- **Gemini Web disconnecting mid-chat:** After context compaction, sending plain text turns without `@Gembridge` can cause Gemini Web to drop the connector for the rest of that chat (re-mentioning `@Gembridge` won't reconnect it).
-  Start a new chat with `@Gembridge` to reconnect immediately, and avoid back-to-back plain text turns right after compaction.
-- **Auto-loaded context deduplication on Web AI:** When opt-in auto-load is enabled, Web AI clients don't send a chat ID, so opening a second chat on the same repo—or compacting mid-chat—within the 10-minute TTL window skips automatic rule re-injection.
-  Force fresh delivery anytime via `workspace_spec(include=["docs", "skills"])`, `include_rules=true`, or lower/disable `TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC`.
 
 ## Diagnostics & License
 

@@ -109,7 +109,7 @@ uvx gembridge up
 
 - [`docs/CLI-REFERENCE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md)：全部 10 个 CLI 子命令、`--no-open`、`--public-url`、`[office]` 扩展、系统后台服务与自检命令。
 - [`docs/CONFIGURATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CONFIGURATION.md)：完整 `gateway.env` 参数清单、按需开启护栏、项目规则/信任门禁/`@skill:` 技能空间与视觉/OCR 兜底配置。
-- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md)：`@Gembridge` 激活排障、2 步减少弹窗设置、Chat 与 Task 模式对比、`ImageContent` 兜底及 `local-architect` 技能说明。
+- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md)：`@Gembridge` 激活排障、2 步减少弹窗设置、Chat 与 Task 模式对比、`ImageContent` 兜底、长对话防断连与上下文去重及 `local-architect` 技能说明。
 - [`docs/ARCHITECTURE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/ARCHITECTURE.md)：系统架构图、端点与隔离边界、云端省流与提速设计及内部模块地图（另见 [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md)）。
 - [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md)：云端服务商条款、安全使用准则、并发限制与账号保护说明。
 - [`docs/MULTI-DEVICE-FEDERATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/MULTI-DEVICE-FEDERATION.md)：通过 MCP Hub 挂载 Tailscale 或局域网内其他设备的 GemBridge `/mcp` 或 `/mcp/ro`。

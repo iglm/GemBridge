@@ -4,6 +4,18 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.4] - 2026-12-17
+
+### Fixed
+- **Web-AI Cross-Session Context Deduplication, Atomic Turn-1 Claim & Multi-Repo Safety (`gateway/context_substrate.py`, `gateway/config.py`, `gateway/context.py`, fixes [#51](https://github.com/mingzi206-gh/GemBridge/issues/51) via [#52](https://github.com/mingzi206-gh/GemBridge/pull/52), thanks `@YounesRahimi`)**:
+  - Added a bounded, principal+profile-scoped TTL fallback ledger (`TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC`, default `600`s, `0..86400`, `0` disables) for ephemeral Web-AI clients (such as Gemini Web rotating `mcp-session-id` across turns and parallel tool bursts), preserving immediate `etag` invalidation on rule edits, `include_rules=true` re-delivery, `purge_principal`/`invalidate_all(clear_sessions=True)` cleanup, hashed `sid_hash` debug logging, and strict per-session isolation for stateful local MCP CLIs.
+  - Hardened `build_workspace_context` with lock-scoped atomic `_try_claim_l0` / `_try_claim_doc` (zero disk I/O under lock) to eliminate parallel Turn-1 TOCTOU duplicate bursts, preserved Web-AI TTL deduplication across sequential `DELETE /mcp` teardown, keyed internal `delivered_l0_scopes` by canonical project/root path to prevent same-basename multi-repo trust-metadata collisions, and skipped idle ledger writes when auto-load is `off` or `readonly`.
+
+### Changed
+- **Opt-In Default `off` for Ambient Context Auto-Load & Experimental `/ui` Polish (`gateway/config.py`, `gateway/context.py`, `gateway/ui_bridge.py`, `gateway/ui_assets/`, `docs/`)**:
+  - Changed the default `TASK_GATEWAY_AUTO_LOAD_CONTEXT` mode from `auto` to `off` (explicit `workspace_spec(include=["docs", "skills"])` continues working on demand) and added a localized **Experimental** badge across all 6 UI locales (`en`, `zh`, `zh-TW`, `ja`, `es`, `ko`).
+  - Gated Tab 2 `#ws-acc-context` auto-expand and amber `Trust required` summary badge on `autoCtxMode !== "off"`, added `flex-wrap: wrap` to `.row-title`, and documented Gemini Web mid-chat compaction reconnect tips and Web-AI TTL deduplication behavior in `docs/GEMINI-WEB-GUIDE.md` and `docs/CONFIGURATION.md` while keeping 126-line 1:1 `README.md` / `README_zh.md` parity.
+
 ## [0.12.3] - 2026-12-16
 
 ### Added
