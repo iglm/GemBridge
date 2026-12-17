@@ -132,7 +132,7 @@ class RuntimeConfig:
         disabled_toolsets: tuple[str, ...] = (),
         auto_compact_large_outputs: bool = True,
         mcp_readonly_hints_all: bool = False,
-        auto_load_context: str = "auto",
+        auto_load_context: str = "off",
         trusted_rule_roots: tuple[str, ...] = (),
         skill_roots: tuple[str, ...] = (),
         vision_provider: str = "off",
@@ -1578,7 +1578,10 @@ def init_context(
     init_auto_compact = raw_auto_compact not in ("0", "false", "off", "no")
     init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
     init_auto_load_context = cfg.normalize_auto_load_context_mode(
-        get_setting("TASK_GATEWAY_AUTO_LOAD_CONTEXT", "auto")
+        get_setting("TASK_GATEWAY_AUTO_LOAD_CONTEXT", "off")
+    )
+    init_web_context_dedup_ttl_sec = cfg.normalize_web_context_dedup_ttl_sec(
+        get_setting("TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC", "")
     )
     init_trusted_rule_roots = cfg.normalize_trusted_rule_roots(
         get_setting("TASK_GATEWAY_TRUSTED_RULE_ROOTS", "")
@@ -1753,6 +1756,8 @@ def init_context(
 
     from . import context_substrate
 
-    ctx.context_engine = context_substrate.ContextSubstrate()
+    ctx.context_engine = context_substrate.ContextSubstrate(
+        web_dedup_ttl_sec=init_web_context_dedup_ttl_sec,
+    )
     jobs_store._init_jobs_db(ctx)
     return ctx

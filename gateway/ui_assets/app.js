@@ -512,6 +512,7 @@ function applyStaticLabels() {
   setText("ws-ctx-sec", L.wsCtxSec);
   setText("ws-ctx-sub", L.wsCtxSub);
   setText("ws-auto-ctx-title", L.wsAutoCtxTitle);
+  setText("ws-auto-ctx-exp-badge", L.wsAutoCtxExpBadge);
   setText("ws-auto-ctx-desc", L.wsAutoCtxDesc);
   setText("ws-auto-ctx-opt-auto", L.wsAutoCtxOptAuto);
   setText("ws-auto-ctx-opt-on", L.wsAutoCtxOptOn);
@@ -1647,7 +1648,7 @@ function renderWorkspace(d) {
   }
 
   // Context, Rules & Virtual Skills
-  const autoCtxMode = String(d.auto_load_context || "auto").toLowerCase();
+  const autoCtxMode = String(d.auto_load_context || "off").toLowerCase();
   const autoCtxSel = document.getElementById("ws-auto-ctx-select");
   if (autoCtxSel && !autoCtxSel.disabled && autoCtxSel.value !== autoCtxMode) {
     autoCtxSel.value = autoCtxMode;
