@@ -4,6 +4,23 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3] - 2026-12-16
+
+### Added
+- **First-Run Onboarding Auto-Open, Live Tunnel Status & Next-Step Guidance (`gateway/cli.py`, `gateway/ui_bridge.py`)**:
+  - Updated `gembridge up` first-run Setup Wizard to automatically open `/ui` in the browser by default, adding `--no-open` opt-out (`BooleanOptionalAction`) with automatic guards for `--exit-after-ready`, CI, SSH, headless Linux, test runners, and non-TTY sessions.
+  - Added `tunnel_status` (`starting`, `ready`, `local_only`, `error`) and redacted `tunnel_detail` to `GET /_local/api/overview` (synced across normal and post-onboarding tunnel startup via existing `POST /_local/api/runtime-url` with 0 new REST routes and safe standalone defaults), eliminating the silent `127.0.0.1` localhost trap and post-onboarding tunnel boot race.
+  - Added a 2-line post-start next-step footer (`Open /ui -> Generate 2-Min Pairing Code -> open a new chat and mention @Gembridge`) on both normal and post-onboarding startup.
+
+### Changed
+- **Console `/ui` Overview Polish, Tab 2 Progressive Disclosure & 6-Locale Alignment (`gateway/ui_assets/`)**:
+  - Added an HTTPS tunnel progress and localhost warning banner (`#ov-tunnel-banner`) on Overview with a 1-click shortcut to `#pub-url-editor`, collapsed optional pairing alias/profile inputs behind an `Options` toggle (`#btn-pairing-options`), hid `#hero-ro-hints-pill` when Read-Only Hints is off while keeping DOM compatibility, removed the duplicate hero `Copy token` button (keeping `#btn-copy-tok-oauth`), added Snapshots/Undo and 1-click Workspace Change shortcuts to `#ov-glance`, and removed raw `TASK_GATEWAY_*` names from Overview copy.
+  - Refactored Tab 2 (`#view-workspace`) so Primary Workspace and Extra Mounts stay open at the top while folding the 4 expert sections into `<details>` accordions, auto-expanding Trust Gate whenever `!workspace_context_trusted`, auto-opening parent `<details>` on `jump-ro-hints`, and adding `Browse...` folder pickers for `#ws-trust-input` and `#ws-skill-custom-input`.
+  - Updated Power mode badge wording across all 6 locales (`en`, `zh`, `zh-TW`, `ja`, `es`, `ko`) and `gateway/ui_assets/i18n.js` to honest full workspace + shell copy with full 6-locale key/placeholder parity and zero em-dashes.
+- **Two-Zone README Restructuring & Reference Docs Extraction (`README.md`, `README_zh.md`, `docs/`)**:
+  - Streamlined `README.md` and `README_zh.md` from 283 lines to 126 lines across a jargon-free quickstart zone (L1-55, zero `TASK_GATEWAY_*`, keeping `@Gembridge` activation and the Gemini Web `Read only -> Always allow` tip) and a concise developer/security zone using PyPI-safe absolute GitHub URLs.
+  - Extracted detailed reference guides into `docs/CLI-REFERENCE.md`, `docs/CONFIGURATION.md`, `docs/GEMINI-WEB-GUIDE.md`, and `docs/ARCHITECTURE.md`.
+
 ## [0.12.2] - 2026-12-16
 
 ### Fixed

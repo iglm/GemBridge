@@ -90,7 +90,7 @@ const I18N_BASE_EN = {
   aria: { language: "Language" },
   guideSteps: [],
   modes: [
-    { id: "power", name: "Power", badge: "Default · Zero prompts", desc: "" },
+    { id: "power", name: "Power", badge: "Default · Full workspace + shell", desc: "" },
     { id: "standard", name: "Standard", badge: "Allowlisted tools", desc: "" },
     { id: "readonly", name: "Read-only", badge: "Inspect only", desc: "" }
   ],
