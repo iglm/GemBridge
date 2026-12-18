@@ -55,7 +55,22 @@ If you explicitly want write and shell tools grouped under **Read only** as well
 3. **Interactive debugging (zero setup)**: Paste or drag local screenshots directly into the Gemini Web chat input (native multimodal attachment), while letting GemBridge handle repository search, edits, and tests.
 4. **External vision MCP via Local MCP Hub**: Attach a standalone vision bridge such as [`mcp-vision-bridge`](https://github.com/KuaaMU/mcp-vision-bridge) in `/ui` -> **MCP Hub** -> **+ Add manually** -> **Paste JSON / JSONC** (`VISION_NO_SYNC: "1"`).
 
-## 4. Plain-HTTP Gemini Scheduled Tasks (`local-architect` Skill)
+## 4. Long Chats, Compaction & Context Deduplication
+
+### Mid-Chat Connector Drop After Context Compaction
+
+In long Gemini Web threads, sending one or more plain-text turns without `@Gembridge` (or tool calls) right after context compaction can cause Gemini Web to detach the custom MCP connector for the remainder of that chat. Re-mentioning `@Gembridge` in the same thread will not trigger a new `/mcp` handshake.
+
+- **Workaround**: Open a **new chat** and invoke `@Gembridge` to reconnect immediately, avoid back-to-back plain-text turns right after compaction, and keep multi-step engineering sessions scoped to focused chats.
+
+### Ephemeral Sessions & Opt-In Ambient Context Deduplication
+
+Gemini Web rotates ephemeral `mcp-session-id` values across turns and parallel tool bursts without sending a stable conversation/chat ID.
+
+- **Default (`TASK_GATEWAY_AUTO_LOAD_CONTEXT=off`)**: Explicit `workspace_spec(include=["docs", "skills"])` works cleanly on demand with zero redundant ambient re-injection.
+- **When opt-in auto-load is enabled (`auto` or `on`, Experimental)**: GemBridge deduplicates unchanged `AGENTS.md` / rule deliveries across ephemeral Web-AI sessions within a principal + profile TTL window (`TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC`, default `600` seconds; see [`CONFIGURATION.md`](CONFIGURATION.md)). Rule file edits (`etag` change) re-deliver immediately; within the TTL window, a second concurrent chat on the same repo or a post-compaction turn skips automatic re-injection unless you call `workspace_spec(include=["docs", "skills"])`, pass `include_rules=true` (when auto-load is enabled), or lower/disable the TTL (`0`).
+
+## 5. Plain-HTTP Gemini Scheduled Tasks (`local-architect` Skill)
 
 Generating `~/.local-agent-gateway/generated/local-architect-skill.md` is a **source-checkout** workflow:
 
@@ -67,6 +82,6 @@ The PyPI wheel (`gembridge up`) does not write `generated/local-architect-skill.
 
 Keep scheduled or unattended tasks rare, short, and read-only whenever possible; see [`PROVIDER-POLICY.md`](PROVIDER-POLICY.md).
 
-## 5. Gemini macOS App (Local MCP)
+## 6. Gemini macOS App (Local MCP)
 
 For the **Gemini macOS app** with a **Local MCP** connector, follow the [local setup and read-only test](../examples/gemini-macos/README.md). The app starts a small adapter that connects to GemBridge on the same Mac over loopback without requiring a public HTTPS tunnel.

@@ -487,6 +487,17 @@ class WorkstationSkillSnapshot:
     by_id: dict[str, IndexedSkill]
 
 
+def _is_web_ai_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    state = getattr(request, "state", None)
+    return str(getattr(state, "mcp_client_class", "") or "") == "web_ai"
+
+
+def _short_sid_hash(sid: str) -> str:
+    return hashlib.sha256(sid.encode("utf-8", errors="ignore")).hexdigest()[:8] if sid else ""
+
+
 class _SessionLedgerEntry:
     __slots__ = ("delivered_docs", "delivered_l0_scopes")
 
@@ -495,10 +506,30 @@ class _SessionLedgerEntry:
         self.delivered_l0_scopes: collections.OrderedDict[str, bool] = collections.OrderedDict()
 
 
+def _derive_l0_key(proj_root: Path | None, base_root: Path) -> str:
+    if proj_root is not None:
+        return f"proj:{cfg._canonical_key(proj_root.resolve(strict=False))}"
+    return f"global:{cfg._canonical_key(base_root.resolve(strict=False))}"
+
+
+class _WebTtlLedgerEntry:
+    __slots__ = ("delivered_docs", "delivered_l0_scopes")
+
+    def __init__(self) -> None:
+        # canon_key -> (etag, delivered_at_monotonic)
+        self.delivered_docs: collections.OrderedDict[str, tuple[str, float]] = collections.OrderedDict()
+        # l0_key -> delivered_at_monotonic
+        self.delivered_l0_scopes: collections.OrderedDict[str, float] = collections.OrderedDict()
+
+
 class ContextSubstrate:
     """Multi-app isolated context & virtual-skills engine owned by `GatewayContext`."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        web_dedup_ttl_sec: int = cfg.DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC,
+    ) -> None:
         self._lock = threading.RLock()
         self._project_cache: collections.OrderedDict[tuple[Any, ...], ProjectIndexSnapshot] = (
             collections.OrderedDict()
@@ -508,8 +539,24 @@ class ContextSubstrate:
         self._ledger: collections.OrderedDict[
             str, collections.OrderedDict[tuple[str, str], _SessionLedgerEntry]
         ] = collections.OrderedDict()
+        # Secondary TTL fallback ledger for ephemeral Web-AI clients (e.g. Gemini Web)
+        # that rotate mcp-session-id across turns / parallel calls:
+        # principal_key -> {eff_profile: _WebTtlLedgerEntry}
+        self._web_dedup_ttl_sec: int = cfg.normalize_web_context_dedup_ttl_sec(web_dedup_ttl_sec)
+        self._web_ttl_ledger: collections.OrderedDict[str, dict[str, _WebTtlLedgerEntry]] = collections.OrderedDict()
+        self._web_ttl_doc_hits: int = 0
+        self._web_ttl_l0_hits: int = 0
         self._total_sessions = 0
         self._invalidation_epoch = 0
+
+    def get_dedup_stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "web_ttl_sec": self._web_dedup_ttl_sec,
+                "web_ttl_doc_hits": self._web_ttl_doc_hits,
+                "web_ttl_l0_hits": self._web_ttl_l0_hits,
+                "web_ttl_principals": len(self._web_ttl_ledger),
+            }
 
     def invalidate_all(self, *, clear_sessions: bool = False) -> None:
         with self._lock:
@@ -518,6 +565,7 @@ class ContextSubstrate:
             self._workstation_cache = None
             if clear_sessions:
                 self._ledger.clear()
+                self._web_ttl_ledger.clear()
                 self._total_sessions = 0
 
     def invalidate_path(self, path: Path | None = None) -> None:
@@ -529,6 +577,16 @@ class ContextSubstrate:
                 self._workstation_cache = None
                 return
             self._project_cache.clear()
+
+    def _prune_empty_web_ttl_locked(self, pk: str, eff_prof: str) -> None:
+        prof_map = self._web_ttl_ledger.get(pk)
+        if not prof_map:
+            return
+        went = prof_map.get(eff_prof)
+        if went is not None and not went.delivered_docs and not went.delivered_l0_scopes:
+            prof_map.pop(eff_prof, None)
+        if not prof_map:
+            self._web_ttl_ledger.pop(pk, None)
 
     def purge_session(self, principal_key: str | None, session_id: str) -> None:
         sid = (session_id or "").strip()[:128]
@@ -561,8 +619,10 @@ class ContextSubstrate:
         with self._lock:
             if not principal_key:
                 self._ledger.clear()
+                self._web_ttl_ledger.clear()
                 self._total_sessions = 0
                 return
+            self._web_ttl_ledger.pop(principal_key, None)
             sub = self._ledger.pop(principal_key, None)
             if sub is not None:
                 self._total_sessions = max(0, self._total_sessions - len(sub))
@@ -606,45 +666,244 @@ class ContextSubstrate:
             sub.move_to_end(inner_key)
         return ent
 
-    def mark_doc_delivered(self, session_key: tuple[str, str, str] | None, canon_key: str, etag: str) -> None:
+    def _get_or_create_web_ttl_entry(
+        self,
+        pk: str,
+        eff_prof: str,
+        *,
+        create: bool = False,
+    ) -> _WebTtlLedgerEntry | None:
+        prof_map = self._web_ttl_ledger.get(pk)
+        if prof_map is None:
+            if not create:
+                return None
+            prof_map = {}
+            self._web_ttl_ledger[pk] = prof_map
+            while len(self._web_ttl_ledger) > MAX_LEDGER_PRINCIPALS:
+                self._web_ttl_ledger.popitem(last=False)
+        else:
+            self._web_ttl_ledger.move_to_end(pk)
+        went = prof_map.get(eff_prof)
+        if went is None:
+            if not create:
+                return None
+            went = _WebTtlLedgerEntry()
+            prof_map[eff_prof] = went
+        return went
+
+    def _mark_doc_delivered_locked(
+        self,
+        session_key: tuple[str, str, str],
+        canon_key: str,
+        etag: str,
+        *,
+        web_ai: bool = False,
+        now: float | None = None,
+    ) -> None:
+        ent = self._get_or_create_ledger_entry(session_key, create=True)
+        assert ent is not None
+        ent.delivered_docs[canon_key] = etag
+        ent.delivered_docs.move_to_end(canon_key)
+        while len(ent.delivered_docs) > MAX_DOCS_PER_SESSION:
+            ent.delivered_docs.popitem(last=False)
+        if web_ai and self._web_dedup_ttl_sec > 0:
+            pk, eff_prof, _sid = session_key
+            went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=True)
+            assert went is not None
+            went.delivered_docs[canon_key] = (etag, time.monotonic() if now is None else now)
+            went.delivered_docs.move_to_end(canon_key)
+            while len(went.delivered_docs) > MAX_DOCS_PER_SESSION:
+                went.delivered_docs.popitem(last=False)
+
+    def mark_doc_delivered(
+        self,
+        session_key: tuple[str, str, str] | None,
+        canon_key: str,
+        etag: str,
+        *,
+        web_ai: bool = False,
+    ) -> None:
         if not session_key or not canon_key or not etag:
             return
         with self._lock:
-            ent = self._get_or_create_ledger_entry(session_key, create=True)
-            assert ent is not None
-            ent.delivered_docs[canon_key] = etag
-            ent.delivered_docs.move_to_end(canon_key)
-            while len(ent.delivered_docs) > MAX_DOCS_PER_SESSION:
-                ent.delivered_docs.popitem(last=False)
+            self._mark_doc_delivered_locked(session_key, canon_key, etag, web_ai=web_ai)
 
-    def _has_delivered_doc(self, session_key: tuple[str, str, str] | None, canon_key: str, etag: str) -> bool:
+    def _has_delivered_doc_locked(
+        self,
+        session_key: tuple[str, str, str],
+        canon_key: str,
+        etag: str,
+        *,
+        web_ai: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        ent = self._get_or_create_ledger_entry(session_key, create=False)
+        if ent is not None and ent.delivered_docs.get(canon_key) == etag:
+            return True
+        if web_ai and self._web_dedup_ttl_sec > 0:
+            pk, eff_prof, _sid = session_key
+            went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=False)
+            if went is not None:
+                rec = went.delivered_docs.get(canon_key)
+                if rec is not None:
+                    stored_etag, delivered_at = rec
+                    cur = time.monotonic() if now is None else now
+                    if (cur - delivered_at) > self._web_dedup_ttl_sec:
+                        went.delivered_docs.pop(canon_key, None)
+                        self._prune_empty_web_ttl_locked(pk, eff_prof)
+                    elif stored_etag == etag:
+                        went.delivered_docs.move_to_end(canon_key)
+                        self._web_ttl_doc_hits += 1
+                        return True
+        return False
+
+    def _has_delivered_doc(
+        self,
+        session_key: tuple[str, str, str] | None,
+        canon_key: str,
+        etag: str,
+        *,
+        web_ai: bool = False,
+    ) -> bool:
         if not session_key or not canon_key or not etag:
             return False
         with self._lock:
-            ent = self._get_or_create_ledger_entry(session_key, create=False)
-            if ent is None:
-                return False
-            return ent.delivered_docs.get(canon_key) == etag
+            return self._has_delivered_doc_locked(session_key, canon_key, etag, web_ai=web_ai)
 
-    def _has_delivered_l0(self, session_key: tuple[str, str, str] | None, scope_key: str) -> bool:
+    def _try_claim_doc(
+        self,
+        session_key: tuple[str, str, str] | None,
+        canon_key: str,
+        etag: str,
+        *,
+        web_ai: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Atomically check-and-mark doc delivery under `_lock` (zero disk I/O while locked)."""
+        if not session_key or not canon_key or not etag:
+            return True
+        with self._lock:
+            now = time.monotonic()
+            if not force and self._has_delivered_doc_locked(
+                session_key, canon_key, etag, web_ai=web_ai, now=now
+            ):
+                return False
+            self._mark_doc_delivered_locked(session_key, canon_key, etag, web_ai=web_ai, now=now)
+            return True
+
+    def _has_delivered_l0_locked(
+        self,
+        session_key: tuple[str, str, str],
+        scope_key: str,
+        *,
+        web_ai: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        ent = self._get_or_create_ledger_entry(session_key, create=False)
+        if ent is not None and scope_key in ent.delivered_l0_scopes:
+            return True
+        if web_ai and self._web_dedup_ttl_sec > 0:
+            pk, eff_prof, _sid = session_key
+            went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=False)
+            if went is not None:
+                delivered_at = went.delivered_l0_scopes.get(scope_key)
+                if delivered_at is not None:
+                    cur = time.monotonic() if now is None else now
+                    if (cur - delivered_at) > self._web_dedup_ttl_sec:
+                        went.delivered_l0_scopes.pop(scope_key, None)
+                        self._prune_empty_web_ttl_locked(pk, eff_prof)
+                    else:
+                        went.delivered_l0_scopes.move_to_end(scope_key)
+                        self._web_ttl_l0_hits += 1
+                        return True
+        return False
+
+    def _has_delivered_l0(
+        self,
+        session_key: tuple[str, str, str] | None,
+        scope_key: str,
+        *,
+        web_ai: bool = False,
+    ) -> bool:
         if not session_key or not scope_key:
             return False
         with self._lock:
-            ent = self._get_or_create_ledger_entry(session_key, create=False)
-            if ent is None:
-                return False
-            return scope_key in ent.delivered_l0_scopes
+            return self._has_delivered_l0_locked(session_key, scope_key, web_ai=web_ai)
 
-    def _mark_l0_delivered(self, session_key: tuple[str, str, str] | None, scope_key: str) -> None:
+    def _mark_l0_delivered_locked(
+        self,
+        session_key: tuple[str, str, str],
+        scope_key: str,
+        *,
+        web_ai: bool = False,
+        now: float | None = None,
+    ) -> None:
+        ent = self._get_or_create_ledger_entry(session_key, create=True)
+        assert ent is not None
+        ent.delivered_l0_scopes[scope_key] = True
+        ent.delivered_l0_scopes.move_to_end(scope_key)
+        while len(ent.delivered_l0_scopes) > MAX_SCOPES_PER_SESSION:
+            ent.delivered_l0_scopes.popitem(last=False)
+        if web_ai and self._web_dedup_ttl_sec > 0:
+            pk, eff_prof, _sid = session_key
+            went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=True)
+            assert went is not None
+            went.delivered_l0_scopes[scope_key] = time.monotonic() if now is None else now
+            went.delivered_l0_scopes.move_to_end(scope_key)
+            while len(went.delivered_l0_scopes) > MAX_SCOPES_PER_SESSION:
+                went.delivered_l0_scopes.popitem(last=False)
+
+    def _mark_l0_delivered(
+        self,
+        session_key: tuple[str, str, str] | None,
+        scope_key: str,
+        *,
+        web_ai: bool = False,
+    ) -> None:
         if not session_key or not scope_key:
             return
         with self._lock:
-            ent = self._get_or_create_ledger_entry(session_key, create=True)
-            assert ent is not None
-            ent.delivered_l0_scopes[scope_key] = True
-            ent.delivered_l0_scopes.move_to_end(scope_key)
-            while len(ent.delivered_l0_scopes) > MAX_SCOPES_PER_SESSION:
-                ent.delivered_l0_scopes.popitem(last=False)
+            self._mark_l0_delivered_locked(session_key, scope_key, web_ai=web_ai)
+
+    def _try_claim_l0(
+        self,
+        session_key: tuple[str, str, str] | None,
+        scope_key: str,
+        *,
+        web_ai: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Atomically check-and-mark L0 scope delivery under `_lock` before disk scans."""
+        if not session_key or not scope_key:
+            return True
+        with self._lock:
+            now = time.monotonic()
+            if not force and self._has_delivered_l0_locked(
+                session_key, scope_key, web_ai=web_ai, now=now
+            ):
+                return False
+            self._mark_l0_delivered_locked(session_key, scope_key, web_ai=web_ai, now=now)
+            return True
+
+    def _release_l0_claim(
+        self,
+        session_key: tuple[str, str, str] | None,
+        scope_key: str,
+        *,
+        web_ai: bool = False,
+    ) -> None:
+        if not session_key or not scope_key:
+            return
+        with self._lock:
+            ent = self._get_or_create_ledger_entry(session_key, create=False)
+            if ent is not None:
+                ent.delivered_l0_scopes.pop(scope_key, None)
+            if web_ai and self._web_dedup_ttl_sec > 0:
+                pk, eff_prof, _sid = session_key
+                went = self._get_or_create_web_ttl_entry(pk, eff_prof, create=False)
+                if went is not None:
+                    went.delivered_l0_scopes.pop(scope_key, None)
+                    self._prune_empty_web_ttl_locked(pk, eff_prof)
 
     # ---- Smart-Default Trust Gate & Policy Precedence ----
 
@@ -1092,9 +1351,14 @@ class ContextSubstrate:
         docs_result: dict[str, Any] | None,
         resolve_fn: Any,
     ) -> None:
+        if ctx.runtime.get_auto_load_context() == "off":
+            return
+        if resolve_effective_profile(ctx, request) == "readonly":
+            return
         session_key = derive_session_cache_key(ctx, request)
         if not session_key or not isinstance(docs_result, dict):
             return
+        web_ai = _is_web_ai_request(request)
         for f_item in docs_result.get("files") or ():
             if not isinstance(f_item, dict) or f_item.get("truncated") or not f_item.get("etag"):
                 continue
@@ -1103,7 +1367,12 @@ class ContextSubstrate:
                 continue
             try:
                 f_res, _, _, _ = resolve_fn(ctx, raw_p, must_exist=True, reject_links=True)
-                self.mark_doc_delivered(session_key, cfg._canonical_key(f_res), str(f_item["etag"]))
+                self.mark_doc_delivered(
+                    session_key,
+                    cfg._canonical_key(f_res),
+                    str(f_item["etag"]),
+                    web_ai=web_ai,
+                )
             except Exception:
                 continue
 
@@ -1155,8 +1424,13 @@ class ContextSubstrate:
             items.append(entry)
 
         session_key = derive_session_cache_key(ctx, request)
-        if session_key is not None:
-            self._mark_l0_delivered(session_key, scope)
+        if (
+            session_key is not None
+            and ctx.runtime.get_auto_load_context() != "off"
+            and eff_prof != "readonly"
+        ):
+            l0_key = _derive_l0_key(proj_root, base_root)
+            self._mark_l0_delivered(session_key, l0_key, web_ai=_is_web_ai_request(request))
         out: dict[str, Any] = {
             "ok": True,
             "scope": scope,
@@ -1206,89 +1480,99 @@ class ContextSubstrate:
         base_root: Path = (getattr(p_res, "base_root", None) or ctx.get_workspace_root()).resolve(strict=False)
         trusted = self.is_project_trusted(ctx, proj_root, base_root)
 
-        l0_already = self._has_delivered_l0(session_key, scope)
+        web_ai = _is_web_ai_request(request)
+        force_redeliver = include_rules is True
+        l0_key = _derive_l0_key(proj_root, base_root)
+        claimed_l0 = False
+        if skip_skills:
+            l0_already = False if force_redeliver else self._has_delivered_l0(session_key, l0_key, web_ai=web_ai)
+        else:
+            claimed_l0 = self._try_claim_l0(session_key, l0_key, web_ai=web_ai, force=force_redeliver)
+            l0_already = not claimed_l0
+        dedup_skipped = 0
         envelope: dict[str, Any] = {"scope": scope}
         has_content = False
 
         # 1. Stage 1 L0 skills & untrusted metadata pointers (once per session+scope)
-        if not skip_skills and not l0_already:
-            ws_skills = self._get_workstation_snapshot(ctx).ordered
-            proj_snap = (
-                self._get_project_snapshot(ctx, proj_root, base_root)
-                if proj_root is not None
-                else None
-            )
-            proj_skills = proj_snap.skills if proj_snap is not None else ()
+        if not skip_skills and claimed_l0:
+            try:
+                ws_skills = self._get_workstation_snapshot(ctx).ordered
+                proj_snap = (
+                    self._get_project_snapshot(ctx, proj_root, base_root)
+                    if proj_root is not None
+                    else None
+                )
+                proj_skills = proj_snap.skills if proj_snap is not None else ()
 
-            if trusted:
-                l0_skill_items: list[dict[str, str]] = []
-                sk_chars = 0
-                sk_tokens = 0
-                combined_skills = [*ws_skills, *proj_skills]
-                for sk in combined_skills:
-                    if len(l0_skill_items) >= L0_MAX_SKILLS:
-                        break
-                    item = {"name": sk.name, "desc": sk.description, "path": sk.disp_path}
-                    item_s = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    item_t = _estimate_tokens(item_s)
-                    if (sk_chars + len(item_s) > L0_SKILLS_MAX_CHARS) or (
-                        sk_tokens + item_t > L0_SKILLS_MAX_TOKENS
-                    ):
-                        break
-                    sk_chars += len(item_s)
-                    sk_tokens += item_t
-                    l0_skill_items.append(item)
-                if l0_skill_items:
-                    envelope["skills"] = l0_skill_items
-                    if len(combined_skills) > len(l0_skill_items):
-                        envelope["skills_total"] = len(combined_skills)
-                    has_content = True
-            else:
-                # Untrusted repo: emit workstation skills (operator opt-in) + repo path-only metadata
-                l0_ws_items: list[dict[str, str]] = []
-                sk_chars = 0
-                sk_tokens = 0
-                for sk in ws_skills:
-                    if len(l0_ws_items) >= L0_MAX_SKILLS:
-                        break
-                    item = {"name": sk.name, "desc": sk.description, "path": sk.disp_path}
-                    item_s = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    item_t = _estimate_tokens(item_s)
-                    if (sk_chars + len(item_s) > L0_SKILLS_MAX_CHARS) or (
-                        sk_tokens + item_t > L0_SKILLS_MAX_TOKENS
-                    ):
-                        break
-                    sk_chars += len(item_s)
-                    sk_tokens += item_t
-                    l0_ws_items.append(item)
-                if l0_ws_items:
-                    envelope["skills"] = l0_ws_items
-                    if len(ws_skills) > len(l0_ws_items):
-                        envelope["skills_total"] = len(ws_skills)
-                    has_content = True
+                if trusted:
+                    l0_skill_items: list[dict[str, str]] = []
+                    sk_chars = 0
+                    sk_tokens = 0
+                    combined_skills = [*ws_skills, *proj_skills]
+                    for sk in combined_skills:
+                        if len(l0_skill_items) >= L0_MAX_SKILLS:
+                            break
+                        item = {"name": sk.name, "desc": sk.description, "path": sk.disp_path}
+                        item_s = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                        item_t = _estimate_tokens(item_s)
+                        if (sk_chars + len(item_s) > L0_SKILLS_MAX_CHARS) or (
+                            sk_tokens + item_t > L0_SKILLS_MAX_TOKENS
+                        ):
+                            break
+                        sk_chars += len(item_s)
+                        sk_tokens += item_t
+                        l0_skill_items.append(item)
+                    if l0_skill_items:
+                        envelope["skills"] = l0_skill_items
+                        if len(combined_skills) > len(l0_skill_items):
+                            envelope["skills_total"] = len(combined_skills)
+                        has_content = True
+                else:
+                    # Untrusted repo: emit workstation skills (operator opt-in) + repo path-only metadata
+                    l0_ws_items: list[dict[str, str]] = []
+                    sk_chars = 0
+                    sk_tokens = 0
+                    for sk in ws_skills:
+                        if len(l0_ws_items) >= L0_MAX_SKILLS:
+                            break
+                        item = {"name": sk.name, "desc": sk.description, "path": sk.disp_path}
+                        item_s = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                        item_t = _estimate_tokens(item_s)
+                        if (sk_chars + len(item_s) > L0_SKILLS_MAX_CHARS) or (
+                            sk_tokens + item_t > L0_SKILLS_MAX_TOKENS
+                        ):
+                            break
+                        sk_chars += len(item_s)
+                        sk_tokens += item_t
+                        l0_ws_items.append(item)
+                    if l0_ws_items:
+                        envelope["skills"] = l0_ws_items
+                        if len(ws_skills) > len(l0_ws_items):
+                            envelope["skills_total"] = len(ws_skills)
+                        has_content = True
 
-                rule_paths: list[str] = []
-                if proj_root is not None:
-                    picked_root = self._pick_dir_memory_file(ctx, proj_root, base_root)
-                    if picked_root is not None:
-                        rule_paths.append(_format_display_rel(ctx, picked_root.resolve(strict=False)))
-                    if proj_snap is not None:
-                        rule_paths.extend(r.disp_path for r in proj_snap.rules[:12])
-                skill_paths = [sk.disp_path for sk in proj_skills[:12]]
-                if rule_paths or skill_paths:
-                    envelope["trust_required"] = True
-                    if rule_paths:
-                        envelope["rule_paths"] = rule_paths
-                    if skill_paths:
-                        envelope["skill_paths"] = skill_paths
-                    envelope["note"] = (
-                        "Repository is untrusted for ambient rule/skill auto-load; "
-                        "trust this folder in /ui -> Workspace or read files explicitly."
-                    )
-                    has_content = True
-
-            if session_key is not None:
-                self._mark_l0_delivered(session_key, scope)
+                    rule_paths: list[str] = []
+                    if proj_root is not None:
+                        picked_root = self._pick_dir_memory_file(ctx, proj_root, base_root)
+                        if picked_root is not None:
+                            rule_paths.append(_format_display_rel(ctx, picked_root.resolve(strict=False)))
+                        if proj_snap is not None:
+                            rule_paths.extend(r.disp_path for r in proj_snap.rules[:12])
+                    skill_paths = [sk.disp_path for sk in proj_skills[:12]]
+                    if rule_paths or skill_paths:
+                        envelope["trust_required"] = True
+                        if rule_paths:
+                            envelope["rule_paths"] = rule_paths
+                        if skill_paths:
+                            envelope["skill_paths"] = skill_paths
+                        envelope["note"] = (
+                            "Repository is untrusted for ambient rule/skill auto-load; "
+                            "trust this folder in /ui -> Workspace or read files explicitly."
+                        )
+                        has_content = True
+            except Exception:
+                self._release_l0_claim(session_key, l0_key, web_ai=web_ai)
+                raise
 
         # 2. Rules inline delivery (ONLY when repository is trusted!)
         if trusted:
@@ -1307,7 +1591,7 @@ class ContextSubstrate:
                     read_self = safe_read_regular_in_root(tp, base_root, max_bytes=L1_PER_FILE_MAX_CHARS * 4)
                     if read_self is not None:
                         _, self_etag = redact_and_hash_doc(ctx, read_self[0])
-                        self.mark_doc_delivered(session_key, cfg._canonical_key(tp), self_etag)
+                        self.mark_doc_delivered(session_key, cfg._canonical_key(tp), self_etag, web_ai=web_ai)
 
             if trigger == "read" and resolved_targets:
                 for tp in resolved_targets:
@@ -1389,8 +1673,6 @@ class ContextSubstrate:
                     redacted, etag = redact_and_hash_doc(ctx, raw_bytes)
                     if not redacted:
                         continue
-                    if self._has_delivered_doc(session_key, ck, etag):
-                        continue
 
                     body = redacted
                     truncated = bytes_trunc
@@ -1418,6 +1700,11 @@ class ContextSubstrate:
                         or (used_chars + len(body) > call_char_cap)
                         or (used_toks + body_toks > call_tok_cap)
                     ):
+                        if not force_redeliver and self._has_delivered_doc(
+                            session_key, ck, etag, web_ai=web_ai
+                        ):
+                            dedup_skipped += 1
+                            continue
                         rules_out.append(
                             {
                                 "path": disp,
@@ -1428,6 +1715,12 @@ class ContextSubstrate:
                                 "reason": "budget",
                             }
                         )
+                        continue
+
+                    if not self._try_claim_doc(
+                        session_key, ck, etag, web_ai=web_ai, force=force_redeliver
+                    ):
+                        dedup_skipped += 1
                         continue
 
                     used_chars += len(body)
@@ -1443,13 +1736,22 @@ class ContextSubstrate:
                             "content": body,
                         }
                     )
-                    self.mark_doc_delivered(session_key, ck, etag)
 
                 if rules_out:
                     envelope["rules"] = rules_out
                     if inlined_count > 0:
                         envelope["note"] = _ADVISORY_NOTE
                     has_content = True
+
+        if web_ai and session_key is not None and (dedup_skipped > 0 or l0_already):
+            ctx.log.debug(
+                "context_substrate web_ai dedup: trigger=%s scope=%s sid_hash=%s l0_hit=%s docs_skipped=%d",
+                trigger,
+                scope,
+                _short_sid_hash(session_key[2]),
+                l0_already,
+                dedup_skipped,
+            )
 
         return envelope if has_content else None
 

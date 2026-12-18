@@ -112,7 +112,7 @@ Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]
 
 - [`docs/CLI-REFERENCE.md`](https://github.com/iglm/GemBridge/blob/main/docs/CLI-REFERENCE.md): All 10 CLI subcommands, `--no-open`, `--public-url`, `[office]` extra, OS background services, and verification commands.
 - [`docs/CONFIGURATION.md`](https://github.com/iglm/GemBridge/blob/main/docs/CONFIGURATION.md): Full `gateway.env` reference, opt-in flags, ambient project rules/trust gate/`@skill:` mounts, and vision/OCR fallback settings.
-- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/iglm/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md): `@Gembridge` activation, 2-step popup guide, Chat vs Task mode, `ImageContent` fallbacks, and legacy `local-architect` skill notes.
+- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/iglm/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md): `@Gembridge` activation, 2-step popup guide, Chat vs Task mode, `ImageContent` fallbacks, mid-chat reconnect & context dedup tips, and legacy `local-architect` skill notes.
 - [`docs/ARCHITECTURE.md`](https://github.com/iglm/GemBridge/blob/main/docs/ARCHITECTURE.md): System diagram, endpoint/trust boundaries, quota/speed engineering, and internal module map (see also [`CONTRIBUTING.md`](https://github.com/iglm/GemBridge/blob/main/CONTRIBUTING.md)).
 - [`docs/PROVIDER-POLICY.md`](https://github.com/iglm/GemBridge/blob/main/docs/PROVIDER-POLICY.md): Cloud provider terms, safe-use rules, concurrency limits, and account protection guidance.
 - [`docs/MULTI-DEVICE-FEDERATION.md`](https://github.com/iglm/GemBridge/blob/main/docs/MULTI-DEVICE-FEDERATION.md): Mount another machine's GemBridge `/mcp` or `/mcp/ro` over Tailscale or LAN via MCP Hub.
@@ -130,7 +130,7 @@ Run `gembridge doctor` (or `gembridge doctor --live`) to verify local health, fi
 
 ## Fork iglm/GemBridge (rama casa)
 
-Rama `casa` integrada sobre upstream v0.12.3: el gateway, `memory_store`
+Rama `casa` integrada sobre upstream v0.12.4: el gateway, `memory_store`
 (memoria persistente SQLite+FTS5) y `collab_board` (tablón multiagente)
 son del upstream y no se duplican. Casa añade la capa de trabajo con
 garantías que el upstream no trae: (1) cola por tandas con 6 estados, bloqueo

@@ -450,6 +450,9 @@ deskPanel.appendChild(roHintsRow);
 accDesktop.appendChild(deskPanel);
 
 const accContext = new FakeEl("details", "ws-acc-context", { className: "sec-group ws-accordion", open: false });
+const accCtxStatus = new FakeEl("span", "ws-acc-context-status", { className: "pill", hidden: true });
+const autoCtxSel = new FakeEl("select", "ws-auto-ctx-select", { value: "off" });
+const autoCtxExpBadge = new FakeEl("span", "ws-auto-ctx-exp-badge", { className: "pill warn" });
 const ctxPanel = new FakeEl("div", "");
 const trustRow = new FakeEl("div", "ws-trust-row");
 const trustCurBtn = new FakeEl("button", "ws-trust-current-btn", { hidden: true });
@@ -457,12 +460,15 @@ const trustInput = new FakeEl("input", "ws-trust-input");
 const trustBrowseBtn = new FakeEl("button", "ws-trust-browse-btn", { dataset: { action: "open-folder", target: "trust-root" } });
 const skillInput = new FakeEl("input", "ws-skill-custom-input");
 const skillBrowseBtn = new FakeEl("button", "ws-skill-browse-btn", { dataset: { action: "open-folder", target: "skill-root" } });
+ctxPanel.appendChild(autoCtxSel);
+ctxPanel.appendChild(autoCtxExpBadge);
 trustRow.appendChild(trustCurBtn);
 trustRow.appendChild(trustInput);
 trustRow.appendChild(trustBrowseBtn);
 ctxPanel.appendChild(trustRow);
 ctxPanel.appendChild(skillInput);
 ctxPanel.appendChild(skillBrowseBtn);
+accContext.appendChild(accCtxStatus);
 accContext.appendChild(ctxPanel);
 
 const folderDlg = new FakeEl("dialog", "folder-dialog");
@@ -580,13 +586,26 @@ async function fireClick(el) {
     assert.ok(!snip.includes("TASK_GATEWAY_"), "Raw env var in snippet: " + snip);
   }
 
-  // 7. Workspace Trust Gate auto-expands enclosing <details> when untrusted
+  // 7. Workspace Trust Gate stays collapsed when auto_load_context is off (default),
+  //    and auto-expands enclosing <details> when auto_load_context is enabled on untrusted workspace
+  assert.strictEqual(autoCtxExpBadge.textContent, "Experimental");
   accContext.open = false;
   renderWorkspace(Object.assign({}, baseOv, { workspace_context_trusted: true }));
   assert.strictEqual(accContext.open, false);
+  assert.strictEqual(autoCtxSel.value, "off");
 
   renderWorkspace(Object.assign({}, baseOv, { workspace_context_trusted: false, workspace_is_broad: false }));
+  assert.strictEqual(accContext.open, false);
+  assert.strictEqual(accCtxStatus.hidden, true);
+  assert.strictEqual(trustCurBtn.hidden, false);
+
+  renderWorkspace(Object.assign({}, baseOv, {
+    auto_load_context: "auto",
+    workspace_context_trusted: false,
+    workspace_is_broad: false
+  }));
   assert.strictEqual(accContext.open, true);
+  assert.strictEqual(accCtxStatus.hidden, false);
   assert.strictEqual(trustCurBtn.hidden, false);
 
   // 8. jump-ro-hints opens enclosing <details>, scrolls row, and focuses switch
