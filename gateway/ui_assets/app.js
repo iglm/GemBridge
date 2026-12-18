@@ -512,6 +512,7 @@ function applyStaticLabels() {
   setText("ws-ctx-sec", L.wsCtxSec);
   setText("ws-ctx-sub", L.wsCtxSub);
   setText("ws-auto-ctx-title", L.wsAutoCtxTitle);
+  setText("ws-auto-ctx-exp-badge", L.wsAutoCtxExpBadge);
   setText("ws-auto-ctx-desc", L.wsAutoCtxDesc);
   setText("ws-auto-ctx-opt-auto", L.wsAutoCtxOptAuto);
   setText("ws-auto-ctx-opt-on", L.wsAutoCtxOptOn);
@@ -1647,7 +1648,7 @@ function renderWorkspace(d) {
   }
 
   // Context, Rules & Virtual Skills
-  const autoCtxMode = String(d.auto_load_context || "auto").toLowerCase();
+  const autoCtxMode = String(d.auto_load_context || "off").toLowerCase();
   const autoCtxSel = document.getElementById("ws-auto-ctx-select");
   if (autoCtxSel && !autoCtxSel.disabled && autoCtxSel.value !== autoCtxMode) {
     autoCtxSel.value = autoCtxMode;
@@ -1675,8 +1676,8 @@ function renderWorkspace(d) {
     trustCurBtn.hidden = wsCtxTrusted || wsIsBroad || !d.workspace_root;
   }
   const trustRowEl = document.getElementById("ws-trust-row");
-  const trustAutoKey = String(d.workspace_root || "") + "|untrusted";
-  if (!wsCtxTrusted) {
+  const trustAutoKey = String(d.workspace_root || "") + "|untrusted|" + autoCtxMode;
+  if (autoCtxMode !== "off" && !wsCtxTrusted) {
     if (trustRowEl && lastAutoExpandedTrustKey !== trustAutoKey) {
       openEnclosingDetails(trustRowEl);
       lastAutoExpandedTrustKey = trustAutoKey;
@@ -1720,7 +1721,7 @@ function renderWorkspace(d) {
   }
   const accCtxSt = document.getElementById("ws-acc-context-status");
   if (accCtxSt) {
-    if (!wsCtxTrusted) {
+    if (autoCtxMode !== "off" && !wsCtxTrusted) {
       accCtxSt.hidden = false;
       accCtxSt.className = "pill warn";
       accCtxSt.textContent = L.wsTrustReqBadge;
@@ -2567,7 +2568,7 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.3";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.4";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -5040,7 +5041,7 @@ if (collabForm) {
 document.addEventListener("change", async (ev) => {
   if (ev.target && ev.target.id === "ws-auto-ctx-select") {
     const selEl = ev.target;
-    const mode = String(selEl.value || "auto").toLowerCase();
+    const mode = String(selEl.value || "off").toLowerCase();
     selEl.disabled = true;
     try {
       await apiPost("/_local/api/config", { auto_load_context: mode });

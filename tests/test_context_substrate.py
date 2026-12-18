@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any
 import unittest
@@ -641,17 +642,16 @@ class TestContextSubstrateIntegration(unittest.TestCase):
                 ro_data = json.loads(d_ro_r["result"]["content"][0]["text"])
                 self.assertNotIn("workspace_context", ro_data)
 
-                # 4. Authenticated DELETE /mcp purges ONLY that principal's session ledger -> next read re-delivers
-                sc_del, _ = _run_req(
-                    app, "DELETE", "/mcp", token=tok, headers={"mcp-session-id": web_sid}
-                )
-                self.assertEqual(sc_del, 200)
-                sc_web_r2, d_web_r2 = _run_req(
+                # 4. Authenticated DELETE /mcp resets strict session ledger for stateful clients
+                #    (local CLI with auto_load_context="on") -> same session re-delivers
+                app.state.ctx.runtime.apply_update(auto_load_context="on")
+                strict_sid = "lagk_mcp_" + "8" * 24
+                sc_st1, d_st1 = _run_req(
                     app,
                     "POST",
                     "/mcp",
                     token=tok,
-                    headers={"mcp-session-id": web_sid, "origin": "https://gemini.google.com"},
+                    headers={"mcp-session-id": strict_sid},
                     payload={
                         "jsonrpc": "2.0",
                         "id": 5,
@@ -659,9 +659,43 @@ class TestContextSubstrateIntegration(unittest.TestCase):
                         "params": {"name": "files_read", "arguments": {"path": "app.py"}},
                     },
                 )
-                self.assertEqual(sc_web_r2, 200)
-                web_data2 = json.loads(d_web_r2["result"]["content"][0]["text"])
-                self.assertIn("workspace_context", web_data2)
+                self.assertEqual(sc_st1, 200)
+                self.assertIn("workspace_context", json.loads(d_st1["result"]["content"][0]["text"]))
+                sc_st_dup, d_st_dup = _run_req(
+                    app,
+                    "POST",
+                    "/mcp",
+                    token=tok,
+                    headers={"mcp-session-id": strict_sid},
+                    payload={
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {"name": "files_read", "arguments": {"path": "app.py"}},
+                    },
+                )
+                self.assertEqual(sc_st_dup, 200)
+                self.assertNotIn("workspace_context", json.loads(d_st_dup["result"]["content"][0]["text"]))
+                sc_del, _ = _run_req(
+                    app, "DELETE", "/mcp", token=tok, headers={"mcp-session-id": strict_sid}
+                )
+                self.assertEqual(sc_del, 200)
+                sc_st2, d_st2 = _run_req(
+                    app,
+                    "POST",
+                    "/mcp",
+                    token=tok,
+                    headers={"mcp-session-id": strict_sid},
+                    payload={
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "files_read", "arguments": {"path": "app.py"}},
+                    },
+                )
+                self.assertEqual(sc_st2, 200)
+                self.assertIn("workspace_context", json.loads(d_st2["result"]["content"][0]["text"]))
+                app.state.ctx.runtime.apply_update(auto_load_context="auto")
 
                 # 5. All-failed files_read_batch never attaches workspace_context
                 sc_fb, d_fb = _run_req(
@@ -699,7 +733,7 @@ class TestContextSubstrateIntegration(unittest.TestCase):
                 # 1. Overview exposes new fields
                 sc_ov, d_ov = _run_req(app, "GET", "/_local/api/overview")
                 self.assertEqual(sc_ov, 200)
-                self.assertEqual(d_ov["auto_load_context"], "auto")
+                self.assertEqual(d_ov["auto_load_context"], "off")
                 self.assertFalse(d_ov["workspace_context_trusted"])
                 self.assertEqual(d_ov["skill_roots"], [])
                 self.assertIsInstance(d_ov["workstation_skill_presets"], list)
@@ -757,6 +791,323 @@ class TestContextSubstrateIntegration(unittest.TestCase):
                     self.assertTrue(rules_sb[0].get("omitted") or len(rules_sb[0].get("content", "")) <= 1000)
             finally:
                 _close_ctx(app)
+
+    def test_09_web_ai_ephemeral_session_ttl_dedup_invalidation_and_isolation(self) -> None:
+        # Config normalizer edge cases
+        self.assertEqual(cfg.normalize_web_context_dedup_ttl_sec(None), cfg.DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC)
+        self.assertEqual(cfg.normalize_web_context_dedup_ttl_sec(""), cfg.DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC)
+        self.assertEqual(cfg.normalize_web_context_dedup_ttl_sec("0"), 0)
+        self.assertEqual(cfg.normalize_web_context_dedup_ttl_sec("999999"), cfg.MAX_WEB_CONTEXT_DEDUP_TTL_SEC)
+        self.assertEqual(cfg.normalize_web_context_dedup_ttl_sec("-5"), 0)
+        self.assertEqual(cfg.normalize_web_context_dedup_ttl_sec("bad"), cfg.DEFAULT_WEB_CONTEXT_DEDUP_TTL_SEC)
+        with self.assertRaises(ValueError):
+            cfg.normalize_web_context_dedup_ttl_sec("-5", strict=True)
+        with self.assertRaises(ValueError):
+            cfg.normalize_web_context_dedup_ttl_sec("999999", strict=True)
+        with self.assertRaises(ValueError):
+            cfg.normalize_web_context_dedup_ttl_sec("bad", strict=True)
+
+        with tempfile.TemporaryDirectory(prefix="gb_ctx_web_ttl_") as td:
+            root = Path(td).resolve()
+            ws = root / "repo"
+            home = root / "gw_home"
+            home.mkdir()
+            _git_init_commit(ws, "app.py", "print('hello')\n")
+            (ws / "AGENTS.md").write_text("WEB AI RULE V1", encoding="utf-8")
+
+            app, tok = self._make_app(
+                ws,
+                home,
+                profile="power",
+                extra_env={
+                    "TASK_GATEWAY_AUTO_LOAD_CONTEXT": "auto",
+                    "TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC": "900",
+                },
+            )
+            try:
+                fake_now = [1000.0]
+
+                def _mcp_read(sid: str, *, origin: str | None = "https://gemini.google.com", include_rules: bool | None = None) -> dict[str, Any]:
+                    hdrs = {"mcp-session-id": sid}
+                    if origin:
+                        hdrs["origin"] = origin
+                    args: dict[str, Any] = {"path": "app.py"}
+                    if include_rules is not None:
+                        args["include_rules"] = include_rules
+                    sc, resp = _run_req(
+                        app,
+                        "POST",
+                        "/mcp",
+                        token=tok,
+                        headers=hdrs,
+                        payload={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "files_read", "arguments": args},
+                        },
+                    )
+                    self.assertEqual(sc, 200)
+                    return json.loads(resp["result"]["content"][0]["text"])
+
+                with mock.patch.object(cs.time, "monotonic", side_effect=lambda: fake_now[0]):
+                    # 1. First Web-AI session delivers AGENTS.md
+                    d1 = _mcp_read("lagk_mcp_" + "1" * 24)
+                    self.assertEqual(
+                        [r["path"] for r in (d1.get("workspace_context") or {}).get("rules") or []],
+                        ["AGENTS.md"],
+                    )
+
+                    # 2. Brand-new ephemeral Web-AI session within TTL -> deduped (workspace_context omitted)
+                    fake_now[0] += 30.0
+                    d2 = _mcp_read("lagk_mcp_" + "2" * 24)
+                    self.assertNotIn("workspace_context", d2)
+                    stats = app.state.ctx.context_engine.get_dedup_stats()
+                    self.assertEqual(stats["web_ttl_sec"], 900)
+                    self.assertGreaterEqual(stats["web_ttl_doc_hits"], 1)
+                    self.assertGreaterEqual(stats["web_ttl_l0_hits"], 1)
+
+                    # 3. Editing AGENTS.md changes etag -> immediately re-delivers even within TTL on new session
+                    (ws / "AGENTS.md").write_text("WEB AI RULE V2", encoding="utf-8")
+                    app.state.ctx.invalidate_context_cache(clear_sessions=False)
+                    fake_now[0] += 10.0
+                    d3 = _mcp_read("lagk_mcp_" + "3" * 24)
+                    rules3 = (d3.get("workspace_context") or {}).get("rules") or []
+                    self.assertEqual(len(rules3), 1)
+                    self.assertIn("V2", rules3[0]["content"])
+
+                    # 4. Subsequent new session skips V2 again
+                    fake_now[0] += 10.0
+                    d4 = _mcp_read("lagk_mcp_" + "4" * 24)
+                    self.assertNotIn("workspace_context", d4)
+
+                    # 5. Explicit include_rules=True forces re-delivery on a new session
+                    fake_now[0] += 10.0
+                    d5 = _mcp_read("lagk_mcp_" + "5" * 24, include_rules=True)
+                    rules5 = (d5.get("workspace_context") or {}).get("rules") or []
+                    self.assertEqual(len(rules5), 1)
+                    self.assertIn("V2", rules5[0]["content"])
+
+                    # 6. After TTL expires, new session re-delivers cleanly
+                    fake_now[0] += 901.0
+                    d6 = _mcp_read("lagk_mcp_" + "6" * 24)
+                    rules6 = (d6.get("workspace_context") or {}).get("rules") or []
+                    self.assertEqual(len(rules6), 1)
+                    self.assertIn("V2", rules6[0]["content"])
+
+                    # 7. Profile isolation: switching profile (power -> standard) does not suppress via TTL
+                    app.state.ctx.runtime.apply_update(security_profile="standard")
+                    fake_now[0] += 5.0
+                    d7 = _mcp_read("lagk_mcp_" + "7" * 24)
+                    rules7 = (d7.get("workspace_context") or {}).get("rules") or []
+                    self.assertEqual(len(rules7), 1)
+
+                    # 8. Local CLI clients (auto_load_context="on") keep strict mcp-session-id keying
+                    app.state.ctx.runtime.apply_update(auto_load_context="on")
+                    d_cli1 = _mcp_read("lagk_mcp_" + "a" * 24, origin=None)
+                    self.assertEqual(
+                        [r["path"] for r in (d_cli1.get("workspace_context") or {}).get("rules") or []],
+                        ["AGENTS.md"],
+                    )
+                    d_cli2 = _mcp_read("lagk_mcp_" + "b" * 24, origin=None)
+                    self.assertEqual(
+                        [r["path"] for r in (d_cli2.get("workspace_context") or {}).get("rules") or []],
+                        ["AGENTS.md"],
+                    )
+
+                    # 9. Cross-principal isolation, sequential DELETE /mcp survival, and lazy-expiry pruning
+                    eng = app.state.ctx.context_engine
+                    eng.purge_principal()
+                    eng.mark_doc_delivered(("oauth:famA", "power", "sid-a1"), "doc:x", "etag1", web_ai=True)
+                    # Different principal is isolated
+                    self.assertFalse(eng._has_delivered_doc(("oauth:famB", "power", "sid-b1"), "doc:x", "etag1", web_ai=True))
+                    # Sequential DELETE /mcp on sid-a1 clears strict _ledger but preserves _web_ttl_ledger for sid-a2
+                    eng.purge_session("oauth:famA", "sid-a1")
+                    self.assertFalse(eng._has_delivered_doc(("oauth:famA", "power", "sid-a1"), "doc:x", "etag1", web_ai=False))
+                    self.assertTrue(eng._has_delivered_doc(("oauth:famA", "power", "sid-a2"), "doc:x", "etag1", web_ai=True))
+                    # Explicit purge_principal clears the Web-AI TTL entry and prunes principal shell
+                    eng.purge_principal("oauth:famA")
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+                    # Lazy expiry prunes empty principal/profile shells
+                    eng.mark_doc_delivered(("oauth:famC", "power", "sid-c1"), "doc:y", "etag2", web_ai=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 1)
+                    fake_now[0] += 901.0
+                    self.assertFalse(eng._has_delivered_doc(("oauth:famC", "power", "sid-c2"), "doc:y", "etag2", web_ai=True))
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+
+                    # 9b. End-to-end sequential DELETE /mcp on Web-AI preserves TTL dedup for next ephemeral session
+                    app.state.ctx.runtime.apply_update(auto_load_context="auto", security_profile="power")
+                    eng.invalidate_all(clear_sessions=True)
+                    seq_sid1 = "lagk_mcp_" + "1" * 23 + "x"
+                    seq_sid2 = "lagk_mcp_" + "2" * 23 + "y"
+                    d_seq1 = _mcp_read(seq_sid1)
+                    self.assertIn("workspace_context", d_seq1)
+                    sc_del_web, _ = _run_req(
+                        app, "DELETE", "/mcp", token=tok, headers={"mcp-session-id": seq_sid1}
+                    )
+                    self.assertEqual(sc_del_web, 200)
+                    fake_now[0] += 5.0
+                    d_seq2 = _mcp_read(seq_sid2)
+                    self.assertNotIn("workspace_context", d_seq2)
+
+                    # 10. invalidate_all(clear_sessions=True) and purge_principal clear Web-AI TTL ledger
+                    eng.invalidate_all(clear_sessions=True)
+                    eng.mark_doc_delivered(("oauth:famD", "power", "sid-d1"), "doc:z", "etag3", web_ai=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 1)
+                    eng.invalidate_all(clear_sessions=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+
+                    eng.mark_doc_delivered(("oauth:famE", "power", "sid-e1"), "doc:z", "etag3", web_ai=True)
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 1)
+                    eng.purge_principal("oauth:famE")
+                    self.assertEqual(eng.get_dedup_stats()["web_ttl_principals"], 0)
+
+                    # 11. workspace_spec(include=['docs']) handoff dedups AGENTS.md on a subsequent new Web-AI session
+                    sc_sp, resp_sp = _run_req(
+                        app,
+                        "POST",
+                        "/mcp",
+                        token=tok,
+                        headers={"mcp-session-id": "lagk_mcp_" + "e" * 24, "origin": "https://gemini.google.com"},
+                        payload={
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "workspace_spec", "arguments": {"include": ["docs"]}},
+                        },
+                    )
+                    self.assertEqual(sc_sp, 200)
+                    sp_data = json.loads(resp_sp["result"]["content"][0]["text"])
+                    self.assertEqual([f["path"] for f in (sp_data.get("docs") or {}).get("files") or []], ["AGENTS.md"])
+                    fake_now[0] += 5.0
+                    d_after_spec = _mcp_read("lagk_mcp_" + "f" * 24)
+                    self.assertNotIn("workspace_context", d_after_spec)
+
+                    # 11b. 3-thread parallel Turn-1 burst across fresh Web-AI sessions delivers workspace_context ONCE
+                    import concurrent.futures
+
+                    eng.invalidate_all(clear_sessions=True)
+                    fake_now[0] += 5.0
+                    barrier = threading.Barrier(3)
+                    orig_read = cs.safe_read_regular_in_root
+
+                    def _sync_read(*args: Any, **kwargs: Any) -> Any:
+                        # Force overlap while threads read AGENTS.md outside _lock
+                        p_arg = args[0] if args else kwargs.get("path")
+                        if p_arg is not None and str(p_arg).lower().endswith("agents.md"):
+                            try:
+                                barrier.wait(timeout=3.0)
+                            except threading.BrokenBarrierError:
+                                pass
+                        return orig_read(*args, **kwargs)
+
+                    with mock.patch.object(cs, "safe_read_regular_in_root", side_effect=_sync_read):
+                        burst_sids = [f"lagk_mcp_burst{i}_" + "z" * 16 for i in range(3)]
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                            burst_results = list(pool.map(lambda s: _mcp_read(s), burst_sids))
+                    with_wc = [r for r in burst_results if "workspace_context" in r]
+                    self.assertEqual(len(with_wc), 1, f"Expected strictly 1 delivery in parallel burst, got {len(with_wc)}")
+            finally:
+                _close_ctx(app)
+
+            # 12. TTL=0 disables cross-session Web-AI fallback completely
+            app_off, tok_off = self._make_app(
+                ws,
+                home,
+                profile="standard",
+                extra_env={
+                    "TASK_GATEWAY_AUTO_LOAD_CONTEXT": "auto",
+                    "TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC": "0",
+                },
+            )
+            try:
+                for sid in ("lagk_mcp_" + "c" * 24, "lagk_mcp_" + "d" * 24):
+                    sc, resp = _run_req(
+                        app_off,
+                        "POST",
+                        "/mcp",
+                        token=tok_off,
+                        headers={"mcp-session-id": sid, "origin": "https://gemini.google.com"},
+                        payload={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "files_read", "arguments": {"path": "app.py"}},
+                        },
+                    )
+                    self.assertEqual(sc, 200)
+                    data = json.loads(resp["result"]["content"][0]["text"])
+                    self.assertEqual(
+                        [r["path"] for r in (data.get("workspace_context") or {}).get("rules") or []],
+                        ["AGENTS.md"],
+                    )
+            finally:
+                _close_ctx(app_off)
+
+            # 13. Same-basename primary repo vs untrusted @mount collision: reading trusted
+            #     workspace_a/app must NOT suppress trust_required on untrusted @ext (external_b/app).
+            repo_a = root / "workspace_a" / "app"
+            repo_b = root / "external_b" / "app"
+            _git_init_commit(repo_a, "main.py", "print('a')\n")
+            (repo_a / "AGENTS.md").write_text("TRUSTED A RULE", encoding="utf-8")
+            _git_init_commit(repo_b, "main.py", "print('b')\n")
+            (repo_b / "AGENTS.md").write_text("UNTRUSTED B RULE", encoding="utf-8")
+            home_m = root / "gw_home_multi"
+            home_m.mkdir()
+            app_m, tok_m = self._make_app(
+                repo_a,
+                home_m,
+                profile="power",
+                extra_env={
+                    "TASK_GATEWAY_AUTO_LOAD_CONTEXT": "auto",
+                    "TASK_GATEWAY_EXTRA_ROOTS": f"ext:ro={repo_b}",
+                    "TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC": "600",
+                },
+            )
+            try:
+                sc_a, r_a = _run_req(
+                    app_m,
+                    "POST",
+                    "/mcp",
+                    token=tok_m,
+                    headers={"mcp-session-id": "lagk_mcp_" + "m" * 24, "origin": "https://gemini.google.com"},
+                    payload={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "files_read", "arguments": {"path": "main.py"}},
+                    },
+                )
+                self.assertEqual(sc_a, 200)
+                data_a = json.loads(r_a["result"]["content"][0]["text"])
+                self.assertIn("workspace_context", data_a)
+                self.assertEqual(data_a["workspace_context"].get("scope"), "project:app")
+                self.assertEqual(
+                    [r["path"] for r in (data_a["workspace_context"].get("rules") or [])],
+                    ["AGENTS.md"],
+                )
+
+                sc_b, r_b = _run_req(
+                    app_m,
+                    "POST",
+                    "/mcp",
+                    token=tok_m,
+                    headers={"mcp-session-id": "lagk_mcp_" + "n" * 24, "origin": "https://gemini.google.com"},
+                    payload={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "files_read", "arguments": {"path": "@ext/main.py"}},
+                    },
+                )
+                self.assertEqual(sc_b, 200)
+                data_b = json.loads(r_b["result"]["content"][0]["text"])
+                wc_b = data_b.get("workspace_context") or {}
+                self.assertEqual(wc_b.get("scope"), "project:app")
+                self.assertTrue(wc_b.get("trust_required"), f"Expected trust_required on untrusted same-basename @mount: {wc_b}")
+                self.assertIn("@ext/AGENTS.md", wc_b.get("rule_paths") or [])
+            finally:
+                _close_ctx(app_m)
 
 
 if __name__ == "__main__":
