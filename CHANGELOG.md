@@ -4,6 +4,11 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.6] - 2026-12-22
+
+### Security
+- **SecondPhone pairing pattern (M-371)**: pairing codes now default to `readonly` in CLI, store, local endpoint and console (elevation requires explicit `--profile standard|power`); persistent lockout after 5 failed pairing-code attempts in 10 minutes with audit reason `pairing_code_locked` and no code logged; protected directory categories (password managers/authenticators, banking/payments/wallets, health records, government) denied for read/write in `security.py` and mirrored in `session_sync.py`. Existing grants keep their profile.
+
 ## [0.12.5] - 2026-12-21
 
 ### Security

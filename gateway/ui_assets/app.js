@@ -35,7 +35,7 @@ const openMemIds = new Set();
 const openHubDrawers = new Set();
 const procDrafts = new Map();
 
-let pairingState = { code: "", alias: "", maxProfile: "inherit", expiresAtMs: 0, timer: null };
+let pairingState = { code: "", alias: "", maxProfile: "readonly", expiresAtMs: 0, timer: null };
 let hubPresets = null;
 let hubPresetsLoading = false;
 let hubPresetsError = "";
@@ -244,7 +244,7 @@ function syncPairingOptionsButtonState() {
   const aliasEl = document.getElementById("pairing-alias-input");
   const profEl = document.getElementById("pairing-profile-select");
   const hasAlias = !!(aliasEl && String(aliasEl.value || "").trim());
-  const hasProfile = !!(profEl && String(profEl.value || "inherit") !== "inherit");
+  const hasProfile = !!(profEl && String(profEl.value || "readonly") !== "readonly");
   btn.classList.toggle("is-configured", hasAlias || hasProfile);
 }
 
@@ -1155,7 +1155,7 @@ function renderPairingState() {
     aliasTagEl.textContent = pairingState.alias ? ("@" + pairingState.alias) : "";
   }
   if (profileTagEl) {
-    const showProf = !!pairingState.maxProfile && pairingState.maxProfile !== "inherit";
+    const showProf = !!pairingState.maxProfile;
     profileTagEl.hidden = !showProf;
     profileTagEl.textContent = showProf ? grantProfileLabel(pairingState.maxProfile) : "";
   }
@@ -1182,7 +1182,7 @@ async function generatePairingCode(btnEl) {
     const aliasInput = document.getElementById("pairing-alias-input");
     const rawAlias = aliasInput ? aliasInput.value.trim() : "";
     const profileSel = document.getElementById("pairing-profile-select");
-    const maxProfile = (profileSel && profileSel.value) ? profileSel.value : "inherit";
+    const maxProfile = (profileSel && profileSel.value) ? profileSel.value : "readonly";
     const payload = { max_profile: maxProfile };
     if (rawAlias) payload.alias = rawAlias;
     const res = await apiPost("/_local/api/oauth/pairing-code", payload);
@@ -1196,7 +1196,7 @@ async function generatePairingCode(btnEl) {
     stopPairingTimer();
     pairingState.code = code;
     pairingState.alias = String(res.alias || rawAlias || "").trim();
-    pairingState.maxProfile = String(res.max_profile || maxProfile || "inherit").trim().toLowerCase();
+    pairingState.maxProfile = String(res.max_profile || maxProfile || "readonly").trim().toLowerCase();
     pairingState.expiresAtMs = expMs;
     renderPairingState();
     pairingState.timer = setInterval(renderPairingState, 500);

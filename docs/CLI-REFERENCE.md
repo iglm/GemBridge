@@ -113,9 +113,9 @@ gembridge up --workspace /path/to/your/code --tunnel none --read-only
 ### One-Time OAuth Pairing Codes (`gembridge pair`)
 
 ```bash
-gembridge pair                      # 2-minute single-use code inheriting current profile
-gembridge pair --read-only          # Cap that OAuth client grant to readonly
-gembridge pair --profile standard   # Cap that OAuth client grant to standard
+gembridge pair                      # 2-minute single-use code, readonly by default
+gembridge pair --profile standard   # Explicitly elevate that grant to standard
+gembridge pair --profile power      # Explicitly elevate that grant to power
 gembridge pair --json               # Machine-readable JSON output
 ```
 

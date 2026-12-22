@@ -1729,7 +1729,8 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return blocked
         ttl_sec = 120
         alias = ""
-        max_profile = "inherit"
+        # M-371: read-only by default; elevation must be explicit in the body.
+        max_profile = "readonly"
         raw_body = await request.body()
         if raw_body and raw_body.strip():
             try:
@@ -1747,7 +1748,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                 alias = str(body["alias"]).strip()
             if "max_profile" in body and body["max_profile"] is not None:
                 try:
-                    max_profile = normalize_grant_profile(body["max_profile"], default="inherit", strict=True)
+                    max_profile = normalize_grant_profile(body["max_profile"], default="readonly", strict=True)
                 except ValueError as exc:
                     return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
         try:

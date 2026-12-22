@@ -109,7 +109,9 @@ async def _mint_oauth(app: Any, *, alias: str = "", client_ip: str = "127.0.0.1"
     cid = reg["client_id"]
     verifier = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    pair = ctx.oauth_store.create_pairing_code(alias=alias)
+    # Explicit inherit: this helper mints a generic full-profile client;
+    # the pairing default itself is now readonly (M-371).
+    pair = ctx.oauth_store.create_pairing_code(alias=alias, max_profile="inherit")
     q = urlencode({
         "response_type": "code",
         "client_id": cid,
