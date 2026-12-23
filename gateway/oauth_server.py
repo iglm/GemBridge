@@ -74,6 +74,11 @@ OAUTH_CODE_TTL_S = 300  # 5 minutes
 OAUTH_CSRF_TTL_S = 600  # 10 minutes
 OAUTH_PAIRING_TTL_S = 120  # 2 minutes
 MAX_ACTIVE_PAIRING_CODES = 5
+# SecondPhone pattern (M-371): pairing is read-only by default and brute-force
+# attempts lock pairing-code consumption after a small number of failures.
+PAIRING_DEFAULT_MAX_PROFILE = "readonly"
+PAIRING_CODE_MAX_FAILURES = 5
+PAIRING_CODE_FAILURE_WINDOW_S = 600.0  # 10 minutes (sliding window)
 PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _PAIRING_CODE_RE = re.compile(r"^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$")
 MAX_OAUTH_CLIENTS = 200
@@ -461,6 +466,9 @@ class OAuthStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM pairing_codes")
+                # Owner token rotation is a recovery action: clear the
+                # pairing-code failure lockout along with pending codes.
+                conn.execute("DELETE FROM pairing_code_failures")
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -565,6 +573,11 @@ class OAuthStore:
                     alias TEXT NOT NULL DEFAULT '',
                     max_profile TEXT NOT NULL DEFAULT 'inherit'
                 );
+                CREATE TABLE IF NOT EXISTS pairing_code_failures (
+                    failed_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pairing_code_failures_at
+                    ON pairing_code_failures(failed_at);
                 """
             )
             clcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_clients)").fetchall()}
@@ -812,11 +825,20 @@ class OAuthStore:
         self,
         ttl_sec: int = OAUTH_PAIRING_TTL_S,
         alias: str = "",
-        max_profile: str = "inherit",
+        max_profile: str = PAIRING_DEFAULT_MAX_PROFILE,
     ) -> dict[str, Any]:
+        """Mint a one-time pairing code, read-only by default (M-371).
+
+        Elevation must be explicit: callers pass ``standard``/``power`` (or the
+        legacy ``inherit`` cap) themselves. An omitted/empty profile fails
+        closed to ``readonly`` instead of inheriting the gateway profile.
+        Existing codes and grants keep whatever profile they were minted with.
+        """
         ttl = max(1, min(600, int(ttl_sec)))
         clean_alias = validate_client_alias(alias)
-        clean_profile = normalize_grant_profile(max_profile, default="inherit", strict=True)
+        clean_profile = normalize_grant_profile(
+            max_profile, default=PAIRING_DEFAULT_MAX_PROFILE, strict=True
+        )
         raw_chars = "".join(secrets.choice(PAIRING_CODE_ALPHABET) for _ in range(8))
         formatted = f"{raw_chars[:4]}-{raw_chars[4:]}"
         now = time.time()
@@ -854,7 +876,28 @@ class OAuthStore:
             "max_profile": clean_profile,
         }
 
+    def is_pairing_code_locked(self) -> bool:
+        """True while >= PAIRING_CODE_MAX_FAILURES failures sit in the window.
+
+        Read-only status for audit labelling; never exposes any code. The
+        authoritative check happens inside the consume transaction.
+        """
+        cutoff = time.time() - PAIRING_CODE_FAILURE_WINDOW_S
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM pairing_code_failures WHERE failed_at > ?",
+                (cutoff,),
+            ).fetchone()
+            return int(row["n"] or 0) >= PAIRING_CODE_MAX_FAILURES
+        finally:
+            conn.close()
+
     def consume_pairing_code_with_meta(self, raw: str) -> tuple[bool, str, str]:
+        # Malformed submissions cannot be a pairing code (e.g. a mistyped
+        # master token), so they neither count toward nor trigger the
+        # lockout. Only format-valid wrong/expired/replayed codes count:
+        # those are the guesses that could ever succeed.
         if not isinstance(raw, str):
             return False, "", "inherit"
         cleaned = re.sub(r"[\s\-]+", "", raw).upper()
@@ -866,14 +909,37 @@ class OAuthStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # Sliding-window lockout, persisted so a restart does not
+                # reset an attacker's budget (M-371).
+                conn.execute(
+                    "DELETE FROM pairing_code_failures WHERE failed_at <= ?",
+                    (now - PAIRING_CODE_FAILURE_WINDOW_S,),
+                )
+                fail_row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM pairing_code_failures"
+                ).fetchone()
+                if int(fail_row["n"] or 0) >= PAIRING_CODE_MAX_FAILURES:
+                    # Locked: reject even a valid code WITHOUT consuming it
+                    # and without recording another failure, so locked
+                    # attempts cannot extend the window indefinitely. The
+                    # caller audits this as pairing_code_locked (no code).
+                    conn.commit()
+                    return False, "", "inherit"
                 row = conn.execute(
                     "SELECT expires_at, alias, max_profile FROM pairing_codes WHERE code_hash = ?",
                     (code_hash,),
                 ).fetchone()
                 conn.execute("DELETE FROM pairing_codes WHERE code_hash = ? OR expires_at < ?", (code_hash, now))
-                conn.commit()
                 if not row or float(row["expires_at"]) < now:
+                    conn.execute(
+                        "INSERT INTO pairing_code_failures (failed_at) VALUES (?)",
+                        (now,),
+                    )
+                    conn.commit()
                     return False, "", "inherit"
+                # Success resets the failure counter.
+                conn.execute("DELETE FROM pairing_code_failures")
+                conn.commit()
                 stored_alias = str(row["alias"] or "").strip()
                 try:
                     stored_alias = validate_client_alias(stored_alias)
@@ -1912,6 +1978,8 @@ class OAuthStore:
                 conn.execute("DELETE FROM oauth_grants")
                 conn.execute("DELETE FROM oauth_codes")
                 conn.execute("DELETE FROM pairing_codes")
+                # Owner-initiated revoke-all also clears the pairing lockout.
+                conn.execute("DELETE FROM pairing_code_failures")
                 conn.commit()
                 deleted = int(cur.rowcount or 0)
             except Exception:
@@ -2943,7 +3011,16 @@ def build_oauth_routes(
                 auth_method = "pairing_code"
         if not auth_method:
             oauth_record_fail(ip)
-            audit_event(ip, "POST", "/oauth/authorize", 401, {"client_id": client["client_id"], "reason": "bad_gateway_token"})
+            # Audit the lockout distinctly, never with the submitted code.
+            fail_reason = "bad_gateway_token"
+            is_locked_fn = getattr(oauth_store, "is_pairing_code_locked", None)
+            if callable(is_locked_fn):
+                try:
+                    if await run_in_control_executor(is_locked_fn, executor=control_executor):
+                        fail_reason = "pairing_code_locked"
+                except Exception:
+                    pass
+            audit_event(ip, "POST", "/oauth/authorize", 401, {"client_id": client["client_id"], "reason": fail_reason})
             new_csrf = await run_in_control_executor(
                 oauth_store.create_csrf,
                 client["client_id"],

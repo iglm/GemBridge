@@ -97,6 +97,63 @@ DENIED_DIR_NAMES = {
     ".kube",
     ".docker",
     ".gnupg",
+    # --- SecondPhone protected categories (M-371) ---
+    # Exact path segments only, matched case-insensitively by
+    # _is_sensitive_path. Names are deliberately unambiguous (product names
+    # or compound segments): a bare "health" is NOT denied, so code such as
+    # src/health/check.py or healthcheck/ keeps working, while records
+    # directories are blocked for both read and write like other secrets.
+    # Password managers / authenticators:
+    "password-store",
+    ".password-store",
+    "1password",
+    ".1password",
+    "bitwarden",
+    ".bitwarden",
+    "keepass",
+    "keepassxc",
+    ".keepass",
+    "lastpass",
+    "dashlane",
+    "nordpass",
+    "enpass",
+    "vaultwarden",
+    "passbolt",
+    "authenticator",
+    "authenticators",
+    "google-authenticator",
+    "microsoft-authenticator",
+    "authy",
+    # Banking / payments / wallets:
+    "banking",
+    "bank",
+    "banca",
+    "bank-accounts",
+    "bank_accounts",
+    "cuentas-bancarias",
+    "wallet",
+    "wallets",
+    "crypto-wallet",
+    "crypto_wallet",
+    "pagos",
+    "payment-accounts",
+    "payment_accounts",
+    # Health records (compound segments; bare "health" stays allowed):
+    "salud",
+    "health-records",
+    "health_records",
+    "medical-records",
+    "medical_records",
+    "historia-clinica",
+    "historias-clinicas",
+    "registros-salud",
+    "registros_salud",
+    # Government:
+    "gobierno",
+    "government-id",
+    "government_id",
+    "gov-id",
+    "tramites-gobierno",
 }
 DENIED_REL_SUBPATHS = (".git/config", ".git-credentials", "mcp_config.json")
 DENIED_NAME_GLOBS = (

@@ -243,6 +243,8 @@ class TestOAuthAndMcp(unittest.TestCase):
         code = res["code"]
         self.assertRegex(code, r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
         self.assertEqual(res["ttl_sec"], 120)
+        # M-371: pairing is read-only by default unless explicitly elevated.
+        self.assertEqual(res["max_profile"], "readonly")
 
         # Single-use: first consume succeeds, second fails
         self.assertTrue(self.store.consume_pairing_code(code))

@@ -378,6 +378,9 @@ class TestAsgiFactory(unittest.TestCase):
                     pair1 = p1_res["code"]
                     pair2 = p2_res["code"]
                     self.assertNotEqual(pair1, pair2)
+                    # M-371: empty-body pairing-code requests default to readonly.
+                    self.assertEqual(p1_res["max_profile"], "readonly")
+                    self.assertEqual(p2_res["max_profile"], "readonly")
 
                     cb_uri = "https://client.example/oauth/callback"
                     st, _, reg = await _asgi_json(

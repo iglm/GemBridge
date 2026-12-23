@@ -1417,7 +1417,17 @@ def _run_pair(args: argparse.Namespace) -> int:
             f"[ERROR] Conflicting flags: --read-only cannot be combined with --profile {raw_profile}.\n"
         )
         return 2
-    max_profile = "readonly" if read_only else (raw_profile or "inherit")
+    if raw_profile == "inherit":
+        # M-371: elevation must name an explicit cap. `inherit` silently
+        # followed the gateway profile, so it is no longer a CLI choice.
+        sys.stderr.write(
+            "[ERROR] --profile inherit is no longer accepted: pairing is "
+            "read-only by default; pass --profile standard or --profile power "
+            "to explicitly elevate.\n"
+        )
+        return 2
+    # Read-only by default; standard/power only when explicitly requested.
+    max_profile = "readonly" if read_only else (raw_profile or "readonly")
 
     home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
     env_file = home_dir / "gateway.env"
@@ -1467,14 +1477,15 @@ def _run_pair(args: argparse.Namespace) -> int:
     code = data.get("code", "")
     ttl_sec = data.get("ttl_sec", 120)
     mcp_url = data.get("mcp_url") or f"http://127.0.0.1:{port}/mcp"
-    eff_profile = str(data.get("max_profile") or max_profile or "inherit").strip().lower()
+    eff_profile = str(data.get("max_profile") or max_profile or "readonly").strip().lower()
     print("=" * 64)
     print("  GemBridge One-Time OAuth Pairing Code")
     print("-" * 64)
     print(f"  Pairing Code   : {code}")
     print(f"  Valid For      : {ttl_sec}s (single-use; master token stays private)")
-    if eff_profile != "inherit":
-        print(f"  Profile Cap    : {eff_profile}")
+    # Always show the cap, including the read-only default, so the scope
+    # being granted is visible before the code is handed over.
+    print(f"  Profile Cap    : {eff_profile}")
     print(f"  MCP Endpoint   : {mcp_url}")
     if mcp_url.startswith(("http://127.0.0.1:", "http://localhost:")):
         print("  Hint           : Using manual Tailscale Funnel or reverse proxy? Pass --public-url https://<host> to 'gembridge up'.")
@@ -1529,15 +1540,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
     p_ui.add_argument("--port", type=int, default=0, help="Override local port (default: from gateway.env or 8787)")
 
-    p_pair = sub.add_parser("pair", help="Generate a 2-minute one-time OAuth pairing code (XXXX-XXXX)")
+    p_pair = sub.add_parser(
+        "pair",
+        help="Generate a 2-minute one-time OAuth pairing code (XXXX-XXXX), read-only by default",
+        description=(
+            "Generate a 2-minute one-time OAuth pairing code (XXXX-XXXX), "
+            "read-only by default. Pass --profile standard or --profile power "
+            "to explicitly elevate the grant it creates."
+        ),
+    )
     p_pair.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
     p_pair.add_argument("--port", type=int, default=0, help="Override local port (default: from gateway.env or 8787)")
-    p_pair.add_argument("--read-only", action="store_true", help="Issue a read-only pairing code (shorthand for --profile readonly)")
+    p_pair.add_argument("--read-only", action="store_true", help="Issue a read-only pairing code (the default; shorthand for --profile readonly)")
     p_pair.add_argument(
         "--profile",
-        choices=("readonly", "standard", "power", "inherit"),
+        choices=("readonly", "standard", "power"),
         default=None,
-        help="Cap the OAuth grant created by this pairing code to a maximum security profile",
+        help=(
+            "Maximum security profile for the OAuth grant created by this pairing code "
+            "(default: readonly; pass standard or power to explicitly elevate)"
+        ),
     )
     p_pair.add_argument("--json", action="store_true", help="Output pairing code metadata as JSON")
 
