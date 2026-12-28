@@ -729,7 +729,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         app,
                         "POST",
                         "/_local/api/oauth/pairing-code",
-                        {},
+                        {"max_profile": "standard"},
                         headers=ui_hdrs,
                         port=port,
                     )
@@ -793,7 +793,7 @@ class TestV090AsgiIdentityCollabSecurity(unittest.TestCase):
                         app,
                         "POST",
                         "/_local/api/oauth/pairing-code",
-                        {"alias": "gemini-pro2"},
+                        {"alias": "gemini-pro2", "max_profile": "standard"},
                         headers=ui_hdrs,
                         port=port,
                     )
