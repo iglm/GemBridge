@@ -293,7 +293,7 @@ class TestEndpointDefaultAndAudit(unittest.TestCase):
         return app, app.state.ctx, tok, ws
 
     def test_local_pairing_endpoint_defaults_to_readonly(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="gb_secondphone_ui_") as td:
+        with tempfile.TemporaryDirectory(prefix="gb_secondphone_ui_", ignore_cleanup_errors=True) as td:
             app, _ctx, tok, _ws = self._make_app(td)
 
             async def _run() -> None:
@@ -312,7 +312,7 @@ class TestEndpointDefaultAndAudit(unittest.TestCase):
             asyncio.run(_run())
 
     def test_lockout_is_audited_without_the_code(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="gb_secondphone_audit_") as td:
+        with tempfile.TemporaryDirectory(prefix="gb_secondphone_audit_", ignore_cleanup_errors=True) as td:
             app, ctx, _tok, _ws = self._make_app(td)
 
             async def _run() -> str:
