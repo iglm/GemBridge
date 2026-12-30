@@ -25,6 +25,7 @@ Security & UX guarantees:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 from contextlib import asynccontextmanager
 import functools
 import importlib
@@ -323,10 +324,12 @@ def _probe_funnel_ingress_ips(
     ips: list[str],
     *,
     timeout_s: float = 6.0,
-    shutdown_event: threading.Event | None = None,
+    shutdown_event: Any | None = None,
 ) -> int:
-    """Send unauthenticated SNI `HEAD /health` through every public Funnel ingress IP to keep WireGuard warm."""
+    """Concurrently send unauthenticated SNI `HEAD /health` across public Funnel ingress IPs to keep WireGuard warm."""
     if not host or not ips:
+        return 0
+    if shutdown_event is not None and shutdown_event.is_set():
         return 0
     ssl_ctx = ssl.create_default_context()
     req_bytes = (
@@ -335,10 +338,10 @@ def _probe_funnel_ingress_ips(
         f"User-Agent: gembridge-funnel-keepalive\r\n"
         f"Connection: close\r\n\r\n"
     ).encode("ascii")
-    ok_count = 0
-    for ip in ips:
+
+    def _probe_one(ip: str) -> bool:
         if shutdown_event is not None and shutdown_event.is_set():
-            break
+            return False
         raw_sock: socket.socket | None = None
         tls_sock: ssl.SSLSocket | None = None
         try:
@@ -348,10 +351,9 @@ def _probe_funnel_ingress_ips(
             tls_sock.settimeout(timeout_s)
             tls_sock.sendall(req_bytes)
             first_line = tls_sock.recv(256).splitlines()[:1]
-            if first_line and b" 200 " in first_line[0]:
-                ok_count += 1
+            return bool(first_line and b" 200 " in first_line[0])
         except OSError:
-            pass
+            return False
         finally:
             if tls_sock is not None:
                 try:
@@ -363,6 +365,38 @@ def _probe_funnel_ingress_ips(
                     raw_sock.close()
                 except OSError:
                     pass
+
+    if len(ips) == 1:
+        return 1 if _probe_one(ips[0]) else 0
+
+    max_workers = max(1, min(4, len(ips)))
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix="gb-funnel-ka",
+    )
+    ok_count = 0
+    aborted = False
+    try:
+        pending = {pool.submit(_probe_one, ip) for ip in ips}
+        while pending:
+            if shutdown_event is not None and shutdown_event.is_set():
+                aborted = True
+                for fut in pending:
+                    fut.cancel()
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=0.15 if shutdown_event is not None else None,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                try:
+                    if fut.result():
+                        ok_count += 1
+                except Exception:
+                    pass
+    finally:
+        pool.shutdown(wait=not aborted, cancel_futures=aborted)
     return ok_count
 
 

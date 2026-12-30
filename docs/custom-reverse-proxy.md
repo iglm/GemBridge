@@ -111,6 +111,45 @@ customDomains = ["mcp.yourdomain.com"]
 
 If your VPS runs `Nginx/Caddy -> frps (127.0.0.1) -> frpc -> 127.0.0.1:8787`, ensure the VPS Nginx/Caddy layer explicitly blocks `/ui` and `/_local/` with `return 404` and forwards `X-Forwarded-For` + `X-Forwarded-Proto`.
 
+### Cloudflare Named Tunnel (Zero Port-Forwarding, Fixed Domain)
+
+If you are behind symmetric NAT, see high Tailscale Funnel DERP latency (`>2s`), or want a permanent custom subdomain without running a VPS, use a **Cloudflare Named Tunnel** (`cloudflared` connects outbound over HTTP/2 to the nearest Cloudflare PoP).
+
+1. **Install `cloudflared` and create a named tunnel**:
+   - macOS: `brew install cloudflared`
+   - Windows: `winget install --id Cloudflare.cloudflared -e`
+   ```bash
+   cloudflared tunnel login
+   cloudflared tunnel create gembridge
+   cloudflared tunnel route dns gembridge mcp.yourdomain.com
+   ```
+2. **Write a path-restricted `~/.cloudflared/config.yml`** (explicitly allowlisting public endpoints so `/ui`, `/_local/*`, and `/` return `404` at the tunnel edge as well as in `local_ui.py`):
+   ```yaml
+   tunnel: <TUNNEL_UUID>
+   credentials-file: /absolute/path/to/.cloudflared/<TUNNEL_UUID>.json
+   protocol: http2
+   edge-ip-version: "4"
+
+   ingress:
+     - hostname: mcp.yourdomain.com
+       path: '^/(\.well-known/|oauth/|mcp(/|$)|health$|v1/|jobs(/|$)|favicon\.(svg|png|ico)$|apple-touch-icon\.png$)'
+       service: http://127.0.0.1:8787
+       originRequest:
+         connectTimeout: 30s
+         keepAliveTimeout: 5m
+         tcpKeepAlive: 30s
+         noHappyEyeballs: true
+     - service: http_status:404
+   ```
+   Validate before starting: `cloudflared tunnel --config ~/.cloudflared/config.yml ingress validate`.
+3. **Disable Cloudflare Browser Integrity Check (`browser_check`) on the zone**:
+   Cloudflare's default `browser_check` can reject non-browser MCP clients and Python probes with `HTTP 403` / Error `1010`. Turn it off in **Cloudflare Dashboard -> Security -> Settings -> Browser Integrity Check**, or via Cloudflare CLI (`cf zones settings edit browser_check -z <ZONE_ID> --body '{"value":"off"}'`).
+4. **Run persistently**:
+   - macOS: `cloudflared service install` (or manage a `~/Library/LaunchAgents/` plist with `KeepAlive = true`).
+   - Windows: register a Task Scheduler job (`schtasks /Create ...`). Note that `%USERPROFILE%` under `/RU SYSTEM` does not resolve to your user profile; always use absolute paths or run under your own Windows user account.
+5. **Point GemBridge at the new origin** (`gembridge up --public-url https://mcp.yourdomain.com`, or update **Custom domain** in `/ui -> Overview` and run `gembridge restart`). You can keep Tailscale Funnel running as a non-conflicting fallback while migrating clients.
+6. **Cloudflare edge limits**: Cloudflare enforces a **100-second** origin/idle timeout (HTTP `524`). Use `job_submit` + `job_status(wait_sec=15)` for long builds or tests (GemBridge's `GET /mcp` SSE stream emits 15s keep-alive pings and `retry: 3000`).
+
 ## 3. Mandatory Verification
 
 Run GemBridge's live 4-point ingress & security check right after configuring your proxy:

@@ -4,6 +4,22 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.3] - 2026-12-30
+
+### Added
+- **Opt-In OAuth Refresh-Reuse Mode (`gateway/oauth_server.py`, `gateway/context.py`, `gateway/mcp_server.py`, `docs/CONFIGURATION.md`, `tests/test_oauth_refresh_reuse.py`, incorporates [#63](https://github.com/mingzi206-gh/GemBridge/pull/63), thanks `@CHANGGELY`)**:
+  - Added opt-in `TASK_GATEWAY_OAUTH_REFRESH_REUSE=1` (default `0`, keeping OAuth 2.1 §4.3.1 strict family revocation untouched by default) for single-user personal gateways where delayed Web-AI `refresh_token` retries past the grace window would otherwise force re-pairing.
+  - Wired `refresh_reuse` and `TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC` (`90s` default in reuse mode, `30s` strict, explicit override wins) as instance-level `OAuthStore` parameters resolved via `init_context()` so both `gateway.env` and `create_app(env_overrides=...)` take effect without process-wide env side effects; bounded `_grace_cache` eviction on the reuse path and verified manual `/ui` `revoke_grant` still revokes immediately.
+- **Cloudflare Named Tunnel & Gemini Web Troubleshooting Docs (`docs/custom-reverse-proxy.md`, `docs/GEMINI-WEB-GUIDE.md`, incorporates [#64](https://github.com/mingzi206-gh/GemBridge/pull/64), thanks `@CHANGGELY`)**:
+  - Added a hardened Cloudflare Named Tunnel migration guide covering `cloudflared` setup, strict `path:` allowlisting (blocking `/ui` and `/_local/*` at the tunnel edge), disabling Cloudflare `browser_check` to avoid `403 / Error 1010`, macOS `launchd` and Windows `schtasks` caveats, and 100s edge-timeout handling via `job_submit`.
+  - Expanded Gemini Web onboarding and troubleshooting docs (blank Client ID/Secret for DCR, Google Account link scroll-to-bottom, `Custom apps` vs `Installed`, benign `HEAD /mcp 401` probes, `/ui` Activity and `task_gateway_audit.jsonl` triage, and post-compaction deferred tool expansion).
+
+### Improved
+- **Concurrent Funnel Keepalive, SSE Reconnect & Zero-Config Compaction Recovery (`gateway/task_gateway.py`, `gateway/mcp/transport.py`, `gateway/mcp/instructions.py`)**:
+  - Parallelized `_probe_funnel_ingress_ips()` with a bounded thread pool (`<= 4` workers) and fast `shutdown_event` cancellation (`<= 150ms`) so a slow or unreachable Tailscale Funnel ingress IP no longer stalls the entire keepalive round.
+  - Emitted standard `retry: 3000` on the initial `GET /mcp` SSE frame so EventSource-compliant MCP clients automatically reconnect within 3 seconds after gateway restarts or transient drops.
+  - Added compact zero-config deferred-tool expansion guidance inside MCP `initialize.instructions` (normal and `hub_only` modes, priority-pruned safely within the 1400-char cap) to help cloud Web-AI models recover smoothly after context compaction.
+
 ## [0.14.2] - 2026-12-29
 
 ### Added

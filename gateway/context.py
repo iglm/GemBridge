@@ -1642,6 +1642,16 @@ def init_context(
     allow_setup_ui = _get_bool("TASK_GATEWAY_ALLOW_SETUP_UI", False)
     ui_allow_lan = _get_bool("TASK_GATEWAY_UI_ALLOW_LAN", False)
     check_updates = _get_bool("TASK_GATEWAY_CHECK_UPDATES", True)
+    oauth_refresh_reuse = _get_bool("TASK_GATEWAY_OAUTH_REFRESH_REUSE", False)
+    raw_oauth_grace = get_setting("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip()
+    oauth_refresh_grace_sec: float | None = None
+    if raw_oauth_grace:
+        try:
+            oauth_refresh_grace_sec = max(0.0, min(300.0, float(raw_oauth_grace)))
+        except ValueError:
+            oauth_refresh_grace_sec = None
+    if oauth_refresh_grace_sec is None:
+        oauth_refresh_grace_sec = 90.0 if oauth_refresh_reuse else 30.0
     raw_bind_host = get_setting("TASK_GATEWAY_BIND_HOST", "")
     if raw_bind_host:
         bind_host = cfg.validate_bind_host(raw_bind_host)
@@ -1799,7 +1809,12 @@ def init_context(
     )
     for rej in extra_path_rejected:
         main_log.warning("TASK_GATEWAY_EXTRA_PATH rejected entry: %s", rej)
-    oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
+    oauth_store = mcp_server.OAuthStore(
+        oauth_db,
+        runtime.get_api_token(),
+        refresh_grace_sec=oauth_refresh_grace_sec,
+        refresh_reuse=oauth_refresh_reuse,
+    )
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
     ctx = GatewayContext(

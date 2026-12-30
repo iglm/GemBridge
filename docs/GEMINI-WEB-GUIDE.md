@@ -20,6 +20,15 @@ Seeing `Live schema N / N tools` in Gemini Developer Mode means OAuth 2.1 and `/
 - Your security profile is **Power** or **Standard** (not **Read-Only**), you are not in **Pure MCP Hub Router** (`hub_only`) mode for local file calls, and you did not connect to `/mcp/ro` or authorize with a `--read-only` pairing code.
 - **Pause writes** in the top bar is OFF.
 
+### Onboarding & Troubleshooting Gotchas
+
+- **Leave Client ID & Client Secret blank**: When creating a custom app at `https://gemini.google.com/customize/connectors`, enter only your MCP Server URL (`https://<your-host>/mcp`) and leave **Client ID** and **Client Secret** empty so Gemini uses OAuth 2.1 Dynamic Client Registration (DCR). Supplying a manual Client ID causes Gemini's pre-flight `HEAD /mcp` check to fail on `401` with *"Verify the URL and try again"*.
+- **Scroll to the bottom on the Google Account linking screen**: On the *"Link your Google Account and [Custom] ..."* consent page, scroll all the way down before clicking **Agree and continue**; canceling or skipping this step produces *"We had trouble connecting to this server"*.
+- **Find your connector under `Custom apps`, not `Installed`**: Custom MCP connectors appear at the bottom under **Custom apps** (`Installed (N)` counts official Google integrations only).
+- **Treat `HEAD /mcp 401` as healthy**: Unauthenticated `HEAD /mcp` and `POST /mcp` returning `401` is standard RFC 9728 OAuth discovery, not an outage. Probe `GET http://127.0.0.1:8787/health` (`200`) for local liveness, and treat any `200 <= status < 500` on `<PUBLIC_URL>/mcp` as tunnel-reachable (only connection errors or `5xx` indicate a tunnel outage).
+- **Separate client issues from tunnel issues via logs**: Inspect `http://127.0.0.1:8787/ui` (**Activity**) or `<home_dir>/logs/task_gateway_audit.jsonl`. A `POST /mcp 200` proves the tunnel delivered the request; `499` indicates client disconnect mid-flight; zero entries means the cloud client never issued a tool call.
+- **Avoid duplicate grants cleanly**: When re-pairing an existing client, select **Replace existing authorization** on the `/oauth/authorize` consent page or revoke stale entries in `/ui` (**Connected Clients -> Revoke**) instead of manually editing `oauth.db`.
+
 ## 2. Gemini Web <-> Local Coding Agent Zero-Loss Handoff
 
 GemBridge turns **Gemini Web** (or Claude Web) and a local coding agent (**Claude Code**, **Codex CLI**, **OpenCode**, **Cursor**, or **Antigravity**) into a coordinated two-stage engineering workflow over one shared SQLite WAL state board (`collab_board`):
@@ -87,11 +96,13 @@ If you explicitly want write and shell tools grouped under **Read only** as well
 
 ## 6. Long Chats, Compaction & Context Deduplication
 
-### Mid-Chat Connector Drop After Context Compaction
+### Mid-Chat Connector Drop & Deferred Tool Expansion After Compaction
 
-In long Gemini Web threads, sending one or more plain-text turns without `@Gembridge` (or tool calls) right after context compaction can cause Gemini Web to detach the custom MCP connector for the remainder of that chat. Re-mentioning `@Gembridge` in the same thread will not trigger a new `/mcp` handshake.
+In long Gemini Web threads, automatic context compaction often returns third-party MCP tools to Gemini's **deferred on-demand tool pool**, or detaches the connector after back-to-back plain-text turns without tool calls.
 
-- **Workaround**: Open a **new chat** and invoke `@Gembridge` to reconnect immediately (calling `collab_board(action="resume")` to carry shared context forward), avoid back-to-back plain-text turns right after compaction, and keep multi-step sessions scoped to focused chats.
+- **Built-in recovery**: GemBridge automatically includes a compact reminder in MCP `initialize.instructions` telling the model to expand deferred GemBridge tools after compaction before assuming disconnect. As long as the GemBridge connector toggle stays checked in the composer toolbar, you do not need to type `@Gembridge` on every normal turn.
+- **If a thread still stops seeing tools**: First mention `@Gembridge` explicitly once to trigger expansion; if the thread remains detached, open a **new chat** with `@Gembridge` and call `collab_board(action="resume")` to continue without losing state.
+- **If delayed OAuth refresh retries force re-pairing**: On a single-user personal gateway, you can opt in to `TASK_GATEWAY_OAUTH_REFRESH_REUSE=1` in `gateway.env` (see [`CONFIGURATION.md`](CONFIGURATION.md)) so stale `refresh_token` retries past the grace window mint a fresh pair instead of revoking the token family.
 
 ### Ephemeral Sessions & Opt-In Ambient Context Deduplication
 

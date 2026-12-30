@@ -40,6 +40,7 @@ log = logging.getLogger("gembridge.mcp")
 SSE_MAX_GLOBAL_STREAMS = 64
 SSE_MAX_SESSION_STREAMS = 8
 SSE_PING_INTERVAL_S = 15.0
+SSE_RETRY_MS = 3000
 MAX_ISSUED_SESSIONS = 1024
 UNAUTH_DELETE_RATE_WINDOW_S = 60.0
 UNAUTH_DELETE_MAX_PER_WINDOW = 30
@@ -1015,7 +1016,7 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
 
     async def _sse_stream():
         try:
-            yield ": connected\n\n"
+            yield f"retry: {SSE_RETRY_MS}\n: connected\n\n"
             while True:
                 if shutdown_event is not None and shutdown_event.is_set():
                     break

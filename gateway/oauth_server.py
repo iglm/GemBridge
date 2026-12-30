@@ -56,6 +56,21 @@ from .oauth_i18n import (
     resolve_oauth_lang,
 )
 
+def _env_bool(name: str) -> bool:
+    return str(os.environ.get(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Opt-in "refresh reuse" mode (default OFF) for single-user Web-AI gateways.
+#   OFF: OAuth 2.1 §4.3.1 strict behavior: a rotated refresh token replayed after the grace
+#        window revokes its whole token family.
+#   ON : a stale refresh token (e.g. Web-AI retries minutes/hours later) mints a fresh pair
+#        in the same family instead of revoking everything. Rotated tombstones live until
+#        their own refresh expiry (180-day sliding TTL, 2000-row cap) and default grace is 90s.
+#        Prefer passing `refresh_reuse=...` into `OAuthStore` (as `init_context()` does from
+#        gateway.env / env_overrides) rather than relying solely on import-time os.environ.
+OAUTH_REFRESH_REUSE = _env_bool("TASK_GATEWAY_OAUTH_REFRESH_REUSE")
+
+
 def _default_refresh_grace_s() -> float:
     raw = os.environ.get("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip()
     if raw:
@@ -63,13 +78,13 @@ def _default_refresh_grace_s() -> float:
             return max(0.0, min(300.0, float(raw)))
         except ValueError:
             pass
-    return 30.0
+    return 90.0 if OAUTH_REFRESH_REUSE else 30.0
 
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
-OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
+OAUTH_REFRESH_TTL_S = (180 if OAUTH_REFRESH_REUSE else 30) * 86400  # sliding refresh lifetime
 OAUTH_REFRESH_GRACE_S = _default_refresh_grace_s()  # multi-tab refresh rotation grace window
-OAUTH_ROTATED_REPLAY_RETENTION_S = 86400.0  # keep rotated rows 24h for family replay detection
+OAUTH_ROTATED_REPLAY_RETENTION_S = 86400.0  # keep rotated rows 24h for family replay detection (strict mode)
 OAUTH_CODE_TTL_S = 300  # 5 minutes
 OAUTH_CSRF_TTL_S = 600  # 10 minutes
 OAUTH_PAIRING_TTL_S = 120  # 2 minutes
@@ -77,7 +92,7 @@ MAX_ACTIVE_PAIRING_CODES = 5
 PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _PAIRING_CODE_RE = re.compile(r"^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$")
 MAX_OAUTH_CLIENTS = 200
-MAX_OAUTH_TOKENS = 500
+MAX_OAUTH_TOKENS = 2000 if OAUTH_REFRESH_REUSE else 500
 MAX_DCR_PER_IP_5M = 20
 MAX_FORM_BODY_BYTES = 32 * 1024
 SUPPORTED_TOKEN_AUTH_METHODS: tuple[str, ...] = ("none", "client_secret_post", "client_secret_basic")
@@ -394,11 +409,33 @@ class OAuthStore:
         api_token: str,
         *,
         refresh_grace_sec: float | None = None,
+        refresh_reuse: bool | None = None,
+        refresh_ttl_sec: int | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         self.db_path = db_path
         self.api_token_fp = _sha256_hex(api_token)
-        eff_grace = OAUTH_REFRESH_GRACE_S if refresh_grace_sec is None else refresh_grace_sec
-        self.refresh_grace_sec = max(0.0, float(eff_grace))
+        self._explicit_refresh_reuse = refresh_reuse
+        self._explicit_refresh_ttl_sec = refresh_ttl_sec
+        self._explicit_max_tokens = max_tokens
+        eff_reuse = bool(OAUTH_REFRESH_REUSE if refresh_reuse is None else refresh_reuse)
+        self.refresh_reuse = eff_reuse
+        if refresh_grace_sec is None:
+            if refresh_reuse is not None and not os.environ.get("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip():
+                eff_grace = 90.0 if eff_reuse else 30.0
+            else:
+                eff_grace = OAUTH_REFRESH_GRACE_S
+        else:
+            eff_grace = refresh_grace_sec
+        self.refresh_grace_sec = max(0.0, min(300.0, float(eff_grace)))
+        if refresh_ttl_sec is None:
+            self.refresh_ttl_sec = (180 if eff_reuse else 30) * 86400 if refresh_reuse is not None else OAUTH_REFRESH_TTL_S
+        else:
+            self.refresh_ttl_sec = max(3600, int(refresh_ttl_sec))
+        if max_tokens is None:
+            self.max_tokens = (2000 if eff_reuse else 500) if refresh_reuse is not None else MAX_OAUTH_TOKENS
+        else:
+            self.max_tokens = max(50, int(max_tokens))
         # Strict lock hierarchy: `_db_lock` (SQLite write transactions) may acquire
         # `_cache_lock` (memory-only, microsecond critical sections), NEVER the reverse.
         self._cache_lock = threading.Lock()
@@ -421,6 +458,36 @@ class OAuthStore:
         self._access_cache: collections.OrderedDict[str, tuple[float, float, str, dict[str, Any]]] = collections.OrderedDict()
         self._on_revoke_callbacks: list[Callable[..., Any]] = []
         self._init_db()
+
+    def _is_refresh_reuse(self) -> bool:
+        if self._explicit_refresh_reuse is not None:
+            return bool(self._explicit_refresh_reuse)
+        return bool(OAUTH_REFRESH_REUSE)
+
+    def _effective_refresh_ttl_sec(self) -> int:
+        if self._explicit_refresh_ttl_sec is not None:
+            return self.refresh_ttl_sec
+        if self._explicit_refresh_reuse is not None:
+            return self.refresh_ttl_sec
+        return (180 * 86400) if OAUTH_REFRESH_REUSE else OAUTH_REFRESH_TTL_S
+
+    def _effective_max_tokens(self) -> int:
+        if self._explicit_max_tokens is not None:
+            return self.max_tokens
+        if self._explicit_refresh_reuse is not None:
+            return self.max_tokens
+        return 2000 if OAUTH_REFRESH_REUSE else MAX_OAUTH_TOKENS
+
+    def _prune_grace_cache_locked(self, now: float) -> None:
+        if len(self._grace_cache) <= 128:
+            return
+        stale = [k for k, v in self._grace_cache.items() if v[0] < now]
+        for k in stale:
+            self._grace_cache.pop(k, None)
+        if len(self._grace_cache) > 256:
+            overflow = sorted(self._grace_cache.items(), key=lambda item: item[1][0])[: len(self._grace_cache) - 256]
+            for k, _ in overflow:
+                self._grace_cache.pop(k, None)
 
     def get_mutation_seq(self) -> int:
         """Return the monotonic mutation sequence counter (memory-only, never touches SQLite)."""
@@ -1338,7 +1405,7 @@ class OAuthStore:
                         self.api_token_fp,
                         now,
                         now + OAUTH_ACCESS_TTL_S,
-                        now + OAUTH_REFRESH_TTL_S,
+                        now + self._effective_refresh_ttl_sec(),
                         family_id,
                     ),
                 )
@@ -1430,8 +1497,13 @@ class OAuthStore:
 
                 family_id = str(row["family_id"] or "").strip()
                 rotated_at = float(row["rotated_at"] or 0.0)
+                eff_reuse = self._is_refresh_reuse()
+                eff_refresh_ttl = self._effective_refresh_ttl_sec()
                 if rotated_at > 0.0:
-                    if eff_grace > 0.0 and (now - rotated_at) <= eff_grace:
+                    # Strict mode (default): only inside the grace window. Refresh-reuse mode:
+                    # any non-expired rotated refresh token mints a fresh pair in the same family
+                    # instead of revoking the entire family.
+                    if eff_reuse or (eff_grace > 0.0 and (now - rotated_at) <= eff_grace):
                         cached = self._grace_cache.get(rh)
                         if (
                             cached is not None
@@ -1443,8 +1515,8 @@ class OAuthStore:
                                 self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                             conn.commit()
                             return dict(cached[4])
-                        # Cache miss (e.g. gateway restart within grace window): mint a fresh pair
-                        # in the same family without extending the original rotated_at deadline.
+                        # Cache miss (e.g. gateway restart within grace window, or reuse mode past grace):
+                        # mint a fresh pair in the same family without extending rotated_at.
                         if not family_id:
                             family_id = f"fam_{secrets.token_hex(12)}"
                             conn.execute("UPDATE oauth_tokens SET family_id=? WHERE refresh_hash=?", (family_id, rh))
@@ -1465,7 +1537,7 @@ class OAuthStore:
                                 self.api_token_fp,
                                 now,
                                 now + OAUTH_ACCESS_TTL_S,
-                                now + OAUTH_REFRESH_TTL_S,
+                                now + eff_refresh_ttl,
                                 family_id,
                             ),
                         )
@@ -1476,13 +1548,17 @@ class OAuthStore:
                             "refresh_token": new_refresh,
                             "scope": row["scope"] or "mcp:tools",
                         }
-                        self._grace_cache[rh] = (
-                            rotated_at + eff_grace,
-                            str(row["client_id"]),
-                            self.api_token_fp,
-                            family_id,
-                            dict(result),
-                        )
+                        if eff_grace > 0.0:
+                            self._grace_cache[rh] = (
+                                (now + eff_grace) if eff_reuse else (rotated_at + eff_grace),
+                                str(row["client_id"]),
+                                self.api_token_fp,
+                                family_id,
+                                dict(result),
+                            )
+                            self._prune_grace_cache_locked(now)
+                        else:
+                            self._grace_cache.pop(rh, None)
                         self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                         pruned_deleted = self._prune_tokens_locked(conn, now)
                         conn.commit()
@@ -1550,7 +1626,7 @@ class OAuthStore:
                             self.api_token_fp,
                             now,
                             now + OAUTH_ACCESS_TTL_S,
-                            now + OAUTH_REFRESH_TTL_S,
+                            now + eff_refresh_ttl,
                             family_id,
                         ),
                     )
@@ -1578,10 +1654,7 @@ class OAuthStore:
                             family_id,
                             dict(result),
                         )
-                        if len(self._grace_cache) > 128:
-                            stale = [k for k, v in self._grace_cache.items() if v[0] < now]
-                            for k in stale:
-                                self._grace_cache.pop(k, None)
+                        self._prune_grace_cache_locked(now)
                     else:
                         with self._cache_lock:
                             self._mutation_seq += 1
@@ -1769,11 +1842,20 @@ class OAuthStore:
                 self._evict_access_cache_family_locked(family_id)
 
     def _prune_tokens_locked(self, conn: sqlite3.Connection, now: float) -> int:
-        replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
-        c1 = conn.execute(
-            "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ? OR (rotated_at > 0 AND rotated_at < ?)",
-            (now, self.api_token_fp, replay_cutoff),
-        )
+        if self._is_refresh_reuse():
+            # Reuse mode: rotated rows are not age-pruned after 24h; stale refresh tokens
+            # stay valid until their own sliding refresh_expires_at so delayed retries or
+            # other tabs can still rotate without hitting invalid_grant.
+            c1 = conn.execute(
+                "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ?",
+                (now, self.api_token_fp),
+            )
+        else:
+            replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
+            c1 = conn.execute(
+                "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ? OR (rotated_at > 0 AND rotated_at < ?)",
+                (now, self.api_token_fp, replay_cutoff),
+            )
         c2 = conn.execute(
             """
             DELETE FROM oauth_tokens
@@ -1781,7 +1863,7 @@ class OAuthStore:
                 SELECT access_hash FROM oauth_tokens ORDER BY (rotated_at = 0) DESC, created_at DESC LIMIT ?
             )
             """,
-            (MAX_OAUTH_TOKENS,),
+            (self._effective_max_tokens(),),
         )
         conn.execute(
             """

@@ -13,6 +13,20 @@ import re
 # Concise curated highlights for recent releases (plain text, zero em-dashes).
 # Keep the current release at the top during version bumps.
 LOCAL_RELEASE_NOTES: dict[str, dict[str, tuple[str, ...]]] = {
+    "0.14.3": {
+        "en": (
+            "Added opt-in `TASK_GATEWAY_OAUTH_REFRESH_REUSE=1` mode (default OFF) for single-user gateways so delayed Web-AI refresh-token retries mint a fresh pair instead of revoking the whole family, supporting both `gateway.env` and process env while preserving manual `/ui` Revoke.",
+            "Parallelized Tailscale Funnel multi-ingress keepalive probing with fast shutdown abort so slow ingress edges no longer stall a keepalive cycle.",
+            "Added standard `retry: 3000` reconnect directive to `GET /mcp` SSE streams and zero-config post-compaction deferred-tool expansion guidance in MCP `initialize.instructions`.",
+            "Added hardened Cloudflare Named Tunnel migration guide (with path allowlist and `browser_check=off` checklist) and expanded Gemini Web onboarding and troubleshooting docs.",
+        ),
+        "zh": (
+            "新增可选 `TASK_GATEWAY_OAUTH_REFRESH_REUSE=1` 模式（默认关闭）：单用户场景下云端 AI 延迟重试旧 refresh_token 时改为签发新令牌对而非吊销整组会话，完整支持 `gateway.env` 与环境变量，且不影响 `/ui` 手动吊销。",
+            "将 Tailscale Funnel 多入口公网保活探针改为并发探测并支持停机快速中止，避免单个慢节点拖慢整轮保活。",
+            "为 `GET /mcp` SSE 首帧补齐标准 `retry: 3000` 重连指令，并在 MCP `initialize.instructions` 内置上下文压缩后延迟工具自动展开提示（零用户配置）。",
+            "补充加固版 Cloudflare Named Tunnel 迁移文档（含路径白名单与关闭 `browser_check` 检查项）及 Gemini Web 自定义连接器接入与排障避坑指南。",
+        ),
+    },
     "0.14.2": {
         "en": (
             "Non-intrusive /ui update checker with What's New highlights, Skip This Version, and All vs Minor/Major notification filtering across 6 locales (opt-out via TASK_GATEWAY_CHECK_UPDATES=0).",
