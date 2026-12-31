@@ -293,6 +293,13 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                 self.assertIn("files_search_batch", instr)
                 self.assertIn("create_if_missing", instr)
                 self.assertIn("wait_sec=15", instr)
+            if name in ("realistic", "solo_lite", "readonly"):
+                self.assertIn("expand deferred GemBridge tools", instr)
+        hub_only_instr = mcp_instructions.build_initialize_instructions(
+            fake_rt, {"workspace_root": Path("/ws"), "hub_only": True, "allow_shell": False, "read_only": False}  # type: ignore[arg-type]
+        )
+        self.assertLessEqual(len(hub_only_instr), 1400)
+        self.assertIn("expand deferred GemBridge tools", hub_only_instr)
 
     def test_03_structured_content_auto_client_matrix_hub_invariant_and_metrics(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_sc_auto_") as td:
@@ -640,6 +647,7 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                     self.assertEqual(st_sse, 200)
                     self.assertNotIn("content-encoding", hdrs_sse)
                     self.assertIn("text/event-stream", hdrs_sse.get("content-type", ""))
+                    self.assertIn(b"retry: 3000\n", body_sse)
                     self.assertIn(b": connected", body_sse)
 
                     # 4. POST /mcp progressToken SSE StreamingResponse bypasses gzip completely

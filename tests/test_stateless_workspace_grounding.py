@@ -575,7 +575,7 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
                     self.assertIn(f"core.hooksPath={os.devnull}", argv)
                     self.assertIn("protocol.ext.allow=never", argv)
                     self.assertNotIn("diff.external=", argv)
-                    proc = subprocess.run(argv, cwd=str(eff_cwd), env=safe_env, capture_output=True, text=True, timeout=15)
+                    proc = subprocess.run(argv, cwd=str(eff_cwd), env=safe_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                     self.assertEqual(proc.returncode, 0, f"{ro_args} failed: {proc.stderr}")
 
                 self.assertFalse(marker_fsmonitor.exists(), "core.fsmonitor executed!")

@@ -991,13 +991,20 @@ class ContextSubstrate:
                         continue
                 except OSError:
                     continue
-                found = self._scan_skills_dir(
-                    ctx,
-                    skills_dir=resolved_root,
-                    base_root=resolved_root,
-                    scope="workstation",
-                    source_dir=label,
-                )
+                if label == "gemini_plugins":
+                    found = self._scan_antigravity_plugin_skills(
+                        ctx,
+                        plugins_dir=resolved_root,
+                        source_dir=label,
+                    )
+                else:
+                    found = self._scan_skills_dir(
+                        ctx,
+                        skills_dir=resolved_root,
+                        base_root=resolved_root,
+                        scope="workstation",
+                        source_dir=label,
+                    )
                 for sk in found:
                     if sk.skill_id not in by_id:
                         by_id[sk.skill_id] = sk
@@ -1029,6 +1036,87 @@ class ContextSubstrate:
             return entry.skill_dir
         except OSError:
             return None
+
+    def _scan_antigravity_plugin_skills(
+        self,
+        ctx: GatewayContext,
+        *,
+        plugins_dir: Path,
+        source_dir: str,
+    ) -> list[IndexedSkill]:
+        """Scan enabled Antigravity plugins' `skills/` dirs (both direct `SKILL.md` and 1-level subdirs)."""
+        if not os.path.lexists(plugins_dir) or _is_link_or_junction(plugins_dir):
+            return []
+        jail = plugins_dir.resolve(strict=False)
+        # Infer user home from `<home>/.gemini/config/plugins` when possible so tests with monkeypatched HOME work too
+        inferred_home = jail.parent.parent.parent if jail.parent.name.lower() == "config" else None
+        disabled_plugins = cfg.load_antigravity_disabled_plugins(inferred_home)
+        try:
+            with os.scandir(jail) as pit:
+                plugin_entries = sorted(pit, key=lambda e: e.name.lower())
+        except OSError:
+            return []
+
+        out: list[IndexedSkill] = []
+        for pent in plugin_entries[:128]:
+            try:
+                if pent.is_symlink() or not pent.is_dir(follow_symlinks=False):
+                    continue
+                pdir = Path(pent.path)
+                if cfg.is_antigravity_plugin_disabled(pdir, disabled_plugins):
+                    continue
+                skills_dir = pdir / "skills"
+                if not os.path.lexists(skills_dir) or _is_link_or_junction(skills_dir) or not skills_dir.is_dir():
+                    continue
+                if _has_link_between(jail, skills_dir):
+                    continue
+                # 1) Direct `<plugin>/skills/SKILL.md`
+                direct_md = skills_dir / "SKILL.md"
+                if os.path.lexists(direct_md) and not _is_link_or_junction(direct_md):
+                    resolved_md = direct_md.resolve(strict=False)
+                    if resolved_md.is_relative_to(jail):
+                        rel_jail = resolved_md.relative_to(jail).as_posix()
+                        if not _is_sensitive_path(ctx, resolved_md, rel_jail, base_root=jail, resolved_already=True):
+                            read_res = safe_read_regular_in_root(direct_md, jail, max_bytes=_SKILL_SCAN_BYTES)
+                            if read_res is not None:
+                                raw_bytes, _ = read_res
+                                meta, body = parse_frontmatter(_decode_bytes(raw_bytes), scan_bytes=_SKILL_SCAN_BYTES)
+                                raw_name = str(meta.get("name") or "").strip() or pent.name
+                                clean_name = _trim_redaction_safe(
+                                    ctx.redact(sanitize_untrusted_text(raw_name, single_line=True)),
+                                    _MAX_SKILL_NAME_CHARS,
+                                ).strip() or pent.name
+                                slug = _slugify_skill_id(clean_name) or _slugify_skill_id(pent.name)
+                                if slug:
+                                    raw_desc = str(meta.get("description") or "").strip() or _extract_fallback_description(body)
+                                    clean_desc = _trim_redaction_safe(
+                                        ctx.redact(sanitize_untrusted_text(raw_desc, single_line=True)),
+                                        _MAX_SKILL_DESC_CHARS,
+                                    ).strip()
+                                    out.append(
+                                        IndexedSkill(
+                                            skill_id=slug,
+                                            name=clean_name,
+                                            description=clean_desc,
+                                            disp_path=f"{_VIRTUAL_SKILL_PREFIX}{slug}/SKILL.md",
+                                            scope="workstation",
+                                            source_dir=f"{source_dir}:{pent.name}",
+                                            skill_dir=skills_dir.resolve(strict=False),
+                                            skill_md=resolved_md,
+                                        )
+                                    )
+                # 2) Nested `<plugin>/skills/<subskill>/SKILL.md`
+                nested = self._scan_skills_dir(
+                    ctx,
+                    skills_dir=skills_dir,
+                    base_root=jail,
+                    scope="workstation",
+                    source_dir=f"{source_dir}:{pent.name}",
+                )
+                out.extend(nested)
+            except OSError:
+                continue
+        return out
 
     def _scan_skills_dir(
         self,

@@ -115,7 +115,7 @@ def _create_dir_link_or_junction(link_path: Path, target_dir: Path) -> None:
             ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
             check=True,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
         )
     else:
         os.symlink(str(target_dir), str(link_path), target_is_directory=True)
@@ -329,7 +329,7 @@ class TestPR41SecurityFixes(unittest.TestCase):
                     for g_args in (["status", "-sb"], ["log", "-n", "1", "--oneline"], ["diff"]):
                         argv, eff_cwd, _ = exec_policy._build_git_argv(ctx, g_args, cwd_dir)
                         proc = subprocess.run(
-                            argv, cwd=str(eff_cwd), env=safe_env, capture_output=True, text=True, timeout=15
+                            argv, cwd=str(eff_cwd), env=safe_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15
                         )
                         self.assertEqual(proc.returncode, 0, (cwd_dir, g_args, proc.stderr))
 

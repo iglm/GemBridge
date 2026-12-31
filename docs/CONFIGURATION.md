@@ -107,6 +107,47 @@ Cloud web AI clients (Gemini Web, Claude Web, ChatGPT) do not natively read nest
 | `TASK_GATEWAY_SSE_MAX_GLOBAL` | `64` | `4..256` | Maximum concurrent SSE notification streams across the gateway. |
 | `TASK_GATEWAY_SSE_MAX_PER_SESSION` | `8` | `1..32` | Maximum concurrent SSE notification streams per MCP session. |
 | `TASK_GATEWAY_LIMIT_CONCURRENCY` | `256` | `64..1024` | ASGI concurrent request limit passed to `uvicorn`. |
-| `TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC` | `30.0` | `0..300` (sec) | Grace window for multi-tab OAuth refresh token rotation before family revocation triggers. |
+| `TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC` | `30.0` | `0..300` (sec) | Grace window for multi-tab OAuth refresh token rotation before family revocation triggers. Defaults to `90.0` when `TASK_GATEWAY_OAUTH_REFRESH_REUSE=1` (explicit values still win). |
+| `TASK_GATEWAY_OAUTH_REFRESH_REUSE` | `0` | `0` / `1` | Opt-in **"pair once, stay paired"** mode for single-user personal gateways. When enabled (`1`), a rotated refresh token replayed after the grace window mints a fresh pair in the same family instead of revoking the whole family (strict OAuth 2.1 §4.3.1 revocation remains the default when `0`); rotated rows stay until their own expiry instead of being pruned after 24h, refresh TTL extends to a 180-day sliding window (was 30 days), and the token-row cap rises from `500` to `2000`. Manual **Revoke** in `/ui` and rotating `TASK_GATEWAY_TOKEN` still invalidate grants immediately. Only enable on single-user gateways since it disables automatic stolen-refresh-token family revocation. |
 | `TASK_GATEWAY_HUB_SYNC_GRACE_SEC` | `25.0` | float (sec) | Wait window before long-running MCP Hub tool calls auto-promote into background `hub_*` jobs (sequential `mcp_hub_call(calls=[...])` batches enforce a `<= 45.0s` cumulative wall-clock ceiling and stop immediately upon async promotion). |
 | `TASK_GATEWAY_HUB_CACHE_TTL_SEC` | `86400` (24h) | float (sec; `0` disables) | Background SWR tool-cache refresh TTL for MCP Hub servers. See [`CACHED-TOOLS-REFRESH.md`](CACHED-TOOLS-REFRESH.md). |
+
+## Experimental: Custom Dispatch Workers & Event-Driven Board Auto-Reply
+
+> **Status: Experimental (OFF by default, local-file opt-in only).** No remote MCP tool or `/ui` API can edit `<home_dir>/collab_workers.json` or enable `auto_reply`; only the machine owner editing that local file directly can opt in.
+
+`<home_dir>/collab_workers.json` lets you plug any provider-neutral local stdio MCP tool (official research APIs, local LLM servers, or custom bridges) into `gembridge_dispatch` (`mode="ask" | "review" | "research"`) and optionally enable event-driven auto-reply on `collab_board` posts addressed to that worker:
+
+```json
+{
+  "workers": [
+    {
+      "id": "research-peer-1",
+      "label": "Local Research Peer",
+      "topology_peer": "peer-01",
+      "aliases": ["peer-1", "peer-01"],
+      "command": "python",
+      "args": ["/path/to/your_mcp_worker.py"],
+      "tool": "ask_tool",
+      "prompt_arg": "prompt",
+      "reply_field": "reply",
+      "research_tool": "deep_research_tool",
+      "research_reply_field": "report_md",
+      "auto_reply": true,
+      "allowed_senders": ["Antigravity", "human"],
+      "allow_auto_chain": false,
+      "max_auto_turns": 4,
+      "cooldown_sec": 20,
+      "max_hourly_runs": 20
+    }
+  ]
+}
+```
+
+### Mandatory Fail-Closed Safety Guardrails
+
+1. **Mandatory non-empty `allowed_senders`**: Setting `auto_reply: true` without an explicit `allowed_senders` list is ignored. Wildcards (`"*"`, `"all"`, `"any"`) are stripped and rejected. **Never add bots bridged to untrusted public group chats into `allowed_senders` unless you accept untrusted prompt text triggering that pure-text worker.**
+2. **Pure-text blast radius**: Auto-replies strictly call `mode="ask"`, never read `refs` files from posts, strip `TASK_GATEWAY_TOKEN` from child environments, wrap peer thread messages in explicit untrusted-data delimiters, and run `ctx.redact()` before persisting replies to `collab_board`.
+3. **Anti-ping-pong circuit breakers**: Auto-generated replies are stamped with `structured.auto_reply = "true"` and never trigger another auto-reply unless `allow_auto_chain: true` is set explicitly. Self-posts, `done`/`blocked` posts, and messages containing `[DONE]` or `[WAIT_CHIEF]` stop immediately.
+4. **Resource caps**: Each worker runs with concurrency `1` inside a bounded `max_workers=2` background pool (never blocking `POST /v1/collab/posts`), subject to `cooldown_sec` (5..600s), `max_auto_turns` per thread (1..20), and `max_hourly_runs` (1..120).
+

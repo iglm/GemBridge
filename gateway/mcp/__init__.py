@@ -71,6 +71,7 @@ class MCPServerRuntime:
         on_tool_result: Callable[..., None] | None = None,
         on_session_end: Callable[[str | None, str], None] | None = None,
         on_principal_revoke: Callable[[str | None], None] | None = None,
+        on_local_client_seen: Callable[[dict[str, Any]], None] | None = None,
         control_executor: concurrent.futures.Executor | None = None,
     ) -> None:
         self.oauth_store = oauth_store
@@ -99,6 +100,7 @@ class MCPServerRuntime:
         self.on_tool_result = on_tool_result
         self.on_session_end = on_session_end
         self.on_principal_revoke = on_principal_revoke
+        self.on_local_client_seen = on_local_client_seen
         self._control_executor = control_executor
 
         self._issued_sessions_lock = threading.Lock()
@@ -302,6 +304,45 @@ class MCPServerRuntime:
             if safe_author:
                 request.state.mcp_session_client_name = raw_cname
 
+    def record_local_client_activity(
+        self,
+        request: Request,
+        *,
+        method: str = "",
+        client_info_name: str = "",
+    ) -> None:
+        cb = self.on_local_client_seen
+        if not callable(cb):
+            return
+        ident = getattr(getattr(request, "state", None), "caller_identity", None)
+        pid = str(getattr(ident, "principal_id", "") or "")
+        if pid.startswith("oauth:"):
+            return
+        if (request.headers.get("x-gembridge-skip-presence") or "").strip() == "1":
+            return
+        raw_hdr = (request.headers.get("x-gembridge-client") or "").strip()
+        raw_transport_hdr = (request.headers.get("x-gembridge-transport") or "").strip().lower()
+        st_info = str(getattr(getattr(request, "state", None), "mcp_session_client_info_name", "") or "").strip()
+        st_name = str(getattr(getattr(request, "state", None), "mcp_session_client_name", "") or "").strip()
+        candidate = (client_info_name or "").strip() or st_info or raw_hdr or st_name or "Local MCP"
+        cleaned = " ".join(candidate.split())
+        cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127).strip()[:64] or "Local MCP"
+        transport = "stdio" if (raw_transport_hdr == "stdio" or raw_hdr.lower().startswith("local-stdio-")) else "http"
+        ep_path = str(getattr(getattr(request, "state", None), "mcp_endpoint_path", "/mcp") or "/mcp")
+        slug = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cleaned.lower()).strip("-")[:48] or "local-mcp"
+        try:
+            cb(
+                {
+                    "client_id": f"local:{slug}",
+                    "name": cleaned,
+                    "transport": transport,
+                    "endpoint": ep_path,
+                    "method": str(method or "").strip()[:48],
+                }
+            )
+        except Exception:
+            pass
+
     def forget_session_client_name(self, request: Request, session_id: str) -> None:
         if not session_id:
             return
@@ -447,6 +488,7 @@ def build_mcp_and_oauth_routes(
     on_tool_result: Callable[..., None] | None = None,
     on_session_end: Callable[[str | None, str], None] | None = None,
     on_principal_revoke: Callable[[str | None], None] | None = None,
+    on_local_client_seen: Callable[[dict[str, Any]], None] | None = None,
     control_executor: concurrent.futures.Executor | None = None,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
@@ -477,6 +519,7 @@ def build_mcp_and_oauth_routes(
         on_tool_result=on_tool_result,
         on_session_end=on_session_end,
         on_principal_revoke=on_principal_revoke,
+        on_local_client_seen=on_local_client_seen,
         control_executor=control_executor,
     )
     rt.bind_callbacks()

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 
 MAX_INIT_INSTRUCTIONS_CHARS = 1400
+_DEFERRED_TOOL_RECOVERY_HINT = "If tools hide after compaction, expand deferred GemBridge tools."
 
 
 def _seg_priority(seg: str, idx: int) -> int:
@@ -30,7 +31,7 @@ def _seg_priority(seg: str, idx: int) -> int:
         return 1
     if seg.startswith(("Orient in 1 call", "Edit with files_patch")):
         return 2
-    if seg.startswith("Recent local activity"):
+    if seg.startswith("Recent local activity") or seg == _DEFERRED_TOOL_RECOVERY_HINT:
         return 3
     return 4
 
@@ -124,6 +125,7 @@ def build_initialize_instructions(
             )
         else:
             hub_parts.append("Downstream writes allowed via Hub (use mcp_hub_call_ro for reads; batch via calls=[...]).")
+        hub_parts.append(_DEFERRED_TOOL_RECOVERY_HINT)
         joined_hub = " ".join(hub_parts)
         return joined_hub[:MAX_INIT_INSTRUCTIONS_CHARS]
     eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
@@ -270,6 +272,8 @@ def build_initialize_instructions(
             parts.append("NEVER run sleep; use job_submit/job_status(wait_sec=15).")
         if eff_desktop:
             parts.append("desktop_handoff enabled.")
+
+    parts.append(_DEFERRED_TOOL_RECOVERY_HINT)
 
     joined = " ".join(parts)
     if len(joined) > MAX_INIT_INSTRUCTIONS_CHARS:

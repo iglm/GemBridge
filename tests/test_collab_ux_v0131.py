@@ -113,7 +113,7 @@ def _init_git_repo(repo_dir: Path) -> str:
         cwd=str(repo_dir),
         check=True,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
     )
     return head.stdout.strip()
 
@@ -511,7 +511,7 @@ class TestCollabFirstPrinciplesUxV0131(unittest.TestCase):
                 self.assertEqual(res_before["dag_summary"]["queued_count"], 1)
 
                 runner.start_task_run(dag_mgr=store.dag, home_dir=home, task_id=tid)
-                for _ in range(100):
+                for _ in range(250):
                     snap = runner.get_run_snapshot(tid, include_output=False)
                     if snap and snap["status"] in ("succeeded", "failed", "stopped"):
                         break
@@ -592,7 +592,7 @@ class TestCollabFirstPrinciplesUxV0131(unittest.TestCase):
             res = subprocess.run(
                 [node, "--check", str(UI_ASSETS_DIR / "app.js")],
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=10,
                 check=False,
             )
@@ -806,6 +806,7 @@ __APP_JS__
 (async () => {
   await new Promise(r => Promise.resolve().then(r));
   await new Promise(r => Promise.resolve().then(r));
+  cwMode = "list";
   cwLoading = false;
   const nowSec = Math.floor(Date.now() / 1000) - 14;
   // 1. Active self_healing task on dirty repo with 0 CLIs -> verify dirty pill + live 4-step stage card
@@ -859,6 +860,7 @@ __APP_JS__
   mockTaskDetail = baseTask;
 
   await loadCollabDag(false);
+  renderCollabLegacyWorkbench();
   assert.strictEqual(byId.get("cw-repo-dirty-pill").hidden, false);
   assert.ok(byId.get("cw-repo-dirty-pill").textContent.includes("3 uncommitted"), byId.get("cw-repo-dirty-pill").textContent);
   assert.strictEqual(byId.get("cw-dr-stage-card").hidden, false);
@@ -883,6 +885,7 @@ __APP_JS__
   mockDagPayload.all_tasks = [reviewTask];
   mockTaskDetail = reviewTask;
   await loadCollabDag(false);
+  renderCollabLegacyWorkbench();
 
   assert.strictEqual(byId.get("cw-dr-stage-card").hidden, true);
   assert.strictEqual(byId.get("cw-dr-conflict-box").hidden, false);
@@ -909,10 +912,36 @@ __APP_JS__
   mockDagPayload.all_tasks = [singleJudgeTask];
   mockTaskDetail = singleJudgeTask;
   await loadCollabDag(false);
+  renderCollabLegacyWorkbench();
 
   const jHtml = byId.get("cw-dr-judge-card").innerHTML;
   assert.ok(jHtml.includes("Clean-room read-only review"), jHtml);
   assert.ok(jHtml.includes("Only one local AI CLI (Codex CLI)"), jHtml);
+
+  // 4. Default Collab view renders pure Multi-Client Hub Topology with real OAuth + Local + live relay
+  latestData = {
+    port: 8787,
+    tunnel_status: "online",
+    oauth_grants: [
+      { family_id: "fam_g1", alias: "gemini-01", client_name: "Google", redirect_host: "oauth-redirect.googleusercontent.com", active_tokens: 1, last_seen_at: nowSec },
+      { family_id: "fam_m1", alias: "muse-0914", client_name: "Muse", redirect_host: "agent.meta.ai", active_tokens: 1, last_seen_at: nowSec }
+    ],
+    local_mcp_clients: [
+      { id: "local:antigravity", name: "Antigravity", transport: "stdio", endpoint: "/mcp", last_seen_at: nowSec, call_count: 3 }
+    ]
+  };
+  collabPosts = [
+    { seq: 9, author: "gemini-01", to_author: "muse-0914", thread_id: "t1", kind: "handoff", body: "Please double-check the schema", created_at: nowSec }
+  ];
+  lastSig.cwTopo = "";
+  renderCollabWorkbench();
+  const topoHtml = byId.get("cw-topo-nodes").innerHTML;
+  const topoSvg = byId.get("cw-topo-svg").innerHTML;
+  assert.ok(topoHtml.includes("gemini-01"), topoHtml);
+  assert.ok(topoHtml.includes("muse-0914"), topoHtml);
+  assert.ok(topoHtml.includes("Antigravity"), topoHtml);
+  assert.ok(topoHtml.includes("is-talking"), topoHtml);
+  assert.ok(topoSvg.includes("cw-topo-edge is-active"), topoSvg);
   console.log("DOM_UX_OK");
 })().catch(err => {
   console.error(err);

@@ -425,7 +425,7 @@ class TestGHSA4x66AndSiblingRunners(unittest.TestCase):
                             cwd=str(eff_cwd),
                             env=safe_env,
                             capture_output=True,
-                            text=True,
+                            text=True, encoding="utf-8", errors="replace",
                             timeout=15,
                         )
                         self.assertEqual(proc.returncode, 0, f"git {g_args} failed: {proc.stderr}")
@@ -1072,7 +1072,7 @@ class TestFunnelMultiIngressKeepalive(unittest.TestCase):
                 ["103.84.155.153", "103.84.155.217"],
             )
         self.assertEqual(ok_cnt, 2)
-        self.assertEqual(
+        self.assertCountEqual(
             dialed,
             [
                 ("103.84.155.153", 443, "laptop-node1.tail15cfdd.ts.net"),
@@ -1080,6 +1080,89 @@ class TestFunnelMultiIngressKeepalive(unittest.TestCase):
             ],
         )
         self.assertTrue(all(p.startswith(b"HEAD /health HTTP/1.1\r\nHost: laptop-node1.tail15cfdd.ts.net\r\n") for p in sent_payloads))
+
+    def test_02_funnel_probe_runs_concurrently_and_aborts_on_shutdown(self) -> None:
+        from gateway import task_gateway
+
+        # 3 simulated 0.25s probes run concurrently in well under 0.65s (serial would take >= 0.75s)
+        barrier_hits = 0
+        barrier_lock = threading.Lock()
+        all_entered = threading.Event()
+
+        class _SlowTlsSock:
+            def settimeout(self, _t: float) -> None:
+                return None
+
+            def sendall(self, _data: bytes) -> None:
+                return None
+
+            def recv(self, _n: int) -> bytes:
+                return b"HTTP/1.1 200 OK\r\n\r\n"
+
+            def close(self) -> None:
+                return None
+
+        class _SlowSslCtx:
+            def wrap_socket(self, raw_sock, *, server_hostname: str):
+                _ = (raw_sock, server_hostname)
+                return _SlowTlsSock()
+
+        def _concurrent_connect(addr, timeout=6.0):
+            nonlocal barrier_hits
+            _ = timeout
+            with barrier_lock:
+                barrier_hits += 1
+                if barrier_hits >= 3:
+                    all_entered.set()
+            # All 3 workers must reach here concurrently rather than waiting serially
+            if not all_entered.wait(timeout=1.5):
+                raise OSError("serial execution detected")
+            return addr
+
+        with (
+            mock.patch("ssl.create_default_context", return_value=_SlowSslCtx()),
+            mock.patch("socket.create_connection", side_effect=_concurrent_connect),
+        ):
+            ok_cnt = task_gateway._probe_funnel_ingress_ips(
+                "laptop-node1.tail15cfdd.ts.net",
+                ["103.84.155.101", "103.84.155.102", "103.84.155.103"],
+                timeout_s=2.0,
+            )
+        self.assertEqual(ok_cnt, 3)
+
+        # Shutdown event aborts pending slow probes quickly without blocking on full timeout
+        sd = threading.Event()
+        release = threading.Event()
+
+        def _blocking_connect(addr, timeout=6.0):
+            _ = (addr, timeout)
+            release.wait(timeout=3.0)
+            raise OSError("aborted")
+
+        def _trigger_shutdown() -> None:
+            time.sleep(0.08)
+            sd.set()
+
+        t_sd = threading.Thread(target=_trigger_shutdown, daemon=True)
+        t_sd.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                mock.patch("ssl.create_default_context", return_value=_SlowSslCtx()),
+                mock.patch("socket.create_connection", side_effect=_blocking_connect),
+            ):
+                ok_abort = task_gateway._probe_funnel_ingress_ips(
+                    "laptop-node1.tail15cfdd.ts.net",
+                    ["103.84.155.101", "103.84.155.102"],
+                    timeout_s=5.0,
+                    shutdown_event=sd,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ok_abort, 0)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            release.set()
+            t_sd.join(timeout=1.0)
 
 
 if __name__ == "__main__":

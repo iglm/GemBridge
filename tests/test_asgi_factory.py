@@ -220,6 +220,8 @@ class TestAsgiFactory(unittest.TestCase):
                 env=base_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=20,
             )
             self.assertEqual(p1.returncode, 0, msg=f"Subprocess 1 failed:\nSTDOUT: {p1.stdout}\nSTDERR: {p1.stderr}")
@@ -250,6 +252,8 @@ class TestAsgiFactory(unittest.TestCase):
                 env=env2,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=20,
             )
             self.assertEqual(p2.returncode, 0, msg=f"Subprocess 2 failed:\nSTDOUT: {p2.stdout}\nSTDERR: {p2.stderr}")

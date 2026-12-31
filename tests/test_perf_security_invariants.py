@@ -383,7 +383,7 @@ class TestPerfSecurityInvariants(unittest.TestCase):
                 proc = subprocess.run(
                     ["cmd", "/c", "mklink", "/J", str(junc), str(outside)],
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=5,
                 )
                 has_dir_link = proc.returncode == 0

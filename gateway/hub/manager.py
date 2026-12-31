@@ -4241,7 +4241,7 @@ class McpHub:
             "max_timeout_sec": round(timeout, 1),
             "hint": (
                 f"Bridged MCP tool '{resolved_server}/{raw_tool}' is still running in background "
-                f"(underlying call NOT cancelled). Poll job_status(job_id='{job_id}', wait_sec=25) "
+                f"(underlying call NOT cancelled). Poll job_status(job_id='{job_id}', wait_sec=15) "
                 f"to retrieve the completed answer, or job_cancel(job_id='{job_id}') to stop it."
             ),
         }

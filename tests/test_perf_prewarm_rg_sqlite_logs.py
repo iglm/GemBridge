@@ -278,6 +278,16 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
                 seen_waits.append(float(req.query_params.get("wait_sec", "0")))
                 return JSONResponse({"ok": True, "job": {"id": "j1", "status": "running"}})
 
+            async def _fake_jobs_create(req):
+                body = json.loads((await req.body()).decode("utf-8"))
+                seen_waits.append(float(body.get("wait_sec", 0)))
+                return JSONResponse({"ok": True, "job_id": "j2", "status": "running"}, status_code=202)
+
+            async def _fake_procs_read(req):
+                body = json.loads((await req.body()).decode("utf-8"))
+                seen_waits.append(float(body.get("wait_sec", 0)))
+                return JSONResponse({"ok": True, "proc_id": "p1", "output": ""})
+
             routes = mcp_server.build_mcp_and_oauth_routes(
                 oauth_store=store,
                 workspace_root=Path(td),
@@ -291,7 +301,12 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
                 client_ip=lambda r: "127.0.0.1",
                 audit_event=lambda *a, **k: None,
                 max_body_bytes=1048576,
-                handlers={"jobs_get": _fake_jobs_get},
+                allow_shell=True,
+                handlers={
+                    "jobs_get": _fake_jobs_get,
+                    "jobs_create": _fake_jobs_create,
+                    "procs_read": _fake_procs_read,
+                },
             )
             app = Starlette(routes=routes)
             req = {
@@ -303,6 +318,25 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
             st, _ = asyncio.run(_asgi_post(app, "/mcp", req, tok))
             self.assertEqual(st, 200)
             self.assertEqual(seen_waits, [15.0])
+
+            # Non-stream job_submit and proc_manage(read) are also clamped to 15.0s
+            req_sub = {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "job_submit", "arguments": {"tool": "pytest", "args": [], "wait_sec": 25}},
+            }
+            st_sub, _ = asyncio.run(_asgi_post(app, "/mcp", req_sub, tok))
+            self.assertEqual(st_sub, 200)
+            req_proc = {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "proc_manage", "arguments": {"action": "read", "proc_id": "p1", "wait_sec": 25}},
+            }
+            st_proc, _ = asyncio.run(_asgi_post(app, "/mcp", req_proc, tok))
+            self.assertEqual(st_proc, 200)
+            self.assertEqual(seen_waits, [15.0, 15.0, 15.0])
 
             # Streaming SSE progressToken request preserves wait_sec=25
             req_sse = {
@@ -319,7 +353,7 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
                 _asgi_post(app, "/mcp", req_sse, tok, headers={"Accept": "text/event-stream, application/json"})
             )
             self.assertEqual(st_sse, 200)
-            self.assertEqual(seen_waits, [15.0, 25.0])
+            self.assertEqual(seen_waits, [15.0, 15.0, 15.0, 25.0])
 
     def test_windows_safe_log_rollover_cooldown_env_override_and_tail_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as td:

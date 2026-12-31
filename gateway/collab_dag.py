@@ -289,6 +289,8 @@ class CollabDagManager:
             "default_repo": "",
             "default_engine": "",
             "default_reviewer": "",
+            "default_reviewers": [],
+            "review_panel_size": 1,
             "auto_execute_chat": False,
             "auto_ai_review": False,
             "recent_repos": [],
@@ -301,6 +303,16 @@ class CollabDagManager:
         prefs["default_repo"] = kv.get("default_repo", "").strip()
         prefs["default_engine"] = kv.get("default_engine", "").strip()
         prefs["default_reviewer"] = kv.get("default_reviewer", "").strip()
+        try:
+            raw_revs = json.loads(kv.get("default_reviewers", "[]"))
+            if isinstance(raw_revs, list):
+                prefs["default_reviewers"] = [str(x).strip().lower() for x in raw_revs if str(x).strip()][:4]
+        except Exception:
+            prefs["default_reviewers"] = []
+        try:
+            prefs["review_panel_size"] = max(1, min(3, int(kv.get("review_panel_size", "1") or 1)))
+        except (TypeError, ValueError):
+            prefs["review_panel_size"] = 1
         prefs["auto_execute_chat"] = kv.get("auto_execute_chat", "0").strip().lower() in ("1", "true", "yes", "on")
         prefs["auto_ai_review"] = kv.get("auto_ai_review", "0").strip().lower() in ("1", "true", "yes", "on")
         try:
@@ -345,6 +357,8 @@ class CollabDagManager:
         default_repo: str | None = None,
         default_engine: str | None = None,
         default_reviewer: str | None = None,
+        default_reviewers: list[str] | None = None,
+        review_panel_size: int | None = None,
         auto_execute_chat: bool | None = None,
         auto_ai_review: bool | None = None,
     ) -> dict[str, Any]:
@@ -399,6 +413,26 @@ class CollabDagManager:
                         conn.execute(
                             "INSERT OR REPLACE INTO collab_cockpit_prefs (pref_key, pref_val) VALUES ('default_reviewer', ?)",
                             ("" if rev_clean == "auto" else rev_clean,),
+                        )
+                    if default_reviewers is not None:
+                        clean_revs: list[str] = []
+                        for item in default_reviewers[:4]:
+                            rc = str(item or "").strip().lower()
+                            if not rc or rc == "auto":
+                                continue
+                            if not (rc in VALID_AGENT_TARGETS or _SAFE_CUSTOM_AGENT_RE.fullmatch(rc)):
+                                raise ValueError(f"Invalid reviewer engine: {item!r}")
+                            if rc not in clean_revs:
+                                clean_revs.append(rc)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO collab_cockpit_prefs (pref_key, pref_val) VALUES ('default_reviewers', ?)",
+                            (json.dumps(clean_revs, ensure_ascii=False),),
+                        )
+                    if review_panel_size is not None:
+                        ps_val = max(1, min(3, int(review_panel_size)))
+                        conn.execute(
+                            "INSERT OR REPLACE INTO collab_cockpit_prefs (pref_key, pref_val) VALUES ('review_panel_size', ?)",
+                            (str(ps_val),),
                         )
                     if auto_ai_review is not None:
                         conn.execute(
@@ -1293,10 +1327,16 @@ class CollabDagManager:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
                     criteria = json.loads(row["criteria_json"] or "[]")
-                    if ev.get("changed_files"):
+                    verify_rc = row["verify_exit_code"]
+                    verify_ok = verify_rc is None or int(verify_rc) == 0
+                    if ev.get("changed_files") and verify_ok:
                         for c_item in criteria:
                             if isinstance(c_item, dict):
                                 c_item["passed"] = True
+                    elif not verify_ok:
+                        for c_item in criteria:
+                            if isinstance(c_item, dict):
+                                c_item["passed"] = False
                     eff_summary = sum_clean or str(row["summary"] or "") or f"Edited {len(ev.get('changed_files', []))} files in isolated worktree."
                     hist = json.loads(row["history_json"] or "[]")
                     hist.append(
@@ -1370,6 +1410,47 @@ class CollabDagManager:
         coder_engine = self._sanitize_text(str(review.get("coder_engine") or ""), field_name="coder_engine", max_chars=48)
         cross_checked = bool(review.get("cross_checked", True))
         review_mode = "cross_model" if cross_checked else "clean_room_same_engine"
+        raw_panel = review.get("panel") if isinstance(review.get("panel"), list) else []
+        clean_panel: list[dict[str, Any]] = []
+        for entry in raw_panel[:4]:
+            if not isinstance(entry, dict):
+                continue
+            pv = str(entry.get("verdict") or "caution").strip().lower()
+            if pv not in ("safe", "caution", "reject"):
+                pv = "caution"
+            p_item: dict[str, Any] = {
+                "reviewer": self._sanitize_text(str(entry.get("reviewer") or "judge"), field_name="panel reviewer", max_chars=48),
+                "reviewer_label": self._sanitize_text(str(entry.get("reviewer_label") or entry.get("reviewer") or "Judge"), field_name="panel label", max_chars=80),
+                "verdict": pv,
+                "cross_checked": bool(entry.get("cross_checked", True)),
+                "headline": self._sanitize_text(str(entry.get("headline") or ""), field_name="panel headline", max_chars=260),
+                "what_changed": [
+                    self._sanitize_text(str(x), field_name="panel change", max_chars=200)
+                    for x in (entry.get("what_changed") or [])[:4]
+                    if str(x).strip()
+                ],
+                "risks": [
+                    self._sanitize_text(str(x), field_name="panel risk", max_chars=200)
+                    for x in (entry.get("risks") or [])[:4]
+                    if str(x).strip()
+                ],
+                "fix_prompt": self._sanitize_text(str(entry.get("fix_prompt") or ""), field_name="panel fix", max_chars=360),
+                "elapsed_sec": round(float(entry.get("elapsed_sec") or 0.0), 1),
+            }
+            if entry.get("error"):
+                p_item["error"] = self._sanitize_text(str(entry.get("error")), field_name="panel error", max_chars=240)
+            clean_panel.append(p_item)
+
+        panel_size = max(1, min(4, int(review.get("panel_size") or (len(clean_panel) if clean_panel else 1))))
+        consensus = str(review.get("consensus") or ("single" if len(clean_panel) < 2 else "unanimous")).strip().lower()
+        if consensus not in ("single", "unanimous", "split"):
+            consensus = "single"
+        consensus_summary = self._sanitize_text(str(review.get("consensus_summary") or ""), field_name="consensus_summary", max_chars=240)
+        disagreements = [
+            self._sanitize_text(str(x), field_name="disagreement", max_chars=240)
+            for x in (review.get("disagreements") or [])[:4]
+            if str(x).strip()
+        ]
         now = time.time()
 
         with self._lock:
@@ -1384,7 +1465,7 @@ class CollabDagManager:
                     if not isinstance(ev, dict):
                         ev = {}
                     dsha = hashlib.sha1(str(ev.get("diff_text") or "").encode("utf-8")).hexdigest()[:12]
-                    ev["ai_review"] = {
+                    ai_rev_obj: dict[str, Any] = {
                         "verdict": verdict,
                         "reviewer": reviewer,
                         "reviewer_label": reviewer_label,
@@ -1398,6 +1479,13 @@ class CollabDagManager:
                         "diff_sha": dsha,
                         "reviewed_at": now,
                     }
+                    if clean_panel:
+                        ai_rev_obj["panel_size"] = panel_size
+                        ai_rev_obj["consensus"] = consensus
+                        ai_rev_obj["consensus_summary"] = consensus_summary
+                        ai_rev_obj["disagreements"] = disagreements
+                        ai_rev_obj["panel"] = clean_panel
+                    ev["ai_review"] = ai_rev_obj
                     hist = json.loads(row["history_json"] or "[]")
                     hist.append(
                         {

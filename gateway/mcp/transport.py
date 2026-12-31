@@ -40,6 +40,7 @@ log = logging.getLogger("gembridge.mcp")
 SSE_MAX_GLOBAL_STREAMS = 64
 SSE_MAX_SESSION_STREAMS = 8
 SSE_PING_INTERVAL_S = 15.0
+SSE_RETRY_MS = 3000
 MAX_ISSUED_SESSIONS = 1024
 UNAUTH_DELETE_RATE_WINDOW_S = 60.0
 UNAUTH_DELETE_MAX_PER_WINDOW = 30
@@ -732,6 +733,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                 request=request,
                 allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
             )
+        rt.record_local_client_activity(request, method="batch")
         responses: list[dict[str, Any]] = []
         neg_ver_batch: str | None = None
         try:
@@ -791,6 +793,12 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         return _SafeMCPJSONResponse(responses, status_code=200, headers=out_headers)
 
     method_name = payload.get("method", "unknown") if isinstance(payload, dict) else "invalid"
+    _init_cinfo_name = ""
+    if isinstance(payload, dict) and method_name == "initialize" and isinstance(payload.get("params"), dict):
+        _ci = payload["params"].get("clientInfo")
+        if isinstance(_ci, dict):
+            _init_cinfo_name = str(_ci.get("name") or "").strip()
+    rt.record_local_client_activity(request, method=str(method_name)[:48], client_info_name=_init_cinfo_name)
 
     # Streamable HTTP (MCP 2025-11-25) notifications/progress heartbeat streaming:
     # Activated strictly when the client supplies params._meta.progressToken on a single
@@ -1008,7 +1016,7 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
 
     async def _sse_stream():
         try:
-            yield ": connected\n\n"
+            yield f"retry: {SSE_RETRY_MS}\n: connected\n\n"
             while True:
                 if shutdown_event is not None and shutdown_event.is_set():
                     break

@@ -356,7 +356,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit async allowlisted command (<=600s); pass wait_sec=15..25 to long-poll instead of sleeping.",
+        "description": "Submit async allowlisted command (<=600s); pass wait_sec=10..15 to long-poll instead of sleeping.",
         "inputSchema": {
             "type": "object",
             "properties": {

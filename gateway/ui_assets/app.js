@@ -35,7 +35,7 @@ const openMemIds = new Set();
 const openHubDrawers = new Set();
 const procDrafts = new Map();
 
-let pairingState = { code: "", alias: "", maxProfile: "readonly", expiresAtMs: 0, timer: null };
+let pairingState = { code: "", alias: "", maxProfile: "readonly", replaceFamilyId: "", replaceAlias: "", expiresAtMs: 0, timer: null };
 let hubPresets = null;
 let hubPresetsLoading = false;
 let hubPresetsError = "";
@@ -67,19 +67,34 @@ const boardDraft = { scope: "global", thread_id: "default", kind: "directive", t
 let activeGrantFamilyId = "";
 let memDialogState = { mode: "create", id: "", seq: 0 };
 let lastAutoExpandedTrustKey = "";
+let updateCheckData = null;
+let updateCheckInFlight = false;
+let updateCheckAutoScheduled = false;
 
 let lastSig = {
   ovModes: "", glance: "", oauth: "", snippet: "",
   mounts: "", hub: "", hubPresets: "", toolsets: "", procsList: "", jobs: "",
   checkpoints: "", audit: "", obModes: "",
   memList: "", collabPosts: "", collabLeases: "", collabThreads: "",
-  cwCanvas: "", cwDrawer: "", cwAgents: ""
+  cwCanvas: "", cwDrawer: "", cwAgents: "", cwTopo: ""
 };
 
 let cwLoaded = false;
 let cwLoading = false;
 let cwStale = false;
-let cwMode = "list";
+let cwMode = "topo";
+let cwTopoSelectedId = "";
+let cwTopoResizeTimer = 0;
+let cwTopoCustomPos = {};
+let cwTopoLayout = null;
+let cwTopoDragState = null;
+let cwTopoSuppressClickUntil = 0;
+try {
+  const savedTopoPos = JSON.parse(localStorage.getItem("gembridge-topo-pos") || "{}");
+  if (savedTopoPos && typeof savedTopoPos === "object" && !Array.isArray(savedTopoPos)) {
+    cwTopoCustomPos = savedTopoPos;
+  }
+} catch (e) {}
 let cwFilter = "active";
 let cwGuideDismissed = false;
 let cwGridOn = true;
@@ -310,6 +325,29 @@ function normalizeHub(d) {
   return { servers, total_bridged_tools: total };
 }
 
+function applyRailCollapsed(collapsed, persist) {
+  const shell = document.getElementById("app-shell");
+  if (shell) shell.classList.toggle("is-rail-collapsed", !!collapsed);
+  const btn = document.getElementById("btn-rail-collapse");
+  if (btn) {
+    const lbl = collapsed ? "Expand sidebar" : "Collapse sidebar";
+    btn.setAttribute("aria-expanded", String(!collapsed));
+    btn.setAttribute("aria-label", lbl);
+    btn.title = lbl;
+  }
+  if (persist) {
+    try { localStorage.setItem("gembridge-rail", collapsed ? "collapsed" : "expanded"); } catch (e) {}
+  }
+  if (currentView === "collab" && cwMode === "canvas") {
+    try { applyCwPlaneTransform(); } catch (e) {}
+  } else if (currentView === "collab" && cwMode === "topo") {
+    lastSig.cwTopo = "";
+    setTimeout(() => {
+      if (currentView === "collab" && cwMode === "topo") renderCollabTopology();
+    }, 200);
+  }
+}
+
 function applyTheme(t, persist) {
   if (t !== "light" && t !== "sage" && t !== "dark") t = "light";
   document.documentElement.dataset.theme = t;
@@ -354,7 +392,15 @@ function setView(v) {
   }
   if (v === "collab") {
     cwNeedsInitialFit = true;
-    ensureCollabDagLoaded();
+    lastSig.cwTopo = "";
+    if (!collabLoaded || collabStale) {
+      loadCollab(false);
+    }
+    if (cwMode === "topo") {
+      renderCollabTopology();
+    } else {
+      ensureCollabDagLoaded();
+    }
   }
   if (v === "hub" && hubPresets === null && !hubPresetsLoading) {
     loadHubPresets(false);
@@ -409,7 +455,11 @@ function applyStaticLabels() {
   const A = L.aria || {};
   document.title = L.title;
   document.documentElement.lang = getLangMeta(currentLang).htmlLang;
-  Object.entries(L.nav).forEach(([k, v]) => setText("nav-lbl-" + k, v));
+  Object.entries(L.nav).forEach(([k, v]) => {
+    setText("nav-lbl-" + k, v);
+    const nb = document.querySelector('.nav-btn[data-view="' + k + '"]');
+    if (nb && v) nb.title = v;
+  });
   document.querySelector('[data-theme-btn="light"]').textContent = L.themes.light;
   document.querySelector('[data-theme-btn="sage"]').textContent = L.themes.sage;
   document.querySelector('[data-theme-btn="dark"]').textContent = L.themes.dark;
@@ -451,6 +501,7 @@ function applyStaticLabels() {
   setText("ob-title", L.obTitle);
   setText("ob-sub", L.obSub);
   applyCollabWorkbenchLabels(L);
+  applyUpdateLabels(L);
   setText("ob-s1-title", L.obS1Title);
   setText("ob-s1-desc", L.obS1Desc);
   document.getElementById("ob-ws-input").placeholder = L.obS1Ph;
@@ -986,6 +1037,7 @@ async function submitUiLogin(ev) {
     showToast(L.toastLoggedIn);
     startUiEventStream();
     await refresh(false);
+    scheduleInitialUpdateCheck();
     if (currentView === "hub") loadHubPresets(false);
     if (currentView === "memory") ensureMemoryViewLoaded();
   } catch (e) {
@@ -1195,8 +1247,12 @@ function renderPairingState() {
   copyBtn.hidden = false;
   codeEl.textContent = pairingState.code;
   if (aliasTagEl) {
-    aliasTagEl.hidden = !pairingState.alias;
-    aliasTagEl.textContent = pairingState.alias ? ("@" + pairingState.alias) : "";
+    const repLabel = pairingState.replaceAlias || pairingState.alias;
+    const hasTag = !!(pairingState.replaceFamilyId ? repLabel : pairingState.alias);
+    aliasTagEl.hidden = !hasTag;
+    aliasTagEl.textContent = pairingState.replaceFamilyId
+      ? ("\u21bb " + (L.pairReplaceTag || "Replace") + " @" + repLabel)
+      : (pairingState.alias ? ("@" + pairingState.alias) : "");
   }
   if (profileTagEl) {
     const showProf = !!pairingState.maxProfile;
@@ -1220,15 +1276,24 @@ function renderPairingState() {
   }
 }
 
-async function generatePairingCode(btnEl) {
+async function generatePairingCode(btnEl, opts) {
   if (btnEl) btnEl.disabled = true;
   try {
-    const aliasInput = document.getElementById("pairing-alias-input");
-    const rawAlias = aliasInput ? aliasInput.value.trim() : "";
-    const profileSel = document.getElementById("pairing-profile-select");
-    const maxProfile = (profileSel && profileSel.value) ? profileSel.value : "readonly";
-    const payload = { max_profile: maxProfile };
-    if (rawAlias) payload.alias = rawAlias;
+    const o = (opts && typeof opts === "object") ? opts : {};
+    const replaceFid = String(o.replaceFamilyId || "").trim();
+    const payload = {};
+    let rawAlias = "";
+    let maxProfile = "readonly";
+    if (replaceFid) {
+      payload.replace_family_id = replaceFid;
+    } else {
+      const aliasInput = document.getElementById("pairing-alias-input");
+      rawAlias = aliasInput ? aliasInput.value.trim() : "";
+      const profileSel = document.getElementById("pairing-profile-select");
+      maxProfile = (profileSel && profileSel.value) ? profileSel.value : "readonly";
+      payload.max_profile = maxProfile;
+      if (rawAlias) payload.alias = rawAlias;
+    }
     const res = await apiPost("/_local/api/oauth/pairing-code", payload);
     const code = String(res.code || "").trim();
     if (!code) throw new Error("Missing pairing code in response");
@@ -1241,10 +1306,22 @@ async function generatePairingCode(btnEl) {
     pairingState.code = code;
     pairingState.alias = String(res.alias || rawAlias || "").trim();
     pairingState.maxProfile = String(res.max_profile || maxProfile || "readonly").trim().toLowerCase();
+    pairingState.replaceFamilyId = String(res.replace_family_id || replaceFid || "").trim();
+    pairingState.replaceAlias = String(res.replace_alias || o.label || pairingState.alias || "").trim();
     pairingState.expiresAtMs = expMs;
     renderPairingState();
     pairingState.timer = setInterval(renderPairingState, 500);
-    showToast(tr().toastPairGenerated);
+    if (pairingState.replaceFamilyId) {
+      const targetName = pairingState.replaceAlias || pairingState.alias || pairingState.replaceFamilyId;
+      let copied = false;
+      try {
+        await copyText(code);
+        copied = true;
+      } catch (e) {}
+      showToast(t(copied ? "toastPairReconnectCopied" : "toastPairReconnect", { name: targetName, code }));
+    } else {
+      showToast(tr().toastPairGenerated);
+    }
   } finally {
     if (btnEl) btnEl.disabled = false;
   }
@@ -1618,6 +1695,7 @@ function renderOverview(d) {
                       '<option value="standard"' + (gProf === "standard" ? ' selected' : '') + '>' + esc(L.grantProfileStandard) + '</option>' +
                       '<option value="power"' + (gProf === "power" ? ' selected' : '') + '>' + esc(L.grantProfilePower) + '</option>' +
                     '</select>' +
+                    '<button type="button" class="btn btn-xs" data-action="grant-reconnect" data-family-id="' + esc(fid) + '" data-label="' + esc(labelForConfirm) + '">' + esc(L.grantReconnectBtn || "Reconnect") + '</button>' +
                     '<button type="button" class="btn btn-xs" data-action="grant-alias" data-family-id="' + esc(fid) + '" data-alias="' + esc(alias) + '" data-client-name="' + esc(cname) + '">' + esc(L.grantAliasBtn) + '</button>' +
                     '<button type="button" class="btn btn-danger btn-xs" data-action="grant-revoke" data-family-id="' + esc(fid) + '" data-label="' + esc(labelForConfirm) + '">' + esc(L.grantRevokeBtn) + '</button>' +
                   '</div>'
@@ -2645,6 +2723,9 @@ function renderChromeAndBadges(d) {
       memStale = true;
       collabStale = true;
       lastSig.memList = "";
+      if (currentView === "collab" && cwMode === "topo" && !collabLoading) {
+        loadCollab(false);
+      }
     }
   }
 
@@ -2661,14 +2742,28 @@ function renderChromeAndBadges(d) {
   const ds = (d && d.collab_dag_summary) || {};
   const bCollab = document.getElementById("nav-badge-collab");
   if (bCollab) {
+    const oc = (d && d.oauth) || {};
+    const grantsArr = Array.isArray(d && d.oauth_grants) && d.oauth_grants.length
+      ? d.oauth_grants
+      : (Array.isArray(oc.grants) ? oc.grants : []);
+    const visibleGrants = grantsArr.filter(g => !cwTopoIsZombieGrant(g));
+    const localArr = Array.isArray(d && d.local_mcp_clients) ? d.local_mcp_clients : [];
+    const connectedCnt = visibleGrants.length + localArr.length;
     const actCnt = Number(ds.actionable) || Number(ds.active_tasks) || 0;
-    bCollab.hidden = actCnt === 0;
-    bCollab.textContent = String(actCnt);
+    if (cwMode === "topo") {
+      bCollab.hidden = connectedCnt === 0;
+      bCollab.textContent = String(connectedCnt);
+      bCollab.classList.remove("warn");
+    } else {
+      bCollab.hidden = actCnt === 0;
+      bCollab.textContent = String(actCnt);
+      bCollab.classList.toggle("warn", actCnt > 0);
+    }
   }
   const dagSig = JSON.stringify(ds);
   if (dagSig !== lastDagSummarySig) {
     lastDagSummarySig = dagSig;
-    if (currentView === "collab") {
+    if (currentView === "collab" && cwMode !== "topo") {
       loadCollabDag(false);
     } else {
       cwStale = true;
@@ -2688,6 +2783,9 @@ function renderActiveView(d) {
   if (currentView === "overview") {
     renderOverview(d);
   } else if (currentView === "collab") {
+    if (cwMode === "topo" && !collabLoaded && !collabLoading) {
+      loadCollab(false);
+    }
     renderCollabWorkbench();
   } else if (currentView === "workspace") {
     renderWorkspace(d);
@@ -2705,14 +2803,15 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.13.1";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.14.3";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
   if (verEl) {
     verEl.textContent = shortVer;
-    verEl.title = fullVer;
+    verEl.title = t("upd.railVerTitle", { ver: fullVer });
   }
+  renderUpdatePill();
   setText("rail-port", (window.location.hostname || "127.0.0.1") + ":" + (d.port || ""));
   setText("rail-sync", fmtTime(Date.now() / 1000));
   syncVisibleView();
@@ -3599,6 +3698,7 @@ async function saveGrantAlias() {
   try {
     await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(activeGrantFamilyId) + "/alias", { alias });
     closeModal("grant-alias-dialog");
+    lastSig.cwTopo = "";
     showToast(L.toastGrantAliasSaved);
     refresh(false);
   } catch (e) {
@@ -3985,6 +4085,10 @@ async function loadCollab(showErrToast) {
       renderCollabLeases();
       renderCollabThreads();
       renderCollabPosts();
+      if (currentView === "collab" && cwMode === "topo") {
+        lastSig.cwTopo = "";
+        renderCollabTopology();
+      }
     }
   }
 }
@@ -4410,6 +4514,11 @@ document.addEventListener("click", async (ev) => {
   const actEl = ev.target.closest("[data-action]");
   if (!actEl) return;
   const act = actEl.dataset.action;
+  if (act === "toggle-rail-collapse") {
+    const shell = document.getElementById("app-shell");
+    applyRailCollapsed(!(shell && shell.classList.contains("is-rail-collapsed")), true);
+    return;
+  }
   const L = tr();
 
   if (act === "cancel-job" || act === "job-log") { ev.preventDefault(); ev.stopPropagation(); }
@@ -4424,6 +4533,29 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     if (act === "manual-refresh") { await refresh(true); return; }
+    if (act === "open-update-dialog") { openUpdateDialog(); return; }
+    if (act === "recheck-update") { await checkForUpdates(true, true); return; }
+    if (act === "upd-set-level") {
+      const lvl = String(actEl.dataset.level || "all");
+      await saveUpdatePreference({ notify_level: lvl });
+      return;
+    }
+    if (act === "upd-toggle-skip") {
+      const d = updateCheckData;
+      if (d && d.latest_version) {
+        const nextSkip = d.is_skipped ? "" : String(d.latest_version);
+        await saveUpdatePreference({ skip_version: nextSkip });
+      }
+      return;
+    }
+    if (act === "upd-copy-cmd") {
+      const cmd = String(actEl.dataset.cmd || "").trim();
+      if (cmd) {
+        await copyText(cmd);
+        showToast(t("upd.toastCopied", { cmd }));
+      }
+      return;
+    }
     if (act === "jump-view") { setView(actEl.dataset.view); return; }
     if (act === "dismiss-gemini-tip") {
       try { localStorage.setItem("gembridge-dismiss-gemini-tip", "1"); } catch (e) {}
@@ -5093,7 +5225,13 @@ document.addEventListener("click", async (ev) => {
     if (act === "cp-restore") { await triggerCheckpointRestore(actEl.dataset.id); return; }
     if (act === "diff-trigger-restore" && activeDiffCpId) { await triggerCheckpointRestore(activeDiffCpId); return; }
 
-    // OAuth Grant Alias & Single-Grant Revoke
+    // OAuth Grant Reconnect, Alias & Single-Grant Revoke
+    if (act === "grant-reconnect") {
+      const fid = actEl.dataset.familyId;
+      const lbl = actEl.dataset.label || fid || "client";
+      if (fid) await generatePairingCode(actEl, { replaceFamilyId: fid, label: lbl });
+      return;
+    }
     if (act === "grant-alias") {
       openGrantAliasDialog(actEl.dataset.familyId, actEl.dataset.alias, actEl.dataset.clientName);
       return;
@@ -5108,6 +5246,8 @@ document.addEventListener("click", async (ev) => {
       openConfirm(t("grantRevokeTitle", { name: lbl }), L.grantRevokeDesc, L.grantRevokeBtn, async () => {
         const res = await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/revoke", {});
         const revCnt = Number(res.revoked ?? 0);
+        if (cwTopoSelectedId === ("oauth:" + fid)) cwTopoSelectedId = "";
+        lastSig.cwTopo = "";
         showToast(revCnt > 0 ? t("toastGrantRevokedCount", { n: revCnt }) : L.toastGrantRevoked);
         refresh(false);
       });
@@ -5550,6 +5690,7 @@ if (uiLoginForm) {
 }
 
 wireAllDialogs();
+try { applyRailCollapsed(localStorage.getItem("gembridge-rail") === "collapsed", false); } catch (e) {}
 applyTheme(document.documentElement.dataset.theme || "light", false);
 applyStaticLabels();
 syncAuthGateUI();
@@ -5559,6 +5700,7 @@ syncMemorySubTabUI();
   refresh(false);
   startUiEventStream();
   loadCollabDag(false);
+  scheduleInitialUpdateCheck();
   if (currentView === "hub") {
     loadHubPresets(false);
   }
@@ -5584,6 +5726,383 @@ setInterval(() => {
 }, 1000);
 
 /* ==========================================================================
+   Non-Intrusive Update Check & Modal Controller
+   ========================================================================== */
+function scheduleInitialUpdateCheck() {
+  if (updateCheckAutoScheduled || uiLocked) return;
+  updateCheckAutoScheduled = true;
+  setTimeout(() => {
+    if (!uiLocked && !updateCheckData && !updateCheckInFlight) {
+      checkForUpdates(false, false);
+    }
+  }, 1800);
+}
+
+function applyUpdateLabels(L) {
+  const U = L.upd || {};
+  setText("upd-title", U.title || "GemBridge Updates");
+  setText("upd-sub", U.sub || "GemBridge never auto-downloads or runs updates silently. Review new releases and run an explicit upgrade command whenever you are ready.");
+  setText("upd-cur-lbl", U.curLbl || "Installed");
+  setText("upd-lat-lbl", U.latLbl || "Latest on PyPI");
+  setText("upd-level-lbl", U.levelLbl || "Remind me for");
+  setText("upd-lvl-all", U.levelAll || "All versions");
+  setText("upd-lvl-minor", U.levelMinor || "Minor & major only");
+  setText("upd-cmds-head", U.cmdsHead || "Upgrade commands (click to copy)");
+  setText("upd-release-link", U.releaseNotesBtn || "Release notes");
+  setText("upd-close-btn", U.closeBtn || "Close");
+  const recBtn = document.getElementById("upd-recheck-btn");
+  if (recBtn) {
+    recBtn.textContent = updateCheckInFlight ? (U.recheckingBtn || "Checking...") : (U.recheckBtn || "Check now");
+  }
+  renderUpdatePill();
+  const dlg = document.getElementById("update-dialog");
+  if (dlg && dlg.open) renderUpdateDialog();
+}
+
+function renderUpdatePill() {
+  const pill = document.getElementById("rail-update-pill");
+  if (!pill) return;
+  const d = updateCheckData;
+  const showBadge = !!(
+    d &&
+    d.ok &&
+    d.latest_version &&
+    (typeof d.badge_visible === "boolean"
+      ? d.badge_visible
+      : (d.update_available && !d.is_skipped && !d.filtered_by_level))
+  );
+  if (showBadge) {
+    pill.textContent = t("upd.railPill", { ver: d.latest_version });
+    pill.title = t("upd.railPillTitle", { ver: d.latest_version });
+    pill.hidden = false;
+  } else {
+    pill.hidden = true;
+  }
+}
+
+function _safeReleaseHref(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (s.startsWith("https://github.com/mingzi206-gh/GemBridge/releases")) {
+    return s;
+  }
+  return "https://github.com/mingzi206-gh/GemBridge/releases";
+}
+
+function _pickWhatsNewItems(d) {
+  if (!d) return [];
+  if (d.whats_new_source === "local" && d.whats_new_i18n && typeof d.whats_new_i18n === "object") {
+    const isZh = currentLang === "zh" || currentLang === "zh-TW";
+    if (isZh && Array.isArray(d.whats_new_i18n.zh) && d.whats_new_i18n.zh.length) {
+      return d.whats_new_i18n.zh;
+    }
+    if (Array.isArray(d.whats_new_i18n.en) && d.whats_new_i18n.en.length) {
+      return d.whats_new_i18n.en;
+    }
+  }
+  return Array.isArray(d.whats_new) ? d.whats_new : [];
+}
+
+function renderUpdateDialog() {
+  const U = tr().upd || {};
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.14.3";
+  const liveVer = (latestData && latestData.version) ? latestData.version : fallbackVer;
+  const d = updateCheckData;
+  const curVer = (d && d.current_version) ? d.current_version : liveVer;
+  setText("upd-cur-val", "v" + curVer);
+  setText("upd-lat-val", (d && d.latest_version) ? ("v" + d.latest_version) : "--");
+
+  const pill = document.getElementById("upd-state-pill");
+  if (pill) {
+    pill.className = "pill";
+    if (updateCheckInFlight) {
+      pill.textContent = U.stateChecking || "Checking...";
+      pill.classList.add("info");
+    } else if (!d) {
+      pill.textContent = U.stateChecking || "Checking...";
+    } else if (d.enabled === false) {
+      pill.textContent = U.stateDisabled || "Checks disabled";
+    } else if (!d.ok) {
+      pill.textContent = U.stateError || "Check failed";
+      pill.classList.add("warn");
+    } else if (d.update_available && d.is_skipped) {
+      pill.textContent = U.stateSkipped || "Skipped";
+    } else if (d.update_available && d.filtered_by_level) {
+      pill.textContent = U.statePatchIgnored || "Patch ignored";
+    } else if (d.update_available) {
+      pill.textContent = U.stateAvailable || "Update available";
+      pill.classList.add("warn");
+    } else {
+      pill.textContent = U.stateLatest || "Up to date";
+      pill.classList.add("ok");
+    }
+  }
+
+  const metaEl = document.getElementById("upd-meta-line");
+  if (metaEl) {
+    if (!d) {
+      metaEl.textContent = "";
+    } else if (d.enabled === false) {
+      metaEl.textContent = U.metaDisabled || "Update checks are turned off in local gateway settings.";
+    } else {
+      const parts = [];
+      if (d.checked_at) {
+        parts.push(t("upd.metaChecked", {
+          method: d.install_method || "pip",
+          time: fmtTime(d.checked_at)
+        }));
+      }
+      if (d.update_available && d.is_skipped && d.latest_version) {
+        parts.push(t("upd.metaSkipped", { ver: d.latest_version }));
+      } else if (d.update_available && d.filtered_by_level) {
+        parts.push(U.metaPatchIgnored || "Patch updates are muted; sidebar badge will reappear on the next minor or major release.");
+      }
+      if (d.install_method === "personal_adapter") parts.push(U.metaPersonal || "");
+      else if (d.install_method === "editable_source") parts.push(U.metaSource || "");
+      else if (d.install_method === "uvx_ephemeral") parts.push(U.metaUvx || "");
+      metaEl.textContent = parts.filter(Boolean).join(" ");
+    }
+  }
+
+  // What's new section (remote release notes for newer version, or local highlights for installed version)
+  const wnWrap = document.getElementById("upd-whatsnew-wrap");
+  const wnHead = document.getElementById("upd-whatsnew-head");
+  const wnList = document.getElementById("upd-whatsnew-list");
+  if (wnWrap && wnList) {
+    const wnItems = _pickWhatsNewItems(d);
+    if (wnItems.length) {
+      const wnVer = (d && d.whats_new_version) || String(curVer).split("-")[0];
+      if (wnHead) {
+        wnHead.textContent = (d && d.update_available)
+          ? t("upd.whatsNewVer", { ver: wnVer })
+          : t("upd.whatsNewCurrent", { ver: wnVer });
+      }
+      wnList.textContent = "";
+      wnItems.forEach((txt) => {
+        const li = document.createElement("li");
+        li.textContent = String(txt || "");
+        wnList.appendChild(li);
+      });
+      wnWrap.hidden = false;
+    } else {
+      wnWrap.hidden = true;
+    }
+  }
+
+  // Notification level + Skip this version controls
+  const curLevel = (d && d.notify_level === "minor") ? "minor" : "all";
+  const btnAll = document.getElementById("upd-lvl-all");
+  const btnMinor = document.getElementById("upd-lvl-minor");
+  if (btnAll) {
+    btnAll.setAttribute("aria-pressed", String(curLevel === "all"));
+    btnAll.disabled = updateCheckInFlight;
+  }
+  if (btnMinor) {
+    btnMinor.setAttribute("aria-pressed", String(curLevel === "minor"));
+    btnMinor.disabled = updateCheckInFlight;
+  }
+  const skipBtn = document.getElementById("upd-skip-btn");
+  if (skipBtn) {
+    if (d && d.ok && d.update_available && d.latest_version) {
+      skipBtn.hidden = false;
+      skipBtn.disabled = updateCheckInFlight;
+      skipBtn.textContent = d.is_skipped
+        ? t("upd.unskipVerBtn", { ver: d.latest_version })
+        : t("upd.skipVerBtn", { ver: d.latest_version });
+    } else {
+      skipBtn.hidden = true;
+    }
+  }
+
+  setDlgErr("upd-err", (d && !d.ok && d.error) ? d.error : "");
+
+  const linkEl = document.getElementById("upd-release-link");
+  if (linkEl) {
+    linkEl.href = _safeReleaseHref(d && (d.release_url || d.releases_url));
+  }
+
+  const recBtn = document.getElementById("upd-recheck-btn");
+  if (recBtn) {
+    recBtn.disabled = updateCheckInFlight || (d && d.enabled === false);
+    recBtn.textContent = updateCheckInFlight ? (U.recheckingBtn || "Checking...") : (U.recheckBtn || "Check now");
+  }
+
+  const listEl = document.getElementById("upd-cmd-list");
+  if (listEl) {
+    listEl.textContent = "";
+    const cmds = (d && Array.isArray(d.commands) && d.commands.length)
+      ? d.commands
+      : [
+          { id: "cli", label: "GemBridge CLI", cmd: "gembridge upgrade", recommended: true },
+          { id: "uv_tool", label: "uv tool", cmd: "uv tool upgrade gembridge", recommended: false },
+          { id: "uvx", label: "uvx", cmd: "uvx --refresh gembridge up", recommended: false },
+          { id: "pip", label: "pip", cmd: "pip install -U gembridge", recommended: false }
+        ];
+    cmds.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "upd-cmd-row" + (item.recommended ? " is-rec" : "");
+      const info = document.createElement("div");
+      info.className = "upd-cmd-info";
+      const head = document.createElement("div");
+      head.className = "upd-cmd-head";
+      const lbl = document.createElement("span");
+      lbl.className = "upd-cmd-lbl";
+      lbl.textContent = String(item.label || item.id || "");
+      head.appendChild(lbl);
+      if (item.recommended) {
+        const tag = document.createElement("span");
+        tag.className = "pill info";
+        tag.textContent = U.recTag || "Recommended";
+        head.appendChild(tag);
+      }
+      const code = document.createElement("code");
+      code.className = "upd-cmd-code";
+      code.textContent = String(item.cmd || "");
+      code.title = String(item.cmd || "");
+      info.appendChild(head);
+      info.appendChild(code);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-sm";
+      copyBtn.dataset.action = "upd-copy-cmd";
+      copyBtn.dataset.cmd = String(item.cmd || "");
+      copyBtn.textContent = U.copyBtn || "Copy";
+
+      row.appendChild(info);
+      row.appendChild(copyBtn);
+      listEl.appendChild(row);
+    });
+  }
+}
+
+async function checkForUpdates(force, notifyToast, _retried) {
+  if (uiLocked || (updateCheckInFlight && !_retried)) return;
+  updateCheckInFlight = true;
+  const dlg = document.getElementById("update-dialog");
+  if (dlg && dlg.open) renderUpdateDialog();
+  try {
+    let data = null;
+    if (force) {
+      const r = await fetch("/_local/api/update-check", {
+        method: "POST",
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-GemBridge-UI-CSRF": activeUiCsrf },
+        body: "{}"
+      });
+      if (r.status === 401) {
+        enterUiLoginGate(true);
+        return;
+      }
+      try { data = await r.json(); } catch (e) { data = null; }
+      if (r.status === 403 && !_retried && data && (data.error_code === "csrf_invalid" || /csrf/i.test(String(data.error || "")))) {
+        const refreshed = await refreshUiCsrfToken();
+        if (refreshed) {
+          return checkForUpdates(true, notifyToast, true);
+        }
+      }
+      if (!r.ok && (!data || typeof data !== "object")) {
+        throw new Error("HTTP " + r.status);
+      }
+    } else {
+      const r = await fetch("/_local/api/update-check", {
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      if (r.status === 401) {
+        enterUiLoginGate(true);
+        return;
+      }
+      if (r.ok) {
+        data = await r.json();
+      }
+    }
+    if (data && typeof data === "object") {
+      updateCheckData = data;
+      renderUpdatePill();
+      if (notifyToast) {
+        if (data.enabled === false) {
+          showToast(tr().upd.stateDisabled || "Update checks disabled");
+        } else if (!data.ok) {
+          showToast(data.error || (tr().upd.stateError || "Update check failed"));
+        } else if (data.update_available && data.latest_version) {
+          showToast(t("upd.toastAvailable", { ver: data.latest_version }));
+        } else if (data.latest_version) {
+          showToast(t("upd.toastUpToDate", { ver: data.latest_version }));
+        }
+      }
+    }
+  } catch (e) {
+    if (notifyToast) {
+      showToast(t("toastErr", { msg: (e && e.message) ? e.message : String(e) }));
+    }
+  } finally {
+    updateCheckInFlight = false;
+    if (dlg && dlg.open) renderUpdateDialog();
+  }
+}
+
+async function saveUpdatePreference(payload, _retried) {
+  if (uiLocked || (updateCheckInFlight && !_retried)) return;
+  updateCheckInFlight = true;
+  const dlg = document.getElementById("update-dialog");
+  if (dlg && dlg.open) renderUpdateDialog();
+  try {
+    const r = await fetch("/_local/api/update-check", {
+      method: "POST",
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-GemBridge-UI-CSRF": activeUiCsrf },
+      body: JSON.stringify(payload || {})
+    });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
+    let data = null;
+    try { data = await r.json(); } catch (e) { data = null; }
+    if (r.status === 403 && !_retried && data && (data.error_code === "csrf_invalid" || /csrf/i.test(String(data.error || "")))) {
+      const refreshed = await refreshUiCsrfToken();
+      if (refreshed) {
+        return saveUpdatePreference(payload, true);
+      }
+    }
+    if (!r.ok) {
+      throw new Error(resolveApiError(data, r.status));
+    }
+    if (data && typeof data === "object") {
+      updateCheckData = data;
+      renderUpdatePill();
+      const U = tr().upd || {};
+      if (Object.prototype.hasOwnProperty.call(payload || {}, "skip_version")) {
+        if (payload.skip_version) {
+          showToast(t("upd.toastSkipped", { ver: payload.skip_version }));
+        } else {
+          showToast(U.toastUnskipped || "Update reminder restored");
+        }
+      } else if (Object.prototype.hasOwnProperty.call(payload || {}, "notify_level")) {
+        showToast(payload.notify_level === "minor"
+          ? (U.toastLevelMinor || "Now reminding for minor and major releases only")
+          : (U.toastLevelAll || "Now reminding for all releases"));
+      }
+    }
+  } catch (e) {
+    showToast(t("toastErr", { msg: (e && e.message) ? e.message : String(e) }));
+  } finally {
+    updateCheckInFlight = false;
+    if (dlg && dlg.open) renderUpdateDialog();
+  }
+}
+
+function openUpdateDialog() {
+  renderUpdateDialog();
+  openModal("update-dialog");
+  if (!updateCheckData && !updateCheckInFlight) {
+    checkForUpdates(false, false);
+  }
+}
+
+/* ==========================================================================
    Multi-Agent Interactive DAG Collaboration Workbench Controller (v0.13.0)
    ========================================================================== */
 const CW_NODE_W = 268;
@@ -5594,6 +6113,12 @@ const CW_ROW_GAP = 30;
 function applyCollabWorkbenchLabels(L) {
   const C = L.cw || {};
   setText("rail-connect-agents-lbl", C.connectAgentBtn || "Connect Agent");
+  setText("cw-topo-title", C.topoTitle || "Multi-Client Hub Topology");
+  setText("cw-topo-sub", C.topoSub || "Live map of connected cloud AI chats and local IDEs. Review and decisions stay in your original chats.");
+  setText("cw-topo-reset-btn", C.topoResetBtn || "Reset layout");
+  setText("cw-topo-pair-btn", C.topoPairBtn || "Pair client");
+  setText("cw-topo-refresh-btn", L.refreshNow || "Refresh");
+  setText("cw-topo-open-board-btn", C.topoOpenBoardBtn || "Open message board");
   setText("cw-title", (L.nav && L.nav.collab) || "Collab");
   setText("cw-repo-bar-lbl", C.repoBarLbl || "Repo");
   setText("cw-btn-browse-repo", C.browseRepoBtn || "Browse...");
@@ -5601,6 +6126,12 @@ function applyCollabWorkbenchLabels(L) {
   setText("cw-engine-bar-lbl", C.workerBarLbl || "Worker");
   setText("cw-autochat-lbl", C.autoChatLbl || "Auto-run chat plans");
   setText("cw-autojudge-lbl", C.autoJudgeLbl || "AI cross-review");
+  const panelSzSel = document.getElementById("cw-panel-size");
+  if (panelSzSel && panelSzSel.options.length >= 3) {
+    panelSzSel.options[0].textContent = C.panelSizeOpt1 || "1 Judge";
+    panelSzSel.options[1].textContent = C.panelSizeOpt2 || "2 Judges";
+    panelSzSel.options[2].textContent = C.panelSizeOpt3 || "3 Judges";
+  }
   setText("cw-more-btn", C.moreMenuBtn || "More \u25BE");
   setText("cw-btn-clear-merged", C.clearMergedBtn || "Clear merged tasks");
   setText("cw-btn-show-guide", C.showGuideBtn || "Show quick usage tip");
@@ -5706,7 +6237,9 @@ function cwGetLivePhaseInfo(tk) {
       elapsedSec: pEl,
       phaseElapsedSec: pEl,
       detail: String((jm && jm.phase_detail) || ""),
-      engineLabel: String((jm && jm.reviewer_label) || "AI Judge")
+      engineLabel: String((jm && jm.reviewer_label) || "AI Judge"),
+      panelDone: Number((jm && jm.panel_done) || 0),
+      panelTotal: Number((jm && jm.panel_total) || 0)
     };
   }
   return null;
@@ -6055,7 +6588,786 @@ function fitCollabCanvas() {
   applyCwPlaneTransform();
 }
 
+function cwTopoParseTsMs(raw) {
+  if (raw === null || raw === undefined || raw === "") return 0;
+  const num = Number(raw);
+  if (isFinite(num) && num > 0) {
+    return num > 1e12 ? num : Math.round(num * 1000);
+  }
+  const parsed = Date.parse(String(raw));
+  return isFinite(parsed) ? parsed : 0;
+}
+
+function cwTopoAgo(tsMs, C) {
+  if (!tsMs || !isFinite(tsMs)) return "-";
+  const sec = Math.max(0, Math.round((Date.now() - tsMs) / 1000));
+  if (sec < 10) return C.topoJustNow || "just now";
+  if (sec < 60) return cwFmt(C.topoSecAgo || "{n}s ago", { n: sec });
+  const min = Math.round(sec / 60);
+  if (min < 60) return cwFmt(C.topoMinAgo || "{n}m ago", { n: min });
+  const hr = Math.round(min / 60);
+  if (hr < 24) return cwFmt(C.topoHourAgo || "{n}h ago", { n: hr });
+  return cwFmt(C.topoDayAgo || "{n}d ago", { n: Math.round(hr / 24) });
+}
+
+function cwTopoClassifyClient(info, C) {
+  if (info.isLocal) {
+    const rawName = String(info.name || "Local MCP");
+    const low = rawName.toLowerCase();
+    let glyph = rawName.trim().slice(0, 1).toUpperCase() || "L";
+    if (low.includes("antigravity")) glyph = "A";
+    else if (low.includes("claude")) glyph = "C";
+    else if (low.includes("codex") || low.includes("openai")) glyph = "X";
+    else if (low.includes("cursor")) glyph = "K";
+    const isStdio = String(info.transport || "").toLowerCase() === "stdio";
+    return {
+      vendor: "local",
+      glyph,
+      hostLabel: isStdio ? "Local · stdio MCP" : "Local · Loopback MCP",
+      roleLabel: isStdio ? (C.topoRoleStdio || "Local stdio") : (C.topoRoleLocalHttp || "Local MCP")
+    };
+  }
+  const rhost = String(info.redirectHost || "").trim().toLowerCase();
+  const cname = String(info.clientName || "").trim().toLowerCase();
+  const alias = String(info.alias || "").trim().toLowerCase();
+  const combo = rhost + " " + cname + " " + alias;
+  if (
+    rhost.includes("googleusercontent.com") ||
+    rhost.includes("gemini.google.com") ||
+    rhost.includes("vertexaisearch") ||
+    combo.includes("gemini") ||
+    cname === "google"
+  ) {
+    return {
+      vendor: "gemini",
+      glyph: "\u2726",
+      hostLabel: "Google · Gemini Web",
+      roleLabel: C.topoRoleOAuth || "OAuth 2.1"
+    };
+  }
+  if (rhost.includes("meta.ai") || combo.includes("muse")) {
+    return {
+      vendor: "muse",
+      glyph: "M",
+      hostLabel: rhost ? ("Muse · " + rhost) : "Muse · Web Agent",
+      roleLabel: C.topoRoleOAuth || "OAuth 2.1"
+    };
+  }
+  if (rhost.includes("claude.ai") || rhost.includes("anthropic") || combo.includes("claude")) {
+    return {
+      vendor: "claude",
+      glyph: "C",
+      hostLabel: "Anthropic · Claude",
+      roleLabel: C.topoRoleOAuth || "OAuth 2.1"
+    };
+  }
+  const dname = String(info.displayName || info.clientName || "MCP").trim();
+  return {
+    vendor: "peer",
+    glyph: dname.slice(0, 1).toUpperCase() || "M",
+    hostLabel: info.redirectHost || info.clientName || (info.isBoardPeer ? (C.topoRoleBoard || "Board peer") : "MCP Client"),
+    roleLabel: info.isBoardPeer ? (C.topoRoleBoard || "Board peer") : (C.topoRoleOAuth || "OAuth 2.1")
+  };
+}
+
+function cwTopoIsZombieGrant(g) {
+  if (!g || typeof g !== "object") return true;
+  const activeTokens = Number(g.active_tokens || 0);
+  if (activeTokens > 0) return false;
+  const lastSeenMs = cwTopoParseTsMs(g.last_seen_at || g.created_at);
+  return !lastSeenMs || (Date.now() - lastSeenMs) > 24 * 3600 * 1000;
+}
+
+function cwTopoBuildModel(d, posts, C) {
+  const nodes = [];
+  const seenIds = new Set();
+  const oc = (d && d.oauth) || {};
+  const rawGrants = Array.isArray(d && d.oauth_grants) && d.oauth_grants.length
+    ? d.oauth_grants
+    : (Array.isArray(oc.grants) && oc.grants.length ? oc.grants : []);
+  const fallbackClients = !rawGrants.length
+    ? (Array.isArray(d && d.oauth_clients) && d.oauth_clients.length
+      ? d.oauth_clients
+      : (Array.isArray(oc.clients) ? oc.clients : []))
+    : [];
+
+  const cloudSources = rawGrants.length ? rawGrants : fallbackClients;
+  cloudSources.forEach((g, idx) => {
+    if (!g || typeof g !== "object") return;
+    const fid = String(g.family_id || "").trim();
+    const cid = String(g.client_id || "").trim();
+    const uid = "oauth:" + (fid || cid || String(idx));
+    if (seenIds.has(uid)) return;
+    seenIds.add(uid);
+    const alias = String(g.alias || "").trim();
+    const cname = String(g.client_name || "MCP Client").trim();
+    const rhost = String(g.redirect_host || "").trim();
+    const shortId = (fid || cid).length > 14 ? ((fid || cid).slice(0, 8) + "...") : (fid || cid);
+    const displayName = alias || cname || shortId || ("Client " + (idx + 1));
+    const cls = cwTopoClassifyClient({
+      isLocal: false,
+      alias,
+      clientName: cname,
+      redirectHost: rhost,
+      displayName
+    }, C);
+    const lastSeenMs = cwTopoParseTsMs(g.last_seen_at || g.created_at);
+    const activeTokens = Number(g.active_tokens || 0);
+    // Keep the live star map clean: hide expired zero-token zombie grants inactive for >24h
+    // (they remain visible and manageable in Overview).
+    if (cwTopoIsZombieGrant(g)) {
+      return;
+    }
+    const keys = [alias, displayName, fid, cid].map(s => String(s || "").trim().toLowerCase()).filter(Boolean);
+    nodes.push({
+      id: uid,
+      familyId: fid,
+      alias,
+      kind: "cloud",
+      vendor: cls.vendor,
+      glyph: cls.glyph,
+      displayName,
+      hostLabel: cls.hostLabel,
+      roleLabel: cls.roleLabel,
+      redirectHost: rhost,
+      clientName: cname,
+      profile: String(g.max_profile || "inherit"),
+      activeTokens,
+      callCount: 0,
+      lastSeenMs,
+      isOnline: activeTokens > 0 || (lastSeenMs > 0 && (Date.now() - lastSeenMs) < 3600000),
+      matchKeys: keys,
+      edgeMode: "idle",
+      edgeDir: "none",
+      edgeTag: "",
+      stateText: C.topoStateConnected || "Connected",
+      recentPosts: []
+    });
+  });
+
+  const localClients = Array.isArray(d && d.local_mcp_clients) ? d.local_mcp_clients : [];
+  localClients.forEach((lc, idx) => {
+    if (!lc || typeof lc !== "object") return;
+    const rawId = String(lc.id || ("local:" + idx)).trim();
+    if (seenIds.has(rawId)) return;
+    seenIds.add(rawId);
+    let rawName = String(lc.name || "Local MCP").trim();
+    if (rawName.toLowerCase().startsWith("local-stdio-")) {
+      rawName = "Local IDE (" + rawName.slice("local-stdio-".length) + ")";
+    }
+    const cls = cwTopoClassifyClient({
+      isLocal: true,
+      name: rawName,
+      transport: lc.transport
+    }, C);
+    const lastSeenMs = cwTopoParseTsMs(lc.last_seen_at);
+    const isFresh = lastSeenMs > 0 && (Date.now() - lastSeenMs) < 30 * 60 * 1000;
+    const keys = [rawName, String(lc.name || ""), rawId.replace(/^local:/, "")].map(s => s.trim().toLowerCase()).filter(Boolean);
+    nodes.push({
+      id: rawId,
+      kind: "local",
+      vendor: cls.vendor,
+      glyph: cls.glyph,
+      displayName: rawName,
+      hostLabel: cls.hostLabel,
+      roleLabel: cls.roleLabel,
+      redirectHost: String(lc.endpoint || "/mcp"),
+      clientName: rawName,
+      profile: "local",
+      activeTokens: 0,
+      callCount: Number(lc.call_count || 0),
+      lastSeenMs,
+      isOnline: isFresh,
+      matchKeys: keys,
+      edgeMode: isFresh ? "local" : "idle",
+      edgeDir: "none",
+      edgeTag: isFresh ? (C.topoEdgeLocal || "Local direct") : "",
+      stateText: isFresh ? (C.topoStateLocalLive || "Local direct") : (C.topoStateConnected || "Connected"),
+      recentPosts: []
+    });
+  });
+
+  const sortedPosts = (Array.isArray(posts) ? posts.slice() : []).sort((a, b) => {
+    return (Number(b.seq) || cwTopoParseTsMs(b.created_at)) - (Number(a.seq) || cwTopoParseTsMs(a.created_at));
+  });
+
+  const normPeerKey = (raw) => {
+    const alnum = String(raw || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+    return alnum ? alnum.replace(/([a-z])0+(\d)/g, "$1$2") : "";
+  };
+
+  const findNodeByAuthor = (rawAuthor) => {
+    const q = String(rawAuthor || "").trim().toLowerCase();
+    if (!q || q === "human" || q === "local-ui" || q === "system" || q === "user") return null;
+    let hit = nodes.find(n => n.matchKeys.includes(q));
+    if (hit) return hit;
+    const normQ = normPeerKey(q);
+    if (!normQ) return null;
+    hit = nodes.find(n => n.matchKeys.some(k => {
+      const nk = normPeerKey(k);
+      return nk && (nk === normQ || (nk.length >= 4 && normQ.includes(nk)) || (normQ.length >= 4 && nk.includes(normQ)));
+    }));
+    if (hit) return hit;
+    const vendorHits = nodes.filter(n => n.vendor !== "peer" && q.includes(n.vendor));
+    if (vendorHits.length === 1) return vendorHits[0];
+    return null;
+  };
+
+  // Discover up to 4 active board peers that are not yet represented by OAuth or local entries
+  let extraPeers = 0;
+  const sixHoursMs = 6 * 3600 * 1000;
+  sortedPosts.forEach(p => {
+    if (extraPeers >= 4) return;
+    const author = String(p.author || "").trim();
+    const low = author.toLowerCase();
+    if (!author || low === "human" || low === "local-ui" || low === "system" || low === "user") return;
+    const tsMs = cwTopoParseTsMs(p.created_at);
+    if (tsMs && (Date.now() - tsMs) > sixHoursMs) return;
+    if (findNodeByAuthor(author)) return;
+    const pid = "peer:" + low.replace(/[^a-z0-9._-]+/g, "-");
+    if (seenIds.has(pid)) return;
+    seenIds.add(pid);
+    extraPeers++;
+    const cls = cwTopoClassifyClient({
+      isLocal: false,
+      isBoardPeer: true,
+      alias: author,
+      clientName: author,
+      displayName: author
+    }, C);
+    nodes.push({
+      id: pid,
+      kind: "peer",
+      vendor: cls.vendor,
+      glyph: cls.glyph,
+      displayName: author,
+      hostLabel: cls.hostLabel,
+      roleLabel: cls.roleLabel,
+      redirectHost: "",
+      clientName: author,
+      profile: "board",
+      activeTokens: 0,
+      callCount: 0,
+      lastSeenMs: tsMs,
+      isOnline: tsMs > 0 && (Date.now() - tsMs) < 30 * 60 * 1000,
+      matchKeys: [low],
+      edgeMode: "idle",
+      edgeDir: "none",
+      edgeTag: "",
+      stateText: C.topoStateConnected || "Connected",
+      recentPosts: []
+    });
+  });
+
+  // Arrange nodes cleanly so cloud clients sit nicely around the star (e.g. Gemini + Muse cross)
+  const cloudGemini = nodes.filter(n => n.kind === "cloud" && n.vendor === "gemini");
+  const cloudOther = nodes.filter(n => n.kind === "cloud" && n.vendor !== "gemini");
+  const localAndPeer = nodes.filter(n => n.kind !== "cloud");
+  const ordered = [];
+  if (cloudGemini.length && cloudOther.length) {
+    ordered.push(cloudGemini[0]);
+    ordered.push(cloudOther[0]);
+    for (let i = 1; i < cloudGemini.length; i++) ordered.push(cloudGemini[i]);
+    for (let i = 1; i < cloudOther.length; i++) ordered.push(cloudOther[i]);
+  } else {
+    ordered.push(...cloudGemini, ...cloudOther);
+  }
+  ordered.push(...localAndPeer);
+
+  const relays = [];
+  const activeWindowMs = 30 * 60 * 1000;
+  const threadLastNode = new Map();
+
+  // Build thread history chronologically so replying in the same thread identifies the peer
+  sortedPosts.slice().reverse().forEach(p => {
+    const src = findNodeByAuthor(p.author || p.principal_id);
+    const tid = String(p.thread_id || "default");
+    if (src) threadLastNode.set(tid + "::prev", threadLastNode.get(tid) || null);
+    if (src) threadLastNode.set(tid, src);
+  });
+
+  sortedPosts.forEach(p => {
+    const src = findNodeByAuthor(p.author || p.principal_id);
+    let dst = p.to_author ? findNodeByAuthor(p.to_author) : null;
+    const body = String(p.body || "").trim();
+    if (!dst && body) {
+      const mAt = body.match(/@([A-Za-z0-9_.-]{2,48})/);
+      if (mAt) {
+        const cand = findNodeByAuthor(mAt[1]);
+        if (cand && (!src || cand.id !== src.id)) dst = cand;
+      }
+    }
+    if (!dst && src) {
+      const tid = String(p.thread_id || "default");
+      const other = sortedPosts.find(q => {
+        if (q === p || String(q.thread_id || "default") !== tid) return false;
+        const nq = findNodeByAuthor(q.author || q.principal_id);
+        return nq && nq.id !== src.id;
+      });
+      if (other) dst = findNodeByAuthor(other.author || other.principal_id);
+    }
+
+    const tsMs = cwTopoParseTsMs(p.created_at);
+    const isRecent = tsMs > 0 && (Date.now() - tsMs) < activeWindowMs;
+    const snippet = body.replace(/\s+/g, " ").slice(0, 48);
+    const postSummary = {
+      seq: Number(p.seq) || 0,
+      author: src ? src.displayName : String(p.author || "agent"),
+      target: dst ? dst.displayName : String(p.to_author || ""),
+      kind: String(p.kind || "note"),
+      thread: String(p.thread_id || "default"),
+      snippet,
+      tsMs
+    };
+
+    if (src && src.recentPosts.length < 3) src.recentPosts.push(postSummary);
+    if (dst && dst !== src && dst.recentPosts.length < 3) dst.recentPosts.push(postSummary);
+
+    if (relays.length < 4 && (src || dst || postSummary.snippet)) {
+      relays.push({
+        srcNode: src,
+        dstNode: dst,
+        srcName: postSummary.author,
+        dstName: postSummary.target || (C.topoHubTitle || "GemBridge Hub"),
+        snippet,
+        tsMs,
+        isRecent
+      });
+    }
+
+    if (isRecent && src && src.edgeMode !== "active") {
+      src.edgeMode = "active";
+      src.edgeDir = "to-hub";
+      src.stateText = C.topoStateActive || "Talking via Hub";
+      src.edgeTag = dst
+        ? cwFmt(C.topoEdgeSent || "To {target} · {ago}", { target: dst.displayName, ago: cwTopoAgo(tsMs, C) })
+        : cwFmt(C.topoEdgePosted || "Posted · {ago}", { ago: cwTopoAgo(tsMs, C) });
+    }
+    if (isRecent && dst && dst !== src && dst.edgeMode !== "active") {
+      dst.edgeMode = "active";
+      dst.edgeDir = "from-hub";
+      dst.stateText = C.topoStateActive || "Talking via Hub";
+      dst.edgeTag = cwFmt(C.topoEdgeRecv || "From {source} · {ago}", {
+        source: src ? src.displayName : postSummary.author,
+        ago: cwTopoAgo(tsMs, C)
+      });
+    }
+  });
+
+  const cloudCount = ordered.filter(n => n.kind === "cloud").length;
+  const localCount = ordered.filter(n => n.kind === "local").length;
+  return { nodes: ordered, relays, cloudCount, localCount };
+}
+
+function cwTopoSaveCustomPos() {
+  try {
+    const keys = Object.keys(cwTopoCustomPos);
+    if (keys.length) {
+      localStorage.setItem("gembridge-topo-pos", JSON.stringify(cwTopoCustomPos));
+    } else {
+      localStorage.removeItem("gembridge-topo-pos");
+    }
+  } catch (e) {}
+  const resetBtn = document.getElementById("cw-topo-reset-btn");
+  if (resetBtn) resetBtn.hidden = Object.keys(cwTopoCustomPos).length === 0;
+}
+
+function cwTopoVendorSvg(vendor, glyph) {
+  if (vendor === "gemini") {
+    return '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+      '<path d="M12 2.2C12.9 7.4 16.6 11.1 21.8 12C16.6 12.9 12.9 16.6 12 21.8C11.1 16.6 7.4 12.9 2.2 12C7.4 11.1 11.1 7.4 12 2.2Z"/>' +
+    '</svg>';
+  }
+  if (vendor === "muse") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M5 17V8.5C5 6.8 7 6 8.2 7.2L12 11.2L15.8 7.2C17 6 19 6.8 19 8.5V17"/>' +
+      '<circle cx="12" cy="16.2" r="1.4" fill="currentColor" stroke="none"/>' +
+    '</svg>';
+  }
+  if (vendor === "claude") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">' +
+      '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9"/>' +
+    '</svg>';
+  }
+  if (vendor === "local") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/>' +
+      '<path d="M8 10l2.6 2.2L8 14.4M12.6 14.4h3.2"/>' +
+    '</svg>';
+  }
+  return '<span>' + esc(glyph || "M") + '</span>';
+}
+
+function cwTopoClampPos(x, y, W, H, padX, padYTop, padYBot) {
+  return {
+    x: Math.round(Math.min(W - padX, Math.max(padX, x))),
+    y: Math.round(Math.min(H - padYBot, Math.max(padYTop, y)))
+  };
+}
+
+function cwTopoCalcRadialEndpoints(hx, hy, hubR, sx, sy, satR) {
+  const dx = sx - hx;
+  const dy = sy - hy;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= hubR + satR + 6) {
+    return { visible: false, hx1: hx, hy1: hy, sx2: sx, sy2: sy, mx: (hx + sx) / 2, my: (hy + sy) / 2 };
+  }
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const hx1 = Math.round(hx + ux * hubR);
+  const hy1 = Math.round(hy + uy * hubR);
+  const sx2 = Math.round(sx - ux * satR);
+  const sy2 = Math.round(sy - uy * satR);
+  return {
+    visible: true,
+    hx1,
+    hy1,
+    sx2,
+    sy2,
+    mx: Math.round((hx1 + sx2) / 2),
+    my: Math.round((hy1 + sy2) / 2)
+  };
+}
+
+function cwTopoSyncLiveEdges() {
+  if (!cwTopoLayout) return;
+  const hub = cwTopoLayout.hub;
+  cwTopoLayout.sats.forEach(item => {
+    const geom = cwTopoCalcRadialEndpoints(hub.x, hub.y, hub.r, item.x, item.y, item.r);
+    if (item.lineEl) {
+      if (!geom.visible) {
+        item.lineEl.setAttribute("opacity", "0");
+      } else {
+        item.lineEl.removeAttribute("opacity");
+        const rev = item.edgeMode === "active" && item.edgeDir === "to-hub";
+        item.lineEl.setAttribute("x1", String(rev ? geom.sx2 : geom.hx1));
+        item.lineEl.setAttribute("y1", String(rev ? geom.sy2 : geom.hy1));
+        item.lineEl.setAttribute("x2", String(rev ? geom.hx1 : geom.sx2));
+        item.lineEl.setAttribute("y2", String(rev ? geom.hy1 : geom.sy2));
+      }
+    }
+    if (item.dot1El) {
+      item.dot1El.setAttribute("cx", String(geom.hx1));
+      item.dot1El.setAttribute("cy", String(geom.hy1));
+      item.dot1El.setAttribute("opacity", geom.visible ? "1" : "0");
+    }
+    if (item.dot2El) {
+      item.dot2El.setAttribute("cx", String(geom.sx2));
+      item.dot2El.setAttribute("cy", String(geom.sy2));
+      item.dot2El.setAttribute("opacity", geom.visible ? "1" : "0");
+    }
+    if (item.tagEl) {
+      item.tagEl.style.left = geom.mx + "px";
+      item.tagEl.style.top = geom.my + "px";
+      item.tagEl.style.opacity = geom.visible ? "1" : "0";
+    }
+  });
+}
+
+function renderCollabTopologyDetail(model, C) {
+  const box = document.getElementById("cw-topo-detail");
+  if (!box) return;
+  const node = cwTopoSelectedId ? model.nodes.find(n => n.id === cwTopoSelectedId) : null;
+  if (!node) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  const metricLabel = node.kind === "local" ? (C.topoDetailCalls || "Local calls") : (C.topoDetailTokens || "Active tokens");
+  const metricVal = node.kind === "local" ? String(node.callCount || 0) : String(node.activeTokens || 0);
+  const msgsHtml = node.recentPosts.length
+    ? node.recentPosts.map(m =>
+      '<div class="cw-topo-detail-msg">' +
+        '<div class="cw-topo-detail-msg-meta mono">' +
+          esc(m.author) + (m.target ? (' \u2192 ' + esc(m.target)) : '') + ' · ' + esc(cwTopoAgo(m.tsMs, C)) +
+        '</div>' +
+        '<div>' + esc(m.snippet || ("[" + m.kind + "]")) + '</div>' +
+      '</div>'
+    ).join("")
+    : '<div class="cw-topo-detail-msg">' + esc(C.topoDetailNoMsgs || "No shared board messages from this client yet.") + '</div>';
+
+  const L = tr();
+  const grantActsHtml = (node.kind === "cloud" && node.familyId)
+    ? '<div class="cw-topo-detail-acts">' +
+        '<button type="button" class="btn btn-xs" data-action="grant-reconnect" data-family-id="' + esc(node.familyId) + '" data-label="' + esc(node.displayName) + '">' + esc(L.grantReconnectBtn || "Reconnect") + '</button>' +
+        '<button type="button" class="btn btn-xs" data-action="grant-alias" data-family-id="' + esc(node.familyId) + '" data-alias="' + esc(node.alias || "") + '" data-client-name="' + esc(node.clientName || "") + '">' + esc(L.grantAliasBtn || "Rename") + '</button>' +
+        '<button type="button" class="btn btn-danger btn-xs" data-action="grant-revoke" data-family-id="' + esc(node.familyId) + '" data-label="' + esc(node.displayName) + '">' + esc(L.grantRevokeBtn || "Revoke") + '</button>' +
+      '</div>'
+    : '';
+
+  box.innerHTML =
+    '<div class="cw-topo-detail-head">' +
+      '<div>' +
+        '<div class="cw-topo-detail-title">' + esc(node.displayName) + ' <span class="cw-topo-sat-role">' + esc(node.roleLabel) + '</span></div>' +
+        '<div class="cw-topo-detail-sub mono">' + esc(node.hostLabel) + '</div>' +
+      '</div>' +
+      '<button type="button" class="btn btn-ghost btn-xs" data-action="cw-topo-close-detail" aria-label="Close">&times;</button>' +
+    '</div>' +
+    '<div class="cw-topo-detail-grid">' +
+      '<div><div class="cw-topo-detail-k">' + esc(C.topoDetailProfile || "Permission") + '</div><div class="cw-topo-detail-v mono">' + esc(node.profile) + '</div></div>' +
+      '<div><div class="cw-topo-detail-k">' + esc(metricLabel) + '</div><div class="cw-topo-detail-v mono">' + esc(metricVal) + '</div></div>' +
+      '<div><div class="cw-topo-detail-k">' + esc(C.topoDetailLastSeen || "Last active") + '</div><div class="cw-topo-detail-v mono">' + esc(cwTopoAgo(node.lastSeenMs, C)) + '</div></div>' +
+    '</div>' +
+    '<div class="cw-topo-detail-msgs">' +
+      '<div class="cw-topo-detail-sec">' + esc(C.topoDetailRecent || "Recent board messages") + '</div>' +
+      msgsHtml +
+    '</div>' +
+    grantActsHtml;
+}
+
+function renderCollabTopology() {
+  if (cwTopoDragState) return;
+  const topoView = document.getElementById("cw-topo-view");
+  if (!topoView) return;
+  topoView.hidden = false;
+
+  const stage = document.getElementById("cw-topo-stage");
+  const svgEl = document.getElementById("cw-topo-svg");
+  const nodesEl = document.getElementById("cw-topo-nodes");
+  const eventsEl = document.getElementById("cw-topo-events");
+  const countPill = document.getElementById("cw-topo-count-pill");
+  const resetBtn = document.getElementById("cw-topo-reset-btn");
+  if (!stage || !svgEl || !nodesEl) return;
+
+  const L = tr();
+  const C = L.cw || {};
+  const d = latestData || {};
+  const model = cwTopoBuildModel(d, collabPosts, C);
+  const hasCustomPos = Object.keys(cwTopoCustomPos).length > 0;
+  if (resetBtn) resetBtn.hidden = !hasCustomPos;
+
+  if (countPill) {
+    let txt = C.topoCountEmpty || "No clients connected yet";
+    if (model.cloudCount > 0 && model.localCount > 0) {
+      txt = cwFmt(C.topoCountBoth || "{cloud} cloud + {local} local connected", { cloud: model.cloudCount, local: model.localCount });
+    } else if (model.cloudCount > 0) {
+      txt = cwFmt(C.topoCountCloud || "{cloud} cloud connected", { cloud: model.cloudCount });
+    } else if (model.localCount > 0) {
+      txt = cwFmt(C.topoCountLocal || "{local} local connected", { local: model.localCount });
+    }
+    const isLive = model.nodes.length > 0;
+    countPill.classList.toggle("is-live", isLive);
+    countPill.innerHTML = '<span class="dot ' + (isLive ? 'ok' : 'idle') + '" aria-hidden="true"></span><span>' + esc(txt) + '</span>';
+  }
+
+  const rect = typeof stage.getBoundingClientRect === "function" ? stage.getBoundingClientRect() : { width: 1040, height: 580 };
+  const W = Math.max(540, Math.round(rect.width || stage.clientWidth || 1040));
+  const H = Math.max(460, Math.round(rect.height || stage.clientHeight || 580));
+
+  const sig = currentLang + "|" + W + "x" + H + "|" + cwTopoSelectedId + "|" +
+    JSON.stringify(cwTopoCustomPos) + "|" +
+    String(d.port || "") + "|" + String(d.tunnel_status || "") + "|" + String(d.public_url || "") + "|" +
+    JSON.stringify(model.nodes.map(n => [n.id, n.displayName, n.isOnline, n.edgeMode, n.edgeDir, n.edgeTag, n.lastSeenMs])) + "|" +
+    JSON.stringify(model.relays.map(r => [r.srcName, r.dstName, r.snippet, r.tsMs]));
+  if (sig === lastSig.cwTopo) return;
+  lastSig.cwTopo = sig;
+
+  const nCount = model.nodes.length;
+  const cx = Math.round(W / 2);
+  const cy = Math.round(nCount === 0 ? H * 0.40 : H * 0.47);
+  const isCompact = nCount >= 7 || W < 760;
+  const hubR = 59;
+  const satR = isCompact ? 37 : 41;
+  const rx = Math.min(310, Math.max(150, Math.round(W * 0.5 - 110)));
+  const ry = Math.min(205, Math.max(135, Math.round(H * 0.5 - 105)));
+
+  const savedHub = cwTopoCustomPos.__hub__;
+  const hubClamped = savedHub && isFinite(savedHub.dx) && isFinite(savedHub.dy)
+    ? cwTopoClampPos(cx + savedHub.dx, cy + savedHub.dy, W, H, 76, 68, 92)
+    : { x: cx, y: cy };
+  const hx = hubClamped.x;
+  const hy = hubClamped.y;
+
+  let angles = [];
+  if (nCount === 1) angles = [-Math.PI / 2];
+  else if (nCount === 2) angles = [Math.PI, 0];
+  else if (nCount === 3) angles = [-Math.PI / 2, Math.PI / 6, (5 * Math.PI) / 6];
+  else if (nCount === 4) angles = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+  else if (nCount === 5) angles = [-Math.PI / 2, 0, 0.25 * Math.PI, 0.75 * Math.PI, Math.PI];
+  else {
+    for (let i = 0; i < nCount; i++) {
+      angles.push(-Math.PI / 2 + (2 * Math.PI * i) / nCount);
+    }
+  }
+
+  svgEl.setAttribute("viewBox", "0 0 " + W + " " + H);
+  const svgParts = [
+    '<defs>' +
+      '<marker id="cw-topo-arr-active" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">' +
+        '<path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="var(--cw-topo-edge-active)"/>' +
+      '</marker>' +
+      '<marker id="cw-topo-arr-local" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">' +
+        '<path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="var(--cw-topo-edge-local)"/>' +
+      '</marker>' +
+    '</defs>'
+  ];
+  if (nCount > 0 && !hasCustomPos) {
+    svgParts.push('<ellipse class="cw-topo-orbit" cx="' + hx + '" cy="' + hy + '" rx="' + rx + '" ry="' + ry + '"/>');
+  }
+
+  const portNum = d.port || 8787;
+  const tunnelTag = (d.tunnel_status === "online" || d.tunnel_status === "running")
+    ? (C.topoHubFunnel || "Funnel online")
+    : (d.public_url ? (C.topoHubTunnel || "Public URL") : (C.topoHubLocalOnly || "Local loopback"));
+
+  const domParts = [
+    '<div class="cw-topo-hub" id="cw-topo-hub-node" data-drag-id="__hub__" style="left:' + hx + 'px;top:' + hy + 'px">' +
+      '<div class="cw-topo-hub-orb">' +
+        '<img src="/favicon.svg" alt="GemBridge" class="cw-topo-hub-ico" draggable="false">' +
+        '<span class="cw-topo-hub-pip" aria-hidden="true"></span>' +
+      '</div>' +
+      '<div class="cw-topo-hub-caption">' +
+        '<div class="cw-topo-hub-title">' + esc(C.topoHubTitle || "GemBridge Hub") + '</div>' +
+        '<div class="cw-topo-hub-meta mono">127.0.0.1:' + esc(portNum) + ' · ' + esc(tunnelTag) + '</div>' +
+        '<span class="cw-topo-hub-badge">' + esc(C.topoHubBadge || "Hub online · Shared board") + '</span>' +
+      '</div>' +
+    '</div>'
+  ];
+
+  const layoutSats = [];
+
+  model.nodes.forEach((node, idx) => {
+    const ang = angles[idx] || 0;
+    const defX = Math.round(cx + Math.cos(ang) * rx);
+    const defY = Math.round(cy + Math.sin(ang) * ry);
+    const custom = cwTopoCustomPos[node.id];
+    const pos = custom && isFinite(custom.dx) && isFinite(custom.dy)
+      ? cwTopoClampPos(cx + custom.dx, cy + custom.dy, W, H, 64, 52, 76)
+      : { x: defX, y: defY };
+    const sx = pos.x;
+    const sy = pos.y;
+    const geom = cwTopoCalcRadialEndpoints(hx, hy, hubR, sx, sy, satR);
+
+    const rev = node.edgeMode === "active" && node.edgeDir === "to-hub";
+    const x1 = rev ? geom.sx2 : geom.hx1;
+    const y1 = rev ? geom.sy2 : geom.hy1;
+    const x2 = rev ? geom.hx1 : geom.sx2;
+    const y2 = rev ? geom.hy1 : geom.sy2;
+    let markerAttr = "";
+    let edgeCls = "cw-topo-edge";
+    let anchorCls = "cw-topo-anchor";
+    if (node.edgeMode === "active") {
+      edgeCls += " is-active";
+      anchorCls += " is-active";
+      markerAttr = ' marker-end="url(#cw-topo-arr-active)"';
+    } else if (node.edgeMode === "local") {
+      edgeCls += " is-local";
+      anchorCls += " is-local";
+    }
+    const visAttr = geom.visible ? '' : ' opacity="0"';
+    svgParts.push(
+      '<line class="' + edgeCls + '" data-edge-idx="' + idx + '" x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '"' + markerAttr + visAttr + '/>' +
+      '<circle class="' + anchorCls + '" data-dot1-idx="' + idx + '" cx="' + geom.hx1 + '" cy="' + geom.hy1 + '" r="2.6"' + visAttr + '/>' +
+      '<circle class="' + anchorCls + '" data-dot2-idx="' + idx + '" cx="' + geom.sx2 + '" cy="' + geom.sy2 + '" r="2.6"' + visAttr + '/>'
+    );
+
+    if (node.edgeTag) {
+      const tagCls = node.edgeMode === "active" ? " is-active" : (node.edgeMode === "local" ? " is-local" : "");
+      domParts.push(
+        '<div class="cw-topo-edge-tag' + tagCls + '" data-tag-idx="' + idx + '" style="left:' + geom.mx + 'px;top:' + geom.my + 'px">' +
+          esc(node.edgeTag) +
+        '</div>'
+      );
+    }
+
+    const satCls = [
+      "cw-topo-sat",
+      isCompact ? "is-compact" : "",
+      node.edgeMode === "active" ? "is-talking" : "",
+      node.edgeMode === "local" ? "is-local-live" : "",
+      node.id === cwTopoSelectedId ? "is-selected" : ""
+    ].filter(Boolean).join(" ");
+
+    const vendorShort = node.vendor === "gemini" ? "Gemini"
+      : (node.vendor === "muse" ? "Muse"
+      : (node.vendor === "claude" ? "Claude" : node.roleLabel));
+    const timeOrState = node.edgeMode === "active"
+      ? node.stateText
+      : (node.lastSeenMs ? cwTopoAgo(node.lastSeenMs, C) : node.stateText);
+
+    domParts.push(
+      '<button type="button" class="' + satCls + '" data-action="cw-topo-select-node" data-node-id="' + esc(node.id) + '" data-drag-id="' + esc(node.id) + '" data-sat-idx="' + idx + '" style="left:' + sx + 'px;top:' + sy + 'px">' +
+        '<div class="cw-topo-sat-orb">' +
+          '<div class="cw-topo-sat-ico v-' + esc(node.vendor) + '" aria-hidden="true">' + cwTopoVendorSvg(node.vendor, node.glyph) + '</div>' +
+          '<span class="cw-topo-sat-dot' + (node.isOnline ? '' : ' is-idle') + '" aria-hidden="true"></span>' +
+        '</div>' +
+        '<div class="cw-topo-sat-label">' +
+          '<span class="cw-topo-sat-name">' + esc(node.displayName) + '</span>' +
+          '<span class="cw-topo-sat-meta mono">' + esc(vendorShort + " · " + timeOrState) + '</span>' +
+        '</div>' +
+      '</button>'
+    );
+
+    layoutSats.push({
+      idx,
+      id: node.id,
+      x: sx,
+      y: sy,
+      r: satR,
+      edgeMode: node.edgeMode,
+      edgeDir: node.edgeDir
+    });
+  });
+
+  if (nCount === 0) {
+    domParts.push(
+      '<div class="cw-topo-empty-hint">' +
+        '<div class="cw-topo-empty-title">' + esc(C.topoEmptyTitle || "Waiting for AI clients to connect") + '</div>' +
+        '<div class="cw-topo-empty-desc">' + esc(C.topoEmptyDesc || "Click Pair client to connect Gemini Web, Muse, or Claude Web.") + '</div>' +
+      '</div>'
+    );
+  }
+
+  svgEl.innerHTML = svgParts.join("");
+  nodesEl.innerHTML = domParts.join("");
+
+  const hubEl = document.getElementById("cw-topo-hub-node");
+  const satMap = new Map();
+  layoutSats.forEach(item => {
+    item.el = nodesEl.querySelector('[data-sat-idx="' + item.idx + '"]');
+    item.lineEl = svgEl.querySelector('[data-edge-idx="' + item.idx + '"]');
+    item.dot1El = svgEl.querySelector('[data-dot1-idx="' + item.idx + '"]');
+    item.dot2El = svgEl.querySelector('[data-dot2-idx="' + item.idx + '"]');
+    item.tagEl = nodesEl.querySelector('[data-tag-idx="' + item.idx + '"]');
+    satMap.set(item.id, item);
+  });
+  cwTopoLayout = {
+    W,
+    H,
+    cx,
+    cy,
+    hub: { id: "__hub__", x: hx, y: hy, r: hubR, el: hubEl },
+    sats: satMap
+  };
+
+  renderCollabTopologyDetail(model, C);
+
+  if (eventsEl) {
+    if (model.relays.length) {
+      eventsEl.innerHTML = model.relays.slice(0, 3).map(r =>
+        '<span class="cw-topo-ev">' +
+          '<span class="dot ' + (r.isRecent ? 'ok' : 'idle') + '" aria-hidden="true"></span>' +
+          '<strong>' + esc(r.srcName) + '</strong>' +
+          '<span class="cw-topo-ev-arrow">\u2192</span>' +
+          '<strong>' + esc(r.dstName) + '</strong>' +
+          (r.snippet ? ('<span>· ' + esc(r.snippet) + '</span>') : '') +
+          '<span class="cw-topo-ev-time mono">' + esc(cwTopoAgo(r.tsMs, C)) + '</span>' +
+        '</span>'
+      ).join("");
+    } else {
+      const hintTxt = (C.topoDragHint || "Drag any orb to arrange; click to inspect") + " · " +
+        (C.topoFootEmpty || "When connected web AIs or local IDEs exchange messages on the shared board, active links light up here automatically.");
+      eventsEl.innerHTML = '<span class="cw-topo-ev-empty">' + esc(hintTxt) + '</span>';
+    }
+  }
+}
+
 function renderCollabWorkbench() {
+  renderCollabTopology();
+}
+
+function renderCollabLegacyWorkbench() {
   const L = tr();
   const C = L.cw || {};
   const sel = document.getElementById("cw-batch-select");
@@ -6107,6 +7419,11 @@ function renderCollabWorkbench() {
   const autoJudgeSw = document.getElementById("cw-autojudge-switch");
   if (autoJudgeSw) {
     autoJudgeSw.setAttribute("aria-checked", String(!!(cwPrefs && cwPrefs.auto_ai_review)));
+  }
+  const panelSzEl = document.getElementById("cw-panel-size");
+  if (panelSzEl && document.activeElement !== panelSzEl) {
+    const pVal = Math.max(1, Math.min(3, Number((cwPrefs && cwPrefs.review_panel_size) || 1)));
+    panelSzEl.value = String(pVal);
   }
 
   const unifiedPool = cwAllTasks.length ? cwAllTasks : cwTasks;
@@ -6182,8 +7499,10 @@ function renderCollabWorkbench() {
   }
   if (metaTag) metaTag.hidden = true;
 
+  const tabTopo = document.getElementById("cw-tab-topo");
   const tabCanvas = document.getElementById("cw-tab-canvas");
   const tabList = document.getElementById("cw-tab-list");
+  if (tabTopo) tabTopo.setAttribute("aria-pressed", String(cwMode === "topo"));
   if (tabCanvas) tabCanvas.setAttribute("aria-pressed", String(cwMode === "canvas"));
   if (tabList) tabList.setAttribute("aria-pressed", String(cwMode === "list"));
   vp.hidden = cwMode !== "canvas";
@@ -6270,7 +7589,8 @@ function renderCollabWorkbench() {
       const vTxt = aiRev.verdict === "safe"
         ? (C.judgePillSafe || "AI Judge: Safe to merge")
         : (aiRev.verdict === "reject" ? (C.judgePillReject || "AI Judge: Do not merge") : (C.judgePillCaution || "AI Judge: Minor tweak suggested"));
-      judgeChip = '<span class="cw-foot-chip ' + vCls + '">' + esc(vTxt) + '</span>';
+      const pSuffix = (Number(aiRev.panel_size) >= 2) ? (" (" + Number(aiRev.panel_size) + "x)") : "";
+      judgeChip = '<span class="cw-foot-chip ' + vCls + '">' + esc(vTxt + pSuffix) + '</span>';
     }
     return '<div class="cw-list-row' + (isSel ? ' is-selected' : '') + '" data-action="cw-select-task" data-task-id="' + esc(tk.task_id) + '" data-batch-id="' + esc(tk.batch_id) + '">' +
       '<div class="cw-list-main">' +
@@ -6575,13 +7895,26 @@ function renderCollabDrawer() {
         '</select>';
       };
 
+      const canPanel = installedForJudge.length >= 2;
+      const panelBtnCount = canPanel
+        ? Math.min(3, Math.min(installedForJudge.length, Math.max(2, Number((cwPrefs && cwPrefs.review_panel_size) || 2))))
+        : 2;
+
       if (isJudgingNow) {
         const jStart = (phaseInfo && (phaseInfo.phaseStartedAt || phaseInfo.startedAt)) || 0;
         const jSec = cwLiveElapsedSec(jStart, phaseInfo ? phaseInfo.phaseElapsedSec : 0);
+        const pTotal = Number((phaseInfo && phaseInfo.panelTotal) || 0);
+        const pDone = Number((phaseInfo && phaseInfo.panelDone) || 0);
+        const pProgChip = pTotal >= 2
+          ? ('<span class="cw-foot-chip mono">' + esc(pDone + "/" + pTotal) + '</span>')
+          : '';
         judgeCard.className = "cw-judge-card";
         judgeCard.innerHTML =
           '<div class="cw-judge-top">' +
-            '<span class="cw-judge-verdict-pill">' + esc(C.judgeRunningTitle || "Independent AI Judge is auditing code changes...") + '</span>' +
+            '<div class="cw-judge-badges">' +
+              '<span class="cw-judge-verdict-pill">' + esc(C.judgeRunningTitle || "Independent AI Judge is auditing code changes...") + '</span>' +
+              pProgChip +
+            '</div>' +
             '<span class="cw-stage-timer mono" data-cw-live-start="' + esc(jStart) + '" data-cw-live-fallback="' + esc(jSec) + '">' + esc(jSec) + 's</span>' +
           '</div>' +
           '<p class="cw-ev-summary">' + esc(C.judgeRunningDesc || "Checking whether your goal was met and scanning for hidden bugs or unintended deletions so you do not need to read raw code.") + '</p>';
@@ -6596,26 +7929,80 @@ function renderCollabDrawer() {
         const bullets = wcList.concat(rkList);
         const fixPrompt = String(aiRev.fix_prompt || "").trim();
         const revName = aiRev.reviewer_label || aiRev.reviewer || "AI";
+        const panelItems = Array.isArray(aiRev.panel) ? aiRev.panel : [];
+        const isMultiPanel = panelItems.length >= 2;
+        const consensusChip = isMultiPanel
+          ? ('<span class="cw-judge-consensus ' + (aiRev.consensus === "unanimous" ? "is-unanimous" : "is-split") + '">' +
+              esc(cwFmt(
+                aiRev.consensus === "unanimous"
+                  ? (C.panelUnanimousBadge || "Unanimous ({count} judges)")
+                  : (C.panelSplitBadge || "Split panel ({count} judges)"),
+                { count: panelItems.length }
+              )) +
+            '</span>')
+          : '';
         const modeChip = aiRev.cross_checked
           ? ('<span class="cw-foot-chip">' + esc(C.crossCheckedBadge || "Independent cross-check") + '</span>')
           : ('<span class="cw-foot-chip is-clean-room">' + esc(C.cleanRoomBadge || "Clean-room read-only review") + '</span>');
-        const singleCliExplain = !aiRev.cross_checked
+        const singleCliExplain = !aiRev.cross_checked && !isMultiPanel
           ? ('<p class="cw-judge-mode-note">' + esc(cwFmt(
               C.singleCliJudgeNote || "Only one local AI CLI ({reviewer}) is detected on this PC, so GemBridge ran a fresh zero-memory read-only audit. Install a second CLI anytime for cross-model blind review.",
               { reviewer: revName }
             )) + '</p>')
           : '';
+        const disagreeItems = Array.isArray(aiRev.disagreements) ? aiRev.disagreements.filter(Boolean) : [];
+        const disagreeHtml = (isMultiPanel && disagreeItems.length)
+          ? ('<div class="cw-judge-disagree">' +
+              '<div class="cw-judge-disagree-head">' + esc(C.panelDisagreeTitle || "Judges disagreed (holding stricter verdict)") + '</div>' +
+              '<ul>' + disagreeItems.map(d => '<li>' + esc(d) + '</li>').join("") + '</ul>' +
+            '</div>')
+          : '';
+        const panelListHtml = isMultiPanel
+          ? ('<div class="cw-judge-panel-list">' +
+              panelItems.map(member => {
+                const mv = member.error ? "reject" : (member.verdict === "safe" ? "safe" : (member.verdict === "reject" ? "reject" : "caution"));
+                const mLabel = member.error
+                  ? (C.panelMemberErr || "Judge error")
+                  : (mv === "safe" ? (C.judgePillSafe || "Safe") : (mv === "reject" ? (C.judgePillReject || "Reject") : (C.judgePillCaution || "Caution")));
+                const mSec = Number(member.elapsed_sec || 0);
+                const mName = member.reviewer_label || member.reviewer || "Judge";
+                return '<div class="cw-judge-panel-item">' +
+                  '<div class="cw-judge-panel-row">' +
+                    '<span class="cw-judge-panel-name">' + esc(mName) + '</span>' +
+                    '<div class="cw-judge-panel-meta">' +
+                      '<span class="cw-foot-chip is-judge-' + mv + '">' + esc(mLabel) + '</span>' +
+                      (mSec > 0 ? ('<span class="cw-foot-chip mono">' + esc(mSec.toFixed(1)) + 's</span>') : '') +
+                    '</div>' +
+                  '</div>' +
+                  (member.error
+                    ? ('<p class="cw-judge-panel-err">' + esc(member.error) + '</p>')
+                    : (member.headline ? ('<p class="cw-judge-panel-hl">' + esc(member.headline) + '</p>') : '')) +
+                '</div>';
+              }).join("") +
+            '</div>')
+          : '';
+        const actBtnsHtml = installedForJudge.length
+          ? ('<div class="cw-judge-actions">' +
+              (canPanel
+                ? ('<button type="button" class="btn btn-xs" id="cw-run-panel" data-action="cw-run-panel">' + esc(cwFmt(C.rePanelBtn || "Re-run panel ({count})", { count: panelBtnCount })) + '</button>')
+                : '') +
+              '<button type="button" class="btn btn-ghost btn-xs" id="cw-run-judge" data-action="cw-run-judge">' + esc(C.reJudgeBtn || "Re-check") + '</button>' +
+            '</div>')
+          : '';
         judgeCard.innerHTML =
           '<div class="cw-judge-top">' +
             '<div class="cw-judge-badges">' +
               '<span class="cw-judge-verdict-pill is-' + v + '">' + esc(vLabel) + '</span>' +
+              consensusChip +
               '<span class="cw-foot-chip">' + esc((C.judgeByPrefix || "Judge: ") + revName) + '</span>' +
               modeChip +
             '</div>' +
-            (installedForJudge.length ? ('<button type="button" class="btn btn-ghost btn-xs" data-action="cw-run-judge">' + esc(C.reJudgeBtn || "Re-check") + '</button>') : '') +
+            actBtnsHtml +
           '</div>' +
           '<p class="cw-judge-headline">' + esc(aiRev.headline || "") + '</p>' +
+          disagreeHtml +
           (bullets.length ? ('<ul class="cw-judge-bullets">' + bullets.map(b => '<li>' + esc(b) + '</li>').join("") + '</ul>') : '') +
+          panelListHtml +
           singleCliExplain +
           ((fixPrompt && tk.status !== "accepted" && installedForJudge.length)
             ? ('<div class="cw-judge-fix-box">' +
@@ -6642,7 +8029,10 @@ function renderCollabDrawer() {
           (installedForJudge.length
             ? ('<div class="cw-judge-bar">' +
                 buildJudgeSelect() +
-                '<button type="button" class="btn btn-primary btn-xs" data-action="cw-run-judge">' + esc(C.runJudgeBtn || "Ask AI Judge to review") + '</button>' +
+                '<button type="button" class="btn btn-primary btn-xs" id="cw-run-judge" data-action="cw-run-judge">' + esc(C.runJudgeBtn || "Ask AI Judge to review") + '</button>' +
+                (canPanel
+                  ? ('<button type="button" class="btn btn-xs" id="cw-run-panel" data-action="cw-run-panel">' + esc(cwFmt(C.runPanelBtn || "Panel review ({count})", { count: panelBtnCount })) + '</button>')
+                  : '') +
               '</div>')
             : '');
       }
@@ -7003,11 +8393,15 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
     showToast(next ? (C.toastAutoJudgeOn || "Independent AI cross-review enabled automatically after edits") : (C.toastAutoJudgeOff || "Automatic AI cross-review turned off"));
     return true;
   }
-  if (act === "cw-run-judge") {
+  if (act === "cw-run-judge" || act === "cw-run-panel") {
     if (!cwSelectedTaskId) return true;
     const tidJ = cwSelectedTaskId;
+    const isPanel = act === "cw-run-panel";
     const jSel = document.getElementById("cw-dr-judge-sel");
-    const chosenRev = jSel ? jSel.value : "";
+    const chosenRev = (!isPanel && jSel) ? jSel.value : "";
+    const targetPanelSz = isPanel
+      ? Math.max(2, Math.min(3, Number((cwPrefs && cwPrefs.review_panel_size) || 2)))
+      : 1;
     cwJudgingTaskId = tidJ;
     lastSig.cwDrawer = "";
     renderCollabDrawer();
@@ -7015,13 +8409,16 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
       const res = await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(tidJ) + "/action", {
         op: "ai_review",
         reviewer: chosenRev,
+        panel_size: targetPanelSz,
         lang: currentLang
       });
       if (res.task && res.task.task_id === cwSelectedTaskId) {
         cwSelectedDetail = res.task;
       }
       await loadCollabDag(false);
-      showToast(C.toastJudgeDone || "Independent AI review completed");
+      showToast(isPanel
+        ? (C.toastPanelDone || "Multi-judge panel review completed")
+        : (C.toastJudgeDone || "Independent AI review completed"));
     } catch (e) {
       showToast(t("toastErr", { msg: e.message }));
     } finally {
@@ -7110,10 +8507,47 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
     return true;
   }
   if (act === "cw-set-mode") {
-    cwMode = actEl.dataset.cwMode === "canvas" ? "canvas" : "list";
-    if (cwMode === "canvas") cwNeedsInitialFit = true;
-    lastSig.cwCanvas = "";
-    renderCollabWorkbench();
+    cwMode = "topo";
+    lastSig.cwTopo = "";
+    renderCollabTopology();
+    return true;
+  }
+  if (act === "cw-topo-refresh") {
+    lastSig.cwTopo = "";
+    await Promise.all([refresh(true), loadCollab(false)]);
+    renderCollabTopology();
+    return true;
+  }
+  if (act === "cw-topo-pair") {
+    setView("overview");
+    const pairBtn = document.getElementById("btn-gen-pair");
+    if (pairBtn) await generatePairingCode(pairBtn);
+    return true;
+  }
+  if (act === "cw-topo-open-board") {
+    setMemorySubTab("board");
+    setView("memory");
+    return true;
+  }
+  if (act === "cw-topo-reset-pos") {
+    cwTopoCustomPos = {};
+    cwTopoSaveCustomPos();
+    lastSig.cwTopo = "";
+    renderCollabTopology();
+    return true;
+  }
+  if (act === "cw-topo-select-node") {
+    if (Date.now() < cwTopoSuppressClickUntil) return true;
+    const nid = actEl.dataset.nodeId || "";
+    cwTopoSelectedId = (cwTopoSelectedId === nid) ? "" : nid;
+    lastSig.cwTopo = "";
+    renderCollabTopology();
+    return true;
+  }
+  if (act === "cw-topo-close-detail") {
+    cwTopoSelectedId = "";
+    lastSig.cwTopo = "";
+    renderCollabTopology();
     return true;
   }
   if (act === "cw-refresh") {
@@ -7509,6 +8943,15 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
       }
     });
   }
+  const panelSizeSel = document.getElementById("cw-panel-size");
+  if (panelSizeSel) {
+    panelSizeSel.addEventListener("change", async () => {
+      const sz = Math.max(1, Math.min(3, Number(panelSizeSel.value) || 1));
+      await saveCwCockpitPrefs({ review_panel_size: sz });
+      const C = tr().cw || {};
+      showToast(cwFmt(C.toastPanelSizeSaved || "AI judge panel size set to {count}", { count: sz }));
+    });
+  }
   const quickForm = document.getElementById("cw-quick-form");
   if (quickForm) {
     quickForm.addEventListener("submit", async (ev) => {
@@ -7625,5 +9068,114 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
       drawer.style.width = w + "px";
     });
     window.addEventListener("mouseup", () => { resizing = false; });
+  }
+
+  const topoStage = document.getElementById("cw-topo-stage");
+  if (topoStage) {
+    topoStage.addEventListener("pointerover", (ev) => {
+      if (!cwTopoLayout) return;
+      const satEl = ev.target && ev.target.closest ? ev.target.closest(".cw-topo-sat") : null;
+      if (!satEl) return;
+      const item = cwTopoLayout.sats.get(satEl.dataset.nodeId || "");
+      if (item && item.lineEl) item.lineEl.classList.add("is-hover");
+    });
+    topoStage.addEventListener("pointerout", (ev) => {
+      if (!cwTopoLayout) return;
+      const satEl = ev.target && ev.target.closest ? ev.target.closest(".cw-topo-sat") : null;
+      if (!satEl) return;
+      if (ev.relatedTarget && satEl.contains(ev.relatedTarget)) return;
+      const item = cwTopoLayout.sats.get(satEl.dataset.nodeId || "");
+      if (item && item.lineEl) item.lineEl.classList.remove("is-hover");
+    });
+    topoStage.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || !cwTopoLayout) return;
+      const dragEl = ev.target && ev.target.closest ? ev.target.closest("[data-drag-id]") : null;
+      if (!dragEl) return;
+      const dragId = dragEl.dataset.dragId || "";
+      const target = dragId === "__hub__" ? cwTopoLayout.hub : cwTopoLayout.sats.get(dragId);
+      if (!target) return;
+      cwTopoDragState = {
+        id: dragId,
+        el: dragEl,
+        target,
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        origX: target.x,
+        origY: target.y,
+        moved: false
+      };
+      if (typeof dragEl.setPointerCapture === "function") {
+        try { dragEl.setPointerCapture(ev.pointerId); } catch (e) {}
+      }
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!cwTopoDragState || !cwTopoLayout) return;
+      if (ev.pointerId !== cwTopoDragState.pointerId) return;
+      const dx = ev.clientX - cwTopoDragState.startX;
+      const dy = ev.clientY - cwTopoDragState.startY;
+      if (!cwTopoDragState.moved && Math.hypot(dx, dy) < 4) return;
+      if (!cwTopoDragState.moved) {
+        cwTopoDragState.moved = true;
+        cwTopoDragState.el.classList.add("is-dragging");
+        const orbitEl = topoStage.querySelector(".cw-topo-orbit");
+        if (orbitEl) orbitEl.style.opacity = "0";
+      }
+      const isHub = cwTopoDragState.id === "__hub__";
+      const clamped = cwTopoClampPos(
+        cwTopoDragState.origX + dx,
+        cwTopoDragState.origY + dy,
+        cwTopoLayout.W,
+        cwTopoLayout.H,
+        isHub ? 76 : 64,
+        isHub ? 68 : 52,
+        isHub ? 92 : 76
+      );
+      cwTopoDragState.target.x = clamped.x;
+      cwTopoDragState.target.y = clamped.y;
+      cwTopoDragState.el.style.left = clamped.x + "px";
+      cwTopoDragState.el.style.top = clamped.y + "px";
+      cwTopoSyncLiveEdges();
+    });
+    const finishTopoDrag = (ev) => {
+      if (!cwTopoDragState || !cwTopoLayout) return;
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== cwTopoDragState.pointerId) return;
+      const st = cwTopoDragState;
+      cwTopoDragState = null;
+      st.el.classList.remove("is-dragging");
+      if (typeof st.el.releasePointerCapture === "function") {
+        try { st.el.releasePointerCapture(st.pointerId); } catch (e) {}
+      }
+      if (st.moved) {
+        cwTopoSuppressClickUntil = Date.now() + 260;
+        cwTopoCustomPos[st.id] = {
+          dx: Math.round(st.target.x - cwTopoLayout.cx),
+          dy: Math.round(st.target.y - cwTopoLayout.cy)
+        };
+        cwTopoSaveCustomPos();
+        lastSig.cwTopo = "";
+      }
+    };
+    window.addEventListener("pointerup", finishTopoDrag);
+    window.addEventListener("pointercancel", finishTopoDrag);
+    topoStage.addEventListener("click", (ev) => {
+      if (Date.now() < cwTopoSuppressClickUntil) return;
+      if (!cwTopoSelectedId) return;
+      if (ev.target && ev.target.closest && (ev.target.closest(".cw-topo-sat") || ev.target.closest(".cw-topo-detail"))) return;
+      cwTopoSelectedId = "";
+      lastSig.cwTopo = "";
+      renderCollabTopology();
+    });
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => {
+        if (currentView !== "collab" || cwMode !== "topo") return;
+        clearTimeout(cwTopoResizeTimer);
+        cwTopoResizeTimer = setTimeout(() => {
+          lastSig.cwTopo = "";
+          renderCollabTopology();
+        }, 60);
+      });
+      ro.observe(topoStage);
+    }
   }
 })();

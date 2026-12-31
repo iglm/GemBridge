@@ -56,6 +56,21 @@ from .oauth_i18n import (
     resolve_oauth_lang,
 )
 
+def _env_bool(name: str) -> bool:
+    return str(os.environ.get(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Opt-in "refresh reuse" mode (default OFF) for single-user Web-AI gateways.
+#   OFF: OAuth 2.1 §4.3.1 strict behavior: a rotated refresh token replayed after the grace
+#        window revokes its whole token family.
+#   ON : a stale refresh token (e.g. Web-AI retries minutes/hours later) mints a fresh pair
+#        in the same family instead of revoking everything. Rotated tombstones live until
+#        their own refresh expiry (180-day sliding TTL, 2000-row cap) and default grace is 90s.
+#        Prefer passing `refresh_reuse=...` into `OAuthStore` (as `init_context()` does from
+#        gateway.env / env_overrides) rather than relying solely on import-time os.environ.
+OAUTH_REFRESH_REUSE = _env_bool("TASK_GATEWAY_OAUTH_REFRESH_REUSE")
+
+
 def _default_refresh_grace_s() -> float:
     raw = os.environ.get("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip()
     if raw:
@@ -63,13 +78,13 @@ def _default_refresh_grace_s() -> float:
             return max(0.0, min(300.0, float(raw)))
         except ValueError:
             pass
-    return 30.0
+    return 90.0 if OAUTH_REFRESH_REUSE else 30.0
 
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
-OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
+OAUTH_REFRESH_TTL_S = (180 if OAUTH_REFRESH_REUSE else 30) * 86400  # sliding refresh lifetime
 OAUTH_REFRESH_GRACE_S = _default_refresh_grace_s()  # multi-tab refresh rotation grace window
-OAUTH_ROTATED_REPLAY_RETENTION_S = 86400.0  # keep rotated rows 24h for family replay detection
+OAUTH_ROTATED_REPLAY_RETENTION_S = 86400.0  # keep rotated rows 24h for family replay detection (strict mode)
 OAUTH_CODE_TTL_S = 300  # 5 minutes
 OAUTH_CSRF_TTL_S = 600  # 10 minutes
 OAUTH_PAIRING_TTL_S = 120  # 2 minutes
@@ -82,7 +97,7 @@ PAIRING_CODE_FAILURE_WINDOW_S = 600.0  # 10 minutes (sliding window)
 PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _PAIRING_CODE_RE = re.compile(r"^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$")
 MAX_OAUTH_CLIENTS = 200
-MAX_OAUTH_TOKENS = 500
+MAX_OAUTH_TOKENS = 2000 if OAUTH_REFRESH_REUSE else 500
 MAX_DCR_PER_IP_5M = 20
 MAX_FORM_BODY_BYTES = 32 * 1024
 SUPPORTED_TOKEN_AUTH_METHODS: tuple[str, ...] = ("none", "client_secret_post", "client_secret_basic")
@@ -168,6 +183,7 @@ VALID_GRANT_PROFILES: frozenset[str] = frozenset({"inherit", "power", "standard"
 
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 _SAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
+_SAFE_FAMILY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,128}$")
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset(
     {
         "javascript",
@@ -398,11 +414,33 @@ class OAuthStore:
         api_token: str,
         *,
         refresh_grace_sec: float | None = None,
+        refresh_reuse: bool | None = None,
+        refresh_ttl_sec: int | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         self.db_path = db_path
         self.api_token_fp = _sha256_hex(api_token)
-        eff_grace = OAUTH_REFRESH_GRACE_S if refresh_grace_sec is None else refresh_grace_sec
-        self.refresh_grace_sec = max(0.0, float(eff_grace))
+        self._explicit_refresh_reuse = refresh_reuse
+        self._explicit_refresh_ttl_sec = refresh_ttl_sec
+        self._explicit_max_tokens = max_tokens
+        eff_reuse = bool(OAUTH_REFRESH_REUSE if refresh_reuse is None else refresh_reuse)
+        self.refresh_reuse = eff_reuse
+        if refresh_grace_sec is None:
+            if refresh_reuse is not None and not os.environ.get("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip():
+                eff_grace = 90.0 if eff_reuse else 30.0
+            else:
+                eff_grace = OAUTH_REFRESH_GRACE_S
+        else:
+            eff_grace = refresh_grace_sec
+        self.refresh_grace_sec = max(0.0, min(300.0, float(eff_grace)))
+        if refresh_ttl_sec is None:
+            self.refresh_ttl_sec = (180 if eff_reuse else 30) * 86400 if refresh_reuse is not None else OAUTH_REFRESH_TTL_S
+        else:
+            self.refresh_ttl_sec = max(3600, int(refresh_ttl_sec))
+        if max_tokens is None:
+            self.max_tokens = (2000 if eff_reuse else 500) if refresh_reuse is not None else MAX_OAUTH_TOKENS
+        else:
+            self.max_tokens = max(50, int(max_tokens))
         # Strict lock hierarchy: `_db_lock` (SQLite write transactions) may acquire
         # `_cache_lock` (memory-only, microsecond critical sections), NEVER the reverse.
         self._cache_lock = threading.Lock()
@@ -425,6 +463,36 @@ class OAuthStore:
         self._access_cache: collections.OrderedDict[str, tuple[float, float, str, dict[str, Any]]] = collections.OrderedDict()
         self._on_revoke_callbacks: list[Callable[..., Any]] = []
         self._init_db()
+
+    def _is_refresh_reuse(self) -> bool:
+        if self._explicit_refresh_reuse is not None:
+            return bool(self._explicit_refresh_reuse)
+        return bool(OAUTH_REFRESH_REUSE)
+
+    def _effective_refresh_ttl_sec(self) -> int:
+        if self._explicit_refresh_ttl_sec is not None:
+            return self.refresh_ttl_sec
+        if self._explicit_refresh_reuse is not None:
+            return self.refresh_ttl_sec
+        return (180 * 86400) if OAUTH_REFRESH_REUSE else OAUTH_REFRESH_TTL_S
+
+    def _effective_max_tokens(self) -> int:
+        if self._explicit_max_tokens is not None:
+            return self.max_tokens
+        if self._explicit_refresh_reuse is not None:
+            return self.max_tokens
+        return 2000 if OAUTH_REFRESH_REUSE else MAX_OAUTH_TOKENS
+
+    def _prune_grace_cache_locked(self, now: float) -> None:
+        if len(self._grace_cache) <= 128:
+            return
+        stale = [k for k, v in self._grace_cache.items() if v[0] < now]
+        for k in stale:
+            self._grace_cache.pop(k, None)
+        if len(self._grace_cache) > 256:
+            overflow = sorted(self._grace_cache.items(), key=lambda item: item[1][0])[: len(self._grace_cache) - 256]
+            for k, _ in overflow:
+                self._grace_cache.pop(k, None)
 
     def get_mutation_seq(self) -> int:
         """Return the monotonic mutation sequence counter (memory-only, never touches SQLite)."""
@@ -542,7 +610,9 @@ class OAuthStore:
                     api_token_fp TEXT NOT NULL,
                     expires_at REAL NOT NULL,
                     alias TEXT NOT NULL DEFAULT '',
-                    max_profile TEXT NOT NULL DEFAULT 'inherit'
+                    max_profile TEXT NOT NULL DEFAULT 'inherit',
+                    replace_family_id TEXT NOT NULL DEFAULT '',
+                    replace_same_alias INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
                     access_hash TEXT PRIMARY KEY,
@@ -571,7 +641,8 @@ class OAuthStore:
                     code_hash TEXT PRIMARY KEY,
                     expires_at INTEGER NOT NULL,
                     alias TEXT NOT NULL DEFAULT '',
-                    max_profile TEXT NOT NULL DEFAULT 'inherit'
+                    max_profile TEXT NOT NULL DEFAULT 'inherit',
+                    replace_family_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS pairing_code_failures (
                     failed_at REAL NOT NULL
@@ -593,6 +664,10 @@ class OAuthStore:
                 conn.execute("ALTER TABLE oauth_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
             if "max_profile" not in ccols:
                 conn.execute("ALTER TABLE oauth_codes ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
+            if "replace_family_id" not in ccols:
+                conn.execute("ALTER TABLE oauth_codes ADD COLUMN replace_family_id TEXT NOT NULL DEFAULT ''")
+            if "replace_same_alias" not in ccols:
+                conn.execute("ALTER TABLE oauth_codes ADD COLUMN replace_same_alias INTEGER NOT NULL DEFAULT 0")
             gcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_grants)").fetchall()}
             if "max_profile" not in gcols:
                 conn.execute("ALTER TABLE oauth_grants ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
@@ -603,6 +678,8 @@ class OAuthStore:
                 conn.execute("ALTER TABLE pairing_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
             if "max_profile" not in pcols:
                 conn.execute("ALTER TABLE pairing_codes ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
+            if "replace_family_id" not in pcols:
+                conn.execute("ALTER TABLE pairing_codes ADD COLUMN replace_family_id TEXT NOT NULL DEFAULT ''")
             tcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_tokens)").fetchall()}
             if "rotated_at" not in tcols:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN rotated_at REAL NOT NULL DEFAULT 0")
@@ -825,7 +902,9 @@ class OAuthStore:
         self,
         ttl_sec: int = OAUTH_PAIRING_TTL_S,
         alias: str = "",
-        max_profile: str = PAIRING_DEFAULT_MAX_PROFILE,
+        max_profile: str | None = PAIRING_DEFAULT_MAX_PROFILE,
+        *,
+        replace_family_id: str = "",
     ) -> dict[str, Any]:
         """Mint a one-time pairing code, read-only by default (M-371).
 
@@ -836,22 +915,67 @@ class OAuthStore:
         """
         ttl = max(1, min(600, int(ttl_sec)))
         clean_alias = validate_client_alias(alias)
-        clean_profile = normalize_grant_profile(
-            max_profile, default=PAIRING_DEFAULT_MAX_PROFILE, strict=True
+        clean_replace_fid = str(replace_family_id or "").strip()
+        if clean_replace_fid and not _SAFE_FAMILY_ID_RE.fullmatch(clean_replace_fid):
+            raise ValueError("Invalid replace_family_id.")
+        # M-371: omitted profile fails closed to readonly, except replace
+        # pairing which inherits the existing grant profile (upstream).
+        explicit_profile = (
+            normalize_grant_profile(max_profile, default=PAIRING_DEFAULT_MAX_PROFILE, strict=True)
+            if max_profile is not None
+            else None
         )
         raw_chars = "".join(secrets.choice(PAIRING_CODE_ALPHABET) for _ in range(8))
         formatted = f"{raw_chars[:4]}-{raw_chars[4:]}"
         now = time.time()
         expires_at = int(math.ceil(now + ttl))
         code_hash = _sha256_hex(raw_chars)
+        replace_alias = ""
         with self._db_lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                eff_alias = clean_alias
+                eff_profile = explicit_profile if explicit_profile is not None else PAIRING_DEFAULT_MAX_PROFILE
+                if clean_replace_fid:
+                    grow = conn.execute(
+                        """
+                        SELECT g.family_id, g.alias, g.client_name, g.max_profile
+                        FROM oauth_grants g
+                        WHERE g.family_id = ?
+                          AND EXISTS (
+                              SELECT 1 FROM oauth_tokens t
+                              WHERE t.family_id = g.family_id
+                                AND t.refresh_expires_at >= ?
+                                AND t.api_token_fp = ?
+                                AND t.rotated_at = 0
+                          )
+                        """,
+                        (clean_replace_fid, now, self.api_token_fp),
+                    ).fetchone()
+                    if not grow:
+                        conn.rollback()
+                        raise KeyError(f"Unknown OAuth grant: {clean_replace_fid}")
+                    target_alias = str(grow["alias"] or "").strip() or _auto_grant_alias(
+                        str(grow["client_name"] or ""),
+                        clean_replace_fid,
+                    )
+                    replace_alias = target_alias
+                    if not eff_alias:
+                        try:
+                            eff_alias = validate_client_alias(target_alias)
+                        except ValueError:
+                            eff_alias = ""
+                    if explicit_profile is None:
+                        eff_profile = normalize_grant_profile(grow["max_profile"], default="inherit", strict=False)
                 conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", (now,))
                 conn.execute(
-                    "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at, alias, max_profile) VALUES (?, ?, ?, ?)",
-                    (code_hash, expires_at, clean_alias, clean_profile),
+                    """
+                    INSERT OR REPLACE INTO pairing_codes
+                      (code_hash, expires_at, alias, max_profile, replace_family_id)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (code_hash, expires_at, eff_alias, eff_profile, clean_replace_fid),
                 )
                 conn.execute(
                     """
@@ -872,8 +996,10 @@ class OAuthStore:
             "code": formatted,
             "expires_at": expires_at,
             "ttl_sec": ttl,
-            "alias": clean_alias,
-            "max_profile": clean_profile,
+            "alias": eff_alias,
+            "max_profile": eff_profile,
+            "replace_family_id": clean_replace_fid,
+            "replace_alias": replace_alias,
         }
 
     def is_pairing_code_locked(self) -> bool:
@@ -893,16 +1019,13 @@ class OAuthStore:
         finally:
             conn.close()
 
-    def consume_pairing_code_with_meta(self, raw: str) -> tuple[bool, str, str]:
-        # Malformed submissions cannot be a pairing code (e.g. a mistyped
-        # master token), so they neither count toward nor trigger the
-        # lockout. Only format-valid wrong/expired/replayed codes count:
-        # those are the guesses that could ever succeed.
+    def consume_pairing_code_full(self, raw: str) -> dict[str, Any]:
+        empty = {"ok": False, "alias": "", "max_profile": "inherit", "replace_family_id": ""}
         if not isinstance(raw, str):
-            return False, "", "inherit"
+            return empty
         cleaned = re.sub(r"[\s\-]+", "", raw).upper()
         if not _PAIRING_CODE_RE.match(cleaned):
-            return False, "", "inherit"
+            return empty
         now = time.time()
         code_hash = _sha256_hex(cleaned)
         with self._db_lock:
@@ -924,9 +1047,9 @@ class OAuthStore:
                     # attempts cannot extend the window indefinitely. The
                     # caller audits this as pairing_code_locked (no code).
                     conn.commit()
-                    return False, "", "inherit"
+                    return empty
                 row = conn.execute(
-                    "SELECT expires_at, alias, max_profile FROM pairing_codes WHERE code_hash = ?",
+                    "SELECT expires_at, alias, max_profile, replace_family_id FROM pairing_codes WHERE code_hash = ?",
                     (code_hash,),
                 ).fetchone()
                 conn.execute("DELETE FROM pairing_codes WHERE code_hash = ? OR expires_at < ?", (code_hash, now))
@@ -936,7 +1059,7 @@ class OAuthStore:
                         (now,),
                     )
                     conn.commit()
-                    return False, "", "inherit"
+                    return empty
                 # Success resets the failure counter.
                 conn.execute("DELETE FROM pairing_code_failures")
                 conn.commit()
@@ -946,12 +1069,24 @@ class OAuthStore:
                 except ValueError:
                     stored_alias = ""
                 stored_profile = normalize_grant_profile(row["max_profile"], default="inherit", strict=False)
-                return True, stored_alias, stored_profile
+                stored_replace_fid = str(row["replace_family_id"] or "").strip()
+                if stored_replace_fid and not _SAFE_FAMILY_ID_RE.fullmatch(stored_replace_fid):
+                    stored_replace_fid = ""
+                return {
+                    "ok": True,
+                    "alias": stored_alias,
+                    "max_profile": stored_profile,
+                    "replace_family_id": stored_replace_fid,
+                }
             except Exception:
                 conn.rollback()
                 raise
             finally:
                 conn.close()
+
+    def consume_pairing_code_with_meta(self, raw: str) -> tuple[bool, str, str]:
+        res = self.consume_pairing_code_full(raw)
+        return bool(res["ok"]), str(res["alias"]), str(res["max_profile"])
 
     def consume_pairing_code_with_alias(self, raw: str) -> tuple[bool, str]:
         ok, alias, _ = self.consume_pairing_code_with_meta(raw)
@@ -1207,9 +1342,15 @@ class OAuthStore:
         scope: str,
         alias: str = "",
         max_profile: str = "inherit",
+        replace_family_id: str = "",
+        replace_same_alias: bool = False,
     ) -> str:
         clean_alias = validate_client_alias(alias)
         clean_profile = normalize_grant_profile(max_profile, default="inherit", strict=False)
+        clean_replace_fid = str(replace_family_id or "").strip()
+        if clean_replace_fid and not _SAFE_FAMILY_ID_RE.fullmatch(clean_replace_fid):
+            clean_replace_fid = ""
+        replace_alias_flag = 1 if (replace_same_alias and clean_alias) else 0
         raw = secrets.token_urlsafe(32)
         now = time.time()
         with self._db_lock:
@@ -1220,8 +1361,8 @@ class OAuthStore:
                 conn.execute(
                     """
                     INSERT INTO oauth_codes
-                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at, alias, max_profile)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at, alias, max_profile, replace_family_id, replace_same_alias)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         _sha256_hex(raw),
@@ -1234,6 +1375,8 @@ class OAuthStore:
                         now + OAUTH_CODE_TTL_S,
                         clean_alias,
                         clean_profile,
+                        clean_replace_fid,
+                        replace_alias_flag,
                     ),
                 )
                 conn.commit()
@@ -1261,6 +1404,8 @@ class OAuthStore:
 
         now = time.time()
         h = _sha256_hex(code)
+        replaced_fids: list[str] = []
+        result: dict[str, Any] | None = None
         with self._db_lock:
             conn = self._connect()
             try:
@@ -1289,6 +1434,24 @@ class OAuthStore:
                 access_token = f"lagk_at_{secrets.token_hex(32)}"
                 refresh_token = f"lagk_rt_{secrets.token_hex(32)}"
                 family_id = f"fam_{secrets.token_hex(12)}"
+                code_alias = str(row["alias"] or "").strip()
+                code_replace_fid = str(row["replace_family_id"] or "").strip()
+                code_replace_same_alias = bool(int(row["replace_same_alias"] or 0))
+
+                # Collect old grant families to replace atomically upon successful PKCE exchange.
+                replace_candidates: list[str] = []
+                if code_replace_fid and code_replace_fid != family_id:
+                    replace_candidates.append(code_replace_fid)
+                if code_replace_same_alias and code_alias:
+                    dup_rows = conn.execute(
+                        "SELECT family_id FROM oauth_grants WHERE LOWER(alias) = LOWER(?) AND family_id != ?",
+                        (code_alias, family_id),
+                    ).fetchall()
+                    for dr in dup_rows:
+                        dfid = str(dr["family_id"] or "").strip()
+                        if dfid and dfid != family_id and dfid not in replace_candidates:
+                            replace_candidates.append(dfid)
+
                 conn.execute(
                     """
                     INSERT INTO oauth_tokens
@@ -1304,7 +1467,7 @@ class OAuthStore:
                         self.api_token_fp,
                         now,
                         now + OAUTH_ACCESS_TTL_S,
-                        now + OAUTH_REFRESH_TTL_S,
+                        now + self._effective_refresh_ttl_sec(),
                         family_id,
                     ),
                 )
@@ -1314,19 +1477,34 @@ class OAuthStore:
                     family_id,
                     str(row["client_id"]),
                     now,
-                    alias=str(row["alias"] or ""),
+                    alias=code_alias,
                     redirect_uri=str(row["redirect_uri"] or ""),
                     max_profile=code_max_profile,
                 )
+
+                for old_fid in replace_candidates:
+                    with self._cache_lock:
+                        self._mutation_seq += 1
+                        self._last_seen_touch.pop(old_fid, None)
+                        self._evict_access_cache_family_locked(old_fid)
+                    for k in [k for k, v in self._grace_cache.items() if v[3] == old_fid]:
+                        self._grace_cache.pop(k, None)
+                    t_cur = conn.execute("DELETE FROM oauth_tokens WHERE family_id = ?", (old_fid,))
+                    g_cur = conn.execute("DELETE FROM oauth_grants WHERE family_id = ?", (old_fid,))
+                    if int(t_cur.rowcount or 0) > 0 or int(g_cur.rowcount or 0) > 0:
+                        replaced_fids.append(old_fid)
+
                 pruned_deleted = self._prune_tokens_locked(conn, now)
                 conn.commit()
-                if profile_changed or pruned_deleted > 0:
+                if profile_changed or pruned_deleted > 0 or replaced_fids:
                     self._post_commit_reconcile_cache_locked(
                         conn,
                         family_id=family_id if profile_changed else "",
                         check_pruned=pruned_deleted > 0,
                     )
-                return {
+                    for old_fid in replaced_fids:
+                        self._post_commit_reconcile_cache_locked(conn, family_id=old_fid)
+                result = {
                     "access_token": access_token,
                     "token_type": "Bearer",
                     "expires_in": OAUTH_ACCESS_TTL_S,
@@ -1338,6 +1516,10 @@ class OAuthStore:
                 raise
             finally:
                 conn.close()
+
+        for old_fid in replaced_fids:
+            self._fire_on_revoke(old_fid)
+        return result
 
     def refresh(
         self,
@@ -1377,8 +1559,13 @@ class OAuthStore:
 
                 family_id = str(row["family_id"] or "").strip()
                 rotated_at = float(row["rotated_at"] or 0.0)
+                eff_reuse = self._is_refresh_reuse()
+                eff_refresh_ttl = self._effective_refresh_ttl_sec()
                 if rotated_at > 0.0:
-                    if eff_grace > 0.0 and (now - rotated_at) <= eff_grace:
+                    # Strict mode (default): only inside the grace window. Refresh-reuse mode:
+                    # any non-expired rotated refresh token mints a fresh pair in the same family
+                    # instead of revoking the entire family.
+                    if eff_reuse or (eff_grace > 0.0 and (now - rotated_at) <= eff_grace):
                         cached = self._grace_cache.get(rh)
                         if (
                             cached is not None
@@ -1390,8 +1577,8 @@ class OAuthStore:
                                 self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                             conn.commit()
                             return dict(cached[4])
-                        # Cache miss (e.g. gateway restart within grace window): mint a fresh pair
-                        # in the same family without extending the original rotated_at deadline.
+                        # Cache miss (e.g. gateway restart within grace window, or reuse mode past grace):
+                        # mint a fresh pair in the same family without extending rotated_at.
                         if not family_id:
                             family_id = f"fam_{secrets.token_hex(12)}"
                             conn.execute("UPDATE oauth_tokens SET family_id=? WHERE refresh_hash=?", (family_id, rh))
@@ -1412,7 +1599,7 @@ class OAuthStore:
                                 self.api_token_fp,
                                 now,
                                 now + OAUTH_ACCESS_TTL_S,
-                                now + OAUTH_REFRESH_TTL_S,
+                                now + eff_refresh_ttl,
                                 family_id,
                             ),
                         )
@@ -1423,13 +1610,17 @@ class OAuthStore:
                             "refresh_token": new_refresh,
                             "scope": row["scope"] or "mcp:tools",
                         }
-                        self._grace_cache[rh] = (
-                            rotated_at + eff_grace,
-                            str(row["client_id"]),
-                            self.api_token_fp,
-                            family_id,
-                            dict(result),
-                        )
+                        if eff_grace > 0.0:
+                            self._grace_cache[rh] = (
+                                (now + eff_grace) if eff_reuse else (rotated_at + eff_grace),
+                                str(row["client_id"]),
+                                self.api_token_fp,
+                                family_id,
+                                dict(result),
+                            )
+                            self._prune_grace_cache_locked(now)
+                        else:
+                            self._grace_cache.pop(rh, None)
                         self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                         pruned_deleted = self._prune_tokens_locked(conn, now)
                         conn.commit()
@@ -1497,7 +1688,7 @@ class OAuthStore:
                             self.api_token_fp,
                             now,
                             now + OAUTH_ACCESS_TTL_S,
-                            now + OAUTH_REFRESH_TTL_S,
+                            now + eff_refresh_ttl,
                             family_id,
                         ),
                     )
@@ -1525,10 +1716,7 @@ class OAuthStore:
                             family_id,
                             dict(result),
                         )
-                        if len(self._grace_cache) > 128:
-                            stale = [k for k, v in self._grace_cache.items() if v[0] < now]
-                            for k in stale:
-                                self._grace_cache.pop(k, None)
+                        self._prune_grace_cache_locked(now)
                     else:
                         with self._cache_lock:
                             self._mutation_seq += 1
@@ -1716,11 +1904,20 @@ class OAuthStore:
                 self._evict_access_cache_family_locked(family_id)
 
     def _prune_tokens_locked(self, conn: sqlite3.Connection, now: float) -> int:
-        replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
-        c1 = conn.execute(
-            "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ? OR (rotated_at > 0 AND rotated_at < ?)",
-            (now, self.api_token_fp, replay_cutoff),
-        )
+        if self._is_refresh_reuse():
+            # Reuse mode: rotated rows are not age-pruned after 24h; stale refresh tokens
+            # stay valid until their own sliding refresh_expires_at so delayed retries or
+            # other tabs can still rotate without hitting invalid_grant.
+            c1 = conn.execute(
+                "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ?",
+                (now, self.api_token_fp),
+            )
+        else:
+            replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
+            c1 = conn.execute(
+                "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ? OR (rotated_at > 0 AND rotated_at < ?)",
+                (now, self.api_token_fp, replay_cutoff),
+            )
         c2 = conn.execute(
             """
             DELETE FROM oauth_tokens
@@ -1728,7 +1925,7 @@ class OAuthStore:
                 SELECT access_hash FROM oauth_tokens ORDER BY (rotated_at = 0) DESC, created_at DESC LIMIT ?
             )
             """,
-            (MAX_OAUTH_TOKENS,),
+            (self._effective_max_tokens(),),
         )
         conn.execute(
             """
@@ -2210,6 +2407,7 @@ def _render_consent_html(
     hidden_fields: dict[str, str],
     error_msg: str = "",
     client_alias: str = "",
+    replace_existing_checked: bool = True,
     allow_shell: bool = False,
     read_only: bool = False,
     allow_desktop_handoff: bool = False,
@@ -2544,6 +2742,22 @@ def _render_consent_html(
     outline: 2px solid var(--link);
     outline-offset: 1px;
   }}
+  .check-row {{
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: -6px 0 14px;
+    font-size: 0.8rem;
+    font-weight: 450;
+    color: var(--text-2);
+    line-height: 1.4;
+    cursor: pointer;
+  }}
+  .check-row input[type=checkbox] {{
+    margin: 2px 0 0;
+    accent-color: var(--accent);
+    flex-shrink: 0;
+  }}
   .row {{ display: flex; gap: 8px; }}
   button {{
     flex: 1;
@@ -2594,6 +2808,10 @@ def _render_consent_html(
       <label for="client_alias">{html.escape(s["alias_label"])}</label>
       <p class="hint">{html.escape(s["alias_hint"])}</p>
       <input id="client_alias" name="client_alias" type="text" maxlength="32" autocomplete="off" value="{html.escape(client_alias, quote=True)}" placeholder="{html.escape(s['alias_placeholder'], quote=True)}">
+      <label class="check-row" for="replace_existing">
+        <input id="replace_existing" name="replace_existing" type="checkbox" value="1"{' checked' if replace_existing_checked else ''}>
+        <span>{html.escape(s["replace_existing_label"])}</span>
+      </label>
       <div class="row">
         <button type="submit" name="approve" value="1" class="approve">{html.escape(s["btn_approve"])}</button>
         <button type="submit" name="deny" value="1" class="deny" formnovalidate>{html.escape(s["btn_deny"])}</button>
@@ -2887,6 +3105,7 @@ def build_oauth_routes(
         redirect_uri = form["redirect_uri"]
         state = form.get("state", "")
         raw_alias = form.get("client_alias", "")
+        replace_existing_checked = form.get("replace_existing") == "1"
         lang = resolve_oauth_lang(
             form.get("lang") or request.query_params.get("lang"),
             request.headers.get("accept-language"),
@@ -2934,6 +3153,7 @@ def build_oauth_routes(
                 hidden_fields=hidden,
                 error_msg=consent_strings["err_csrf_expired"],
                 client_alias=raw_alias.strip()[:32],
+                replace_existing_checked=replace_existing_checked,
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
@@ -2987,6 +3207,7 @@ def build_oauth_routes(
                 hidden_fields=hidden,
                 error_msg=localize_alias_error(lang, raw_alias, exc),
                 client_alias=raw_alias.strip()[:32],
+                replace_existing_checked=replace_existing_checked,
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
@@ -3001,14 +3222,18 @@ def build_oauth_routes(
         auth_method = ""
         pairing_alias = ""
         pairing_max_profile = "inherit"
+        pairing_replace_fid = ""
         if submitted and eff_api_token and hmac.compare_digest(submitted, eff_api_token):
             auth_method = "gateway_token"
         elif submitted:
-            pairing_ok, pairing_alias, pairing_max_profile = await run_in_control_executor(
-                oauth_store.consume_pairing_code_with_meta, submitted, executor=control_executor
+            pairing_res = await run_in_control_executor(
+                oauth_store.consume_pairing_code_full, submitted, executor=control_executor
             )
-            if pairing_ok:
+            if pairing_res.get("ok"):
                 auth_method = "pairing_code"
+                pairing_alias = str(pairing_res.get("alias") or "")
+                pairing_max_profile = str(pairing_res.get("max_profile") or "inherit")
+                pairing_replace_fid = str(pairing_res.get("replace_family_id") or "")
         if not auth_method:
             oauth_record_fail(ip)
             # Audit the lockout distinctly, never with the submitted code.
@@ -3048,6 +3273,7 @@ def build_oauth_routes(
                 hidden_fields=hidden,
                 error_msg=consent_strings["err_invalid_token"],
                 client_alias=clean_form_alias,
+                replace_existing_checked=replace_existing_checked,
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
@@ -3058,6 +3284,7 @@ def build_oauth_routes(
             return HTMLResponse(page, status_code=401, headers=_consent_headers())
 
         effective_alias = clean_form_alias or pairing_alias
+        replace_same_alias = bool(replace_existing_checked and effective_alias)
         code = await run_in_control_executor(
             functools.partial(
                 oauth_store.create_code,
@@ -3068,6 +3295,8 @@ def build_oauth_routes(
                 scope=form.get("scope", "mcp:tools") or "mcp:tools",
                 alias=effective_alias,
                 max_profile=pairing_max_profile,
+                replace_family_id=pairing_replace_fid,
+                replace_same_alias=replace_same_alias,
             ),
             executor=control_executor,
         )
@@ -3080,6 +3309,10 @@ def build_oauth_routes(
             audit_detail["alias"] = effective_alias
         if pairing_max_profile != "inherit":
             audit_detail["max_profile"] = pairing_max_profile
+        if pairing_replace_fid:
+            audit_detail["replace_family_id"] = pairing_replace_fid
+        if replace_same_alias:
+            audit_detail["replace_same_alias"] = True
         if norm_resource:
             audit_detail["resource"] = norm_resource
         audit_event(ip, "POST", "/oauth/authorize", 302, audit_detail)

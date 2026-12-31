@@ -4,6 +4,73 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.3] - 2026-12-30
+
+### Added
+- **Opt-In OAuth Refresh-Reuse Mode (`gateway/oauth_server.py`, `gateway/context.py`, `gateway/mcp_server.py`, `docs/CONFIGURATION.md`, `tests/test_oauth_refresh_reuse.py`, incorporates [#63](https://github.com/mingzi206-gh/GemBridge/pull/63), thanks `@CHANGGELY`)**:
+  - Added opt-in `TASK_GATEWAY_OAUTH_REFRESH_REUSE=1` (default `0`, keeping OAuth 2.1 §4.3.1 strict family revocation untouched by default) for single-user personal gateways where delayed Web-AI `refresh_token` retries past the grace window would otherwise force re-pairing.
+  - Wired `refresh_reuse` and `TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC` (`90s` default in reuse mode, `30s` strict, explicit override wins) as instance-level `OAuthStore` parameters resolved via `init_context()` so both `gateway.env` and `create_app(env_overrides=...)` take effect without process-wide env side effects; bounded `_grace_cache` eviction on the reuse path and verified manual `/ui` `revoke_grant` still revokes immediately.
+- **Cloudflare Named Tunnel & Gemini Web Troubleshooting Docs (`docs/custom-reverse-proxy.md`, `docs/GEMINI-WEB-GUIDE.md`, incorporates [#64](https://github.com/mingzi206-gh/GemBridge/pull/64), thanks `@CHANGGELY`)**:
+  - Added a hardened Cloudflare Named Tunnel migration guide covering `cloudflared` setup, strict `path:` allowlisting (blocking `/ui` and `/_local/*` at the tunnel edge), disabling Cloudflare `browser_check` to avoid `403 / Error 1010`, macOS `launchd` and Windows `schtasks` caveats, and 100s edge-timeout handling via `job_submit`.
+  - Expanded Gemini Web onboarding and troubleshooting docs (blank Client ID/Secret for DCR, Google Account link scroll-to-bottom, `Custom apps` vs `Installed`, benign `HEAD /mcp 401` probes, `/ui` Activity and `task_gateway_audit.jsonl` triage, and post-compaction deferred tool expansion).
+
+### Improved
+- **Concurrent Funnel Keepalive, SSE Reconnect & Zero-Config Compaction Recovery (`gateway/task_gateway.py`, `gateway/mcp/transport.py`, `gateway/mcp/instructions.py`)**:
+  - Parallelized `_probe_funnel_ingress_ips()` with a bounded thread pool (`<= 4` workers) and fast `shutdown_event` cancellation (`<= 150ms`) so a slow or unreachable Tailscale Funnel ingress IP no longer stalls the entire keepalive round.
+  - Emitted standard `retry: 3000` on the initial `GET /mcp` SSE frame so EventSource-compliant MCP clients automatically reconnect within 3 seconds after gateway restarts or transient drops.
+  - Added compact zero-config deferred-tool expansion guidance inside MCP `initialize.instructions` (normal and `hub_only` modes, priority-pruned safely within the 1400-char cap) to help cloud Web-AI models recover smoothly after context compaction.
+
+## [0.14.2] - 2026-12-29
+
+### Added
+- **Non-Intrusive `/ui` Update Checker, What's New & Notification Filters (`gateway/updater.py`, `gateway/release_notes.py`, `gateway/ui_bridge.py`, `gateway/config.py`, `gateway/context.py`, `gateway/ui_assets/`)**:
+  - Added loopback/authenticated-LAN `GET/POST /_local/api/update-check` (preserving the exact 46 REST routes / 44 handlers budget and proxy `404` isolation) with 24-hour memory and `<LAGK_HOME>/state/update_check.json` caching, strict HTTPS and version-regex validation, `512 KiB` response caps, and full `TASK_GATEWAY_CHECK_UPDATES=0` zero-network opt-out.
+  - Added a restrained sidebar update pill (`#rail-update-pill`) and `#update-dialog` modal across all 6 UI locales (`en`, `zh`, `zh-TW`, `ja`, `es`, `ko`) featuring **What's New** highlights (best-effort GitHub Release API summary with 24h cache for newer releases plus packaged offline bilingual notes for the installed release), **Skip this version** (`skip_version`), **All versions vs Minor & major only** (`notify_level`), and 1-click copyable upgrade commands without any silent background download or browser-side auto-execution.
+- **Explicit `gembridge upgrade` CLI & Cross-Platform Service Lifecycle (`gateway/cli.py`, `gateway/updater.py`, `gateway/service.py`)**:
+  - Added `gembridge upgrade` (`--check`, `--dry-run`, `-y/--yes`, `--version`, `--index-url`, `--no-restart`, `--skip [ver]`, `--unskip`, `--notify-level`, `--task-name`, `--home`, `--json`) with automatic install-method detection (`uv_tool`, `pipx`, `pip_venv`/`pip`, `uvx_ephemeral`, `editable_source`, `personal_adapter`), remote version existence and yanked verification before stopping any running service, non-pollution of latest-version cache on pinned `--version` installs, tightened `is_service_running()` checks (`running`/`active`), safe OS service stop-upgrade-restart (`stop_service`/`start_service`), and Windows `.exe` file-lock guidance while leaving `gateway.env` and `state/` untouched.
+- **Developer Tooling Hygiene (`pyproject.toml`)**:
+  - Added `[tool.ruff]` (`py311`, `E`/`F`/`W`, facade `F401` per-file ignores) and `pytest-xdist>=3.5` under `[project.optional-dependencies] dev`.
+
+### Fixed
+- **Tailscale Funnel Live-Port Hijack Protection (`gateway/cli.py`)**:
+  - Enforced `tunnel_mode = "none"` whenever `--public-url` is explicitly supplied (including `.ts.net` origins), and added `_detect_active_funnel_port()` so `--tunnel auto` refuses to silently overwrite an active Tailscale Funnel proxying another live local port (such as a running production gateway or another service), falling back cleanly unless `--tunnel funnel` is passed explicitly.
+- **MCP Long-Poll Client Timeout Prevention & `npx`/`uvx` Cold-Start Budget (`gateway/mcp/{dispatch,schemas}.py`, `gateway/routes/exec_jobs.py`, `gateway/hub/{manager,stdio_transport}.py`)**:
+  - Unified non-SSE `POST /mcp` `wait_sec` clamping (`<= 15.0s`) across `job_status`, `job_submit`, and `proc_manage` (preserving SSE `progressToken` streaming and direct REST behavior) and aligned all tool hints/schemas from `wait_sec=25` to `wait_sec=15` to stay well inside cloud web client request deadlines.
+  - Extended the default `20.0s` stdio MCP `initialize` handshake budget to `35.0s` for slow cold-start package runners (`npx` / `uvx`) without overriding explicit custom timeouts.
+- **Collab Workbench Reliability & Windows UTF-8 Subprocess Hardening (`gateway/collab_runner.py`, `gateway/collab_dag.py`, `gateway/service.py`, `tests/`)**:
+  - Preserved full cleaned AI responses on read-only / zero-patch Collab tasks in `handoff_files` (`agent-reply.md`) and `agent-summary.md` / `task.summary` instead of discarding them for trailing runner logs.
+  - Fixed `submit_for_review()` to keep `criteria[*]["passed"] = False` whenever `verify_exit_code != 0`.
+  - Added baseline indentation realignment (`_realign_replace_indent`) to `_apply_search_replace_hunk` fuzzy `.strip()` matches so missing outer indentation in web model `REPLACE` blocks no longer produces broken Python indentation.
+  - Added explicit `encoding="utf-8", errors="replace"` across `gateway/service.py` and test subprocess calls to prevent Windows `PYTHONUTF8=1` `_readerthread` `UnicodeDecodeError` crashes on localized GBK output, widened flaky Windows worktree test polling windows, and refreshed `assets/console-overview-dark-zh.png` to a sanitized `v0.14.1` capture.
+
+## [0.14.1] - 2026-12-28
+
+### Fixed
+- **Python 3.11 Syntax Compatibility in `gateway/mcp_stdio.py`**:
+  - Extracted `urllib.parse.quote(..., safe=":/\\")` out of an f-string expression in `_read_offline_collab_snapshot()` so `gateway/mcp_stdio.py` compiles and runs cleanly on Python 3.11 (avoiding PEP 701 backslash-in-f-string `SyntaxError` on Python `< 3.12`).
+
+## [0.14.0] - 2026-12-28
+
+### Added
+- **Interactive Circular Multi-Client Hub Topology & Brand Refresh (`gateway/brand.py`, `gateway/context.py`, `gateway/mcp/{__init__,transport}.py`, `gateway/task_gateway.py`, `gateway/ui_bridge.py`, `gateway/ui_assets/`)**:
+  - Redesigned the `/ui` **Collab** tab around a live draggable circular orbital topology centered on the M6 Porcelain Hardware `GemBridge Hub` orb with custom vendor satellite medallions (`Gemini`, `Muse`, `Claude`, local IDEs), 360-degree radial anchor tethers, directional blue message-flow animations driven by `collab_board` traffic, `localStorage` layout persistence with 1-click reset, automatic hiding of expired (`active_tokens=0`, >24h inactive) zombie grants from the live star map, and inline node detail cards with direct **Replace**, **Alias**, and **Revoke** actions.
+  - Added zero-new-route local MCP client presence tracking (`local_mcp_clients` in `/_local/api/overview`, respecting `X-GemBridge-Client`, `X-GemBridge-Transport`, and `X-GemBridge-Skip-Presence: 1`), leading-zero peer alias normalization (`gemini-1` == `gemini-01`), and a collapsible left navigation rail across all 6 UI locales (`en`, `zh`, `zh-TW`, `ja`, `es`, `ko`).
+- **Focused 5-Tool Local IDE Stdio MCP Bridge & One-Command Installer (`gateway/mcp_stdio.py`, `gateway/cli.py`, `gateway/mcp_discovery.py`, `gateway/ui_assets/mcp_app_collab.html`)**:
+  - Added `gembridge mcp run` (default `--preset ide`, zero cloud `/mcp` schema overhead) exposing 5 focused local tools (`gembridge_status`, `gembridge_control`, `gembridge_dispatch`, `collab_board`, `memory_manage`) plus optional `--preset hub` / `--preset full` and opt-in SEP-1865 MCP App (`--enable-app`).
+  - Added idempotent, zero-secret `gembridge mcp setup` / `uninstall` for Antigravity, Cursor, Codex CLI, Claude Code, VS Code, and OpenCode with automatic `.gembridge-backup` snapshots and a Hub self-import loop guard (`_is_self_gembridge_stdio_spec`) in `mcp_discovery.py`.
+  - Added provider-neutral `gembridge_dispatch` (`list` / `ask` / `review` / `research` / `status`) for dispatching read-only Q&A, multi-peer parallel reviews, and async background research to configured custom stdio MCP workers (`collab_workers.json`) or installed local read-only CLIs, synced onto `collab_board` so the live Topology illuminates message direction automatically.
+- **Experimental Fail-Closed Event-Driven `collab_board` Auto-Reply Relay (`gateway/collab_runner.py`, `gateway/routes/state.py`, `gateway/ui_bridge.py`, `docs/CONFIGURATION.md`)**:
+  - Added an opt-in (default OFF) event-driven worker auto-reply relay for `collab_board` posts addressed to a configured custom worker's `topology_peer` / `aliases`, enforced by 4 Fail-Closed guardrails: explicit non-wildcard `allowed_senders`, anti-ping-pong (`principal_id="auto-worker:<id>"`, `allow_auto_chain=false` default, anti-self-loop, `[DONE]`/`[WAIT_CHIEF]` stop markers), pure-text read-only `ask` execution with untrusted-data framing and `ctx.redact()` scrubbing, and bounded concurrency/cooldown/turn/hourly budgets.
+- **Zero-Leak `/oauth/authorize` Same-Alias Auto-Replacement & Loopback Slot-Targeted Pairing Codes (`gateway/oauth_server.py`, `gateway/oauth_i18n.py`, `gateway/ui_bridge.py`, `gateway/mcp_stdio.py`, `gateway/ui_assets/`)**:
+  - Added a zero-JS, zero-enumeration `replace_existing` checkbox (default checked, 6 locales) on `/oauth/authorize`: when reconnecting with an existing client label, old grants with the same case-insensitive alias are atomically revoked and cache-evicted inside `exchange_code()` only after PKCE S256 succeeds (never on aborted callbacks, never leaking existing grants on unauthenticated GET, and ignoring any forged form `replace_family_id`).
+  - Added server-bound `replace_family_id` on loopback `POST /_local/api/oauth/pairing-code` (automatically inheriting the target grant's alias and `max_profile`, returning `404` on unknown IDs) wired to 1-click **Replace** buttons in `/ui` Overview and Topology detail cards as well as `gembridge_control(action="generate_pairing_code", client=...)`, plus instant `/ui` SSE refresh on OAuth replacement.
+- **Multi-Judge Parallel Cross-Review Panel & Antigravity Plugin Skill Discovery (`gateway/collab_runner.py`, `gateway/collab_dag.py`, `gateway/config.py`, `gateway/context_substrate.py`)**:
+  - Added parallel 2-to-3-engine independent review panels (`review_panel_size`) with conservative consensus aggregation (`safe` / `caution` / `reject` + disagreement tracking) and extended Antigravity `plugins/` MCP and `SKILL.md` discovery to respect `config.json` and `plugin.json` disabled states.
+
+### Fixed
+- **Loopback `/ui` CSRF Extraction Past 256 KB in `mcp_stdio.py` (`gateway/mcp_stdio.py`)**:
+  - Raised `_fetch_loopback_ui_csrf()` HTML read limit from `256 KiB` to `4 MiB` (plus `Authorization: Bearer` forwarding on loopback POSTs) so `const UI_CSRF` placed after the 6 inlined UI locale bundles (~380 KB) is never truncated, eliminating `HTTP 403 csrf_invalid` on `gembridge_control` mutations.
+
 ## [0.13.1] - 2026-12-24
 
 ### Changed

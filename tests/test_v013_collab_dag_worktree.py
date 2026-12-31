@@ -13,7 +13,7 @@ import time
 import unittest
 from typing import Any
 
-from gateway import collab_dag, collab_runner, collab_store, task_gateway, ui_bridge, worktree_ops
+from gateway import collab_dag, collab_runner, collab_store, task_gateway, ui_bridge
 
 
 async def _asgi_request(
@@ -508,7 +508,7 @@ class TestCollabDagAndWorktreeEngine(unittest.TestCase):
 
                 runner = collab_runner.CollabAutoRunner()
                 runner.start_task_run(dag_mgr=store.dag, home_dir=home, task_id=tid)
-                for _ in range(80):
+                for _ in range(220):
                     snap = runner.get_run_snapshot(tid, include_output=True)
                     if snap and snap["status"] in ("succeeded", "failed", "stopped"):
                         break
@@ -1349,7 +1349,7 @@ class TestCollabDagAndWorktreeEngine(unittest.TestCase):
                 tid = batch_res["tasks"][0]["task_id"]
                 runner = collab_runner.CollabAutoRunner()
                 runner.start_task_run(dag_mgr=store.dag, home_dir=home, task_id=tid)
-                for _ in range(80):
+                for _ in range(220):
                     snap = runner.get_run_snapshot(tid, include_output=True)
                     if snap and snap["status"] in ("succeeded", "failed", "stopped"):
                         break

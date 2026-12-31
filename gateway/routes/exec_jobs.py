@@ -220,7 +220,7 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                     "error": "Pure sleep commands in shell_exec are rejected to avoid wasting roundtrips.",
                     "active_jobs": active_jobs,
                     "active_procs": active_procs,
-                    "hint": "Use job_status(job_id=..., wait_sec=25), job_submit(..., wait_sec=25), or proc_manage(action='read', proc_id=..., wait_sec=25, wait_pattern='...') instead of sleeping.",
+                    "hint": "Use job_status(job_id=..., wait_sec=15), job_submit(..., wait_sec=15), or proc_manage(action='read', proc_id=..., wait_sec=15, wait_pattern='...') instead of sleeping.",
                 },
                 status_code=400,
             )
@@ -774,7 +774,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
             202,
             {"job_id": job_id, "tool": tool, "cwd": rel_eff, "args": _sanitize_args_for_audit(ctx, args)},
         )
-        next_hint = f"Use job_status(job_id='{job_id}', wait_sec=25) to wait for completion (returns early when done); do not sleep in shell_exec."
+        next_hint = f"Use job_status(job_id='{job_id}', wait_sec=15) to wait for completion (returns early when done); do not sleep in shell_exec."
         if wait_sec > 0.0:
             disc_req = request.scope.get("_orig_request") or request
             await _wait_for_job_done(ctx, job_id, wait_sec, disc_req)

@@ -40,9 +40,23 @@ if TYPE_CHECKING:
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.13.1")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.14.3")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 MAX_PIPELINE_RETURN_IMAGES = 4
+
+
+def _clamp_non_stream_wait_sec(orig_request: Request, raw_ws: Any) -> Any:
+    """Clamp wait_sec on non-SSE POST /mcp calls so remote clients stay well under ~25-30s deadlines."""
+    has_sse_prog = bool(getattr(getattr(orig_request, "state", None), "mcp_sse_progress", False))
+    if has_sse_prog or isinstance(raw_ws, bool):
+        return raw_ws
+    try:
+        ws_val = float(raw_ws)
+        if ws_val == ws_val and ws_val > MAX_NON_STREAM_JOB_WAIT_SEC:
+            return MAX_NON_STREAM_JOB_WAIT_SEC
+    except (TypeError, ValueError):
+        pass
+    return raw_ws
 
 
 def _format_image_read_meta_and_block(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -998,23 +1012,26 @@ async def call_mcp_tool(
                     "hint": "Switch to Power mode in /ui or set TASK_GATEWAY_ALLOW_SHELL=1 (and TASK_GATEWAY_READ_ONLY=0) in gateway.env.",
                 }
             )
-        action = str(arguments.get("action") or "").strip().lower()
-        pid = str(arguments.get("proc_id") or "").strip()
+        proc_args = dict(arguments)
+        if "wait_sec" in proc_args:
+            proc_args["wait_sec"] = _clamp_non_stream_wait_sec(orig_request, proc_args["wait_sec"])
+        action = str(proc_args.get("action") or "").strip().lower()
+        pid = str(proc_args.get("proc_id") or "").strip()
         pid_params = {"proc_id": pid} if pid else None
         if "procs_manage" in handlers:
-            st, data = await dispatch_internal(rt, orig_request, "procs_manage", "POST", "/v1/procs/manage", json_body=arguments)
+            st, data = await dispatch_internal(rt, orig_request, "procs_manage", "POST", "/v1/procs/manage", json_body=proc_args)
         elif action == "start" and "procs_start" in handlers:
-            st, data = await dispatch_internal(rt, orig_request, "procs_start", "POST", "/v1/procs/start", json_body=arguments)
+            st, data = await dispatch_internal(rt, orig_request, "procs_start", "POST", "/v1/procs/start", json_body=proc_args)
         elif action == "read" and "procs_read" in handlers:
             read_path = f"/v1/procs/{pid}/read" if pid else "/v1/procs/read"
-            st, data = await dispatch_internal(rt, orig_request, "procs_read", "POST", read_path, path_params=pid_params, json_body=arguments)
+            st, data = await dispatch_internal(rt, orig_request, "procs_read", "POST", read_path, path_params=pid_params, json_body=proc_args)
         elif action == "write" and "procs_write" in handlers:
             write_path = f"/v1/procs/{pid}/write" if pid else "/v1/procs/write"
-            st, data = await dispatch_internal(rt, orig_request, "procs_write", "POST", write_path, path_params=pid_params, json_body=arguments)
+            st, data = await dispatch_internal(rt, orig_request, "procs_write", "POST", write_path, path_params=pid_params, json_body=proc_args)
         elif action == "list" and "procs_list" in handlers:
             st, data = await dispatch_internal(rt, orig_request, "procs_list", "GET", "/v1/procs/list")
         elif action == "stop" and "procs_stop" in handlers:
-            st, data = await dispatch_internal(rt, orig_request, "procs_stop", "POST", "/v1/procs/stop", path_params=pid_params, json_body=arguments)
+            st, data = await dispatch_internal(rt, orig_request, "procs_stop", "POST", "/v1/procs/stop", path_params=pid_params, json_body=proc_args)
         elif action not in ("start", "read", "write", "list", "stop"):
             return tool_err({"ok": False, "error": f"Invalid proc_manage action: {action!r}"})
         else:
@@ -1060,7 +1077,10 @@ async def call_mcp_tool(
     elif name == "exec_tool":
         st, data = await dispatch_internal(rt, orig_request, "exec", "POST", "/v1/exec", json_body=arguments)
     elif name == "job_submit":
-        st, data = await dispatch_internal(rt, orig_request, "jobs_create", "POST", "/jobs", json_body=arguments)
+        sub_args = dict(arguments)
+        if "wait_sec" in sub_args:
+            sub_args["wait_sec"] = _clamp_non_stream_wait_sec(orig_request, sub_args["wait_sec"])
+        st, data = await dispatch_internal(rt, orig_request, "jobs_create", "POST", "/jobs", json_body=sub_args)
     elif name == "job_status":
         jid = str(arguments.get("job_id", "")).strip()
         if not jid:
@@ -1070,16 +1090,7 @@ async def call_mcp_tool(
             if "tail_chars" in arguments:
                 qp["tail_chars"] = arguments["tail_chars"]
             if "wait_sec" in arguments:
-                raw_ws = arguments["wait_sec"]
-                has_sse_prog = bool(getattr(getattr(orig_request, "state", None), "mcp_sse_progress", False))
-                if not has_sse_prog and not isinstance(raw_ws, bool):
-                    try:
-                        ws_val = float(raw_ws)
-                        if ws_val == ws_val and ws_val > MAX_NON_STREAM_JOB_WAIT_SEC:
-                            raw_ws = MAX_NON_STREAM_JOB_WAIT_SEC
-                    except (TypeError, ValueError):
-                        pass
-                qp["wait_sec"] = raw_ws
+                qp["wait_sec"] = _clamp_non_stream_wait_sec(orig_request, arguments["wait_sec"])
             if "stdout_offset" in arguments:
                 qp["stdout_offset"] = arguments["stdout_offset"]
             if "stderr_offset" in arguments:

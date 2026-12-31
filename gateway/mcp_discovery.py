@@ -67,7 +67,7 @@ def _resolve_hub_client_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "0.13.1"
+    return "0.14.3"
 
 
 HUB_CONFIG_FILENAME = "mcp_hub.json"
@@ -696,10 +696,17 @@ def _candidate_discovery_sources(
     plugins_dir = home / ".gemini" / "config" / "plugins"
     try:
         if plugins_dir.is_dir() and not _is_symlink_or_junction(plugins_dir):
+            disabled_plugins = cfg.load_antigravity_disabled_plugins(home)
             for entry in sorted(plugins_dir.iterdir(), key=lambda p: p.name.lower()):
-                if entry.is_dir():
-                    plugin_cfg = entry / "mcp_config.json"
+                if not entry.is_dir() or cfg.is_antigravity_plugin_disabled(entry, disabled_plugins):
+                    continue
+                plugin_cfg = entry / "mcp_config.json"
+                if plugin_cfg.is_file():
                     candidates.append((f"Antigravity Plugin ({entry.name})", plugin_cfg))
+                else:
+                    fallback_cfg = entry / "mcp.json"
+                    if fallback_cfg.is_file():
+                        candidates.append((f"Antigravity Plugin ({entry.name})", fallback_cfg))
     except OSError:
         pass
 
@@ -830,6 +837,8 @@ def _extract_servers_from_doc(
         for raw_name, entry in section.items():
             if not isinstance(raw_name, str) or not raw_name.strip() or not isinstance(entry, dict):
                 continue
+            if entry.get("disabled") is True or entry.get("enabled") is False:
+                continue
             transport_type = str(entry.get("type") or entry.get("transport") or "").strip().lower()
             if transport_type == "sse":
                 continue
@@ -955,6 +964,25 @@ def _extract_stdio_servers_from_doc(
     return {k: v for k, v in all_srvs.items() if v.get("transport") == "stdio"}
 
 
+def _is_self_gembridge_stdio_spec(spec: dict[str, Any]) -> bool:
+    """Skip GemBridge's own `gembridge mcp run` / `gateway.cli mcp run` bridge to prevent Hub self-loops."""
+    if str(spec.get("transport") or "stdio").lower() != "stdio":
+        return False
+    cmd = str(spec.get("command") or "").strip().lower()
+    args = [str(a or "").strip().lower() for a in (spec.get("args") or [])]
+    joined = " ".join([cmd, *args])
+    if "mcp_stdio" in joined:
+        return True
+    has_mcp_run = False
+    for i in range(len(args) - 1):
+        if args[i] == "mcp" and args[i + 1] == "run":
+            has_mcp_run = True
+            break
+    if not has_mcp_run:
+        return False
+    return ("gembridge" in joined) or ("gateway.cli" in joined)
+
+
 def discover_local_configs(
     existing_names: Iterable[str] = (),
     *,
@@ -988,6 +1016,8 @@ def discover_local_configs(
             continue
         server_items: list[dict[str, Any]] = []
         for srv_name, spec in raw_servers.items():
+            if _is_self_gembridge_stdio_spec(spec):
+                continue
             try:
                 suggested = validate_server_name(srv_name)
             except ValueError:

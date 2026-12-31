@@ -460,8 +460,8 @@ def install_launchd_service(
     launchctl = shutil.which("launchctl")
     if not launchctl:
         return False, f"Wrote {plist_path}, but 'launchctl' was not found on PATH."
-    subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, timeout=10)
-    proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=15)
+    subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+    proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()[:250]
         return False, f"Wrote {plist_path}, but 'launchctl bootstrap' failed: {err}"
@@ -479,9 +479,9 @@ def uninstall_launchd_service(task_name: str = DEFAULT_TASK_NAME, *, dry_run: bo
         return True, f"[DRY-RUN] Would run 'launchctl bootout {domain}/{label}' and remove {plist_path}"
     launchctl = shutil.which("launchctl")
     if launchctl:
-        res = subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, timeout=15)
+        res = subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
         if res.returncode != 0 and plist_path.is_file():
-            subprocess.run([launchctl, "bootout", domain, str(plist_path)], capture_output=True, text=True, timeout=15)
+            subprocess.run([launchctl, "bootout", domain, str(plist_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     existed = plist_path.exists()
     plist_path.unlink(missing_ok=True)
     if not existed:
@@ -506,6 +506,8 @@ def status_launchd_service(task_name: str = DEFAULT_TASK_NAME) -> dict[str, Any]
                     [launchctl, "print", f"{domain}/{label}"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                 )
                 if proc.returncode == 0:
@@ -551,7 +553,7 @@ def install_systemd_service(
     if not systemctl:
         return False, f"Wrote {unit_path}, but 'systemctl' was not found on PATH."
     for cmd in ([systemctl, "--user", "daemon-reload"], [systemctl, "--user", "enable", "--now", unit_name]):
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()[:250]
             return False, f"Wrote {unit_path}, but '{' '.join(cmd)}' failed: {err}"
@@ -568,11 +570,11 @@ def uninstall_systemd_service(task_name: str = DEFAULT_TASK_NAME, *, dry_run: bo
         return True, f"[DRY-RUN] Would disable/stop '{unit_name}' and remove {unit_path}"
     systemctl = shutil.which("systemctl")
     if systemctl:
-        subprocess.run([systemctl, "--user", "disable", "--now", unit_name], capture_output=True, text=True, timeout=15)
+        subprocess.run([systemctl, "--user", "disable", "--now", unit_name], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     existed = unit_path.exists()
     unit_path.unlink(missing_ok=True)
     if systemctl:
-        subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True, text=True, timeout=10)
+        subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
     if not existed:
         return True, f"systemd --user unit '{unit_name}' was not installed."
     return True, f"Uninstalled systemd --user unit '{unit_name}' ({unit_path})."
@@ -590,8 +592,8 @@ def status_systemd_service(task_name: str = DEFAULT_TASK_NAME) -> dict[str, Any]
         systemctl = shutil.which("systemctl")
         if systemctl:
             try:
-                en = subprocess.run([systemctl, "--user", "is-enabled", unit_name], capture_output=True, text=True, timeout=8)
-                ac = subprocess.run([systemctl, "--user", "is-active", unit_name], capture_output=True, text=True, timeout=8)
+                en = subprocess.run([systemctl, "--user", "is-enabled", unit_name], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
+                ac = subprocess.run([systemctl, "--user", "is-active", unit_name], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
                 en_s = (en.stdout or en.stderr).strip() or "unknown"
                 ac_s = (ac.stdout or ac.stderr).strip() or "unknown"
                 state = f"{ac_s} ({en_s})"
@@ -663,6 +665,136 @@ def service_status(*, task_name: str = DEFAULT_TASK_NAME) -> dict[str, Any]:
     if sys.platform == "darwin":
         return status_launchd_service(clean_name)
     return status_systemd_service(clean_name)
+
+
+def is_service_running(status: dict[str, Any] | None) -> bool:
+    """Return True when a service_status() dict indicates an installed, active/running service."""
+    if not isinstance(status, dict) or not status.get("installed"):
+        return False
+    raw = str(status.get("state") or "").strip().lower()
+    if not raw:
+        return False
+    return raw.startswith(("running", "active"))
+
+
+def stop_service(
+    *,
+    task_name: str = DEFAULT_TASK_NAME,
+    home_dir: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Stop an installed OS background service cleanly without uninstalling it."""
+    clean_name = validate_task_name(task_name)
+    if IS_WIN:
+        if dry_run:
+            return {"ok": True, "name": clean_name, "dry_run": True, "detail": f"[DRY-RUN] Would stop Windows Scheduled Task '{clean_name}'"}
+        ps = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$t = Get-ScheduledTask -TaskName $env:LAGK_TASK_NAME -ErrorAction SilentlyContinue; "
+            "if ($null -eq $t) { Write-Output 'NOT_FOUND' } "
+            "else { Stop-ScheduledTask -TaskName $env:LAGK_TASK_NAME -ErrorAction SilentlyContinue; Write-Output 'STOPPED' }"
+        )
+        try:
+            proc = _run_ps(ps, {"LAGK_TASK_NAME": clean_name}, timeout=20)
+        except Exception as exc:
+            return {"ok": False, "name": clean_name, "dry_run": False, "detail": f"PowerShell execution failed: {exc}"}
+        if proc.returncode != 0:
+            err = _clean_ps_output(proc.stderr or "").strip() or _clean_ps_output(proc.stdout or "").strip()
+            return {"ok": False, "name": clean_name, "dry_run": False, "detail": err[:250]}
+        # Also invoke supervisor stop best-effort so child server releases port and binary locks.
+        ctl_py = _get_ctl_script()
+        if ctl_py.is_file():
+            cmd = [sys.executable, str(ctl_py), "stop"]
+            if home_dir is not None:
+                cmd.extend(["--home", str(home_dir.expanduser().resolve())])
+            try:
+                subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+        return {"ok": True, "name": clean_name, "dry_run": False, "detail": f"Stopped Windows Scheduled Task '{clean_name}'."}
+    if sys.platform == "darwin":
+        label = _launchd_label(clean_name)
+        domain = _launchd_domain()
+        if dry_run:
+            return {"ok": True, "name": label, "dry_run": True, "detail": f"[DRY-RUN] Would run 'launchctl bootout {domain}/{label}'"}
+        launchctl = shutil.which("launchctl")
+        if not launchctl:
+            return {"ok": False, "name": label, "dry_run": False, "detail": "'launchctl' was not found on PATH."}
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+        proc = subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+        if proc.returncode != 0 and plist_path.is_file():
+            proc = subprocess.run([launchctl, "bootout", domain, str(plist_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[:250]
+            return {"ok": False, "name": label, "dry_run": False, "detail": err or f"launchctl bootout failed (rc={proc.returncode})"}
+        return {"ok": True, "name": label, "dry_run": False, "detail": f"Stopped macOS LaunchAgent '{label}'."}
+    unit_name = _systemd_unit_name(clean_name)
+    if dry_run:
+        return {"ok": True, "name": unit_name, "dry_run": True, "detail": f"[DRY-RUN] Would run 'systemctl --user stop {unit_name}'"}
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return {"ok": False, "name": unit_name, "dry_run": False, "detail": "'systemctl' was not found on PATH."}
+    proc = subprocess.run([systemctl, "--user", "stop", unit_name], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()[:250]
+        return {"ok": False, "name": unit_name, "dry_run": False, "detail": err or f"systemctl stop failed (rc={proc.returncode})"}
+    return {"ok": True, "name": unit_name, "dry_run": False, "detail": f"Stopped systemd --user unit '{unit_name}'."}
+
+
+def start_service(*, task_name: str = DEFAULT_TASK_NAME, dry_run: bool = False) -> dict[str, Any]:
+    """Start an already-installed OS background service."""
+    clean_name = validate_task_name(task_name)
+    if IS_WIN:
+        if dry_run:
+            return {"ok": True, "name": clean_name, "dry_run": True, "detail": f"[DRY-RUN] Would start Windows Scheduled Task '{clean_name}'"}
+        ps = (
+            "$ErrorActionPreference = 'Stop'; "
+            "Start-ScheduledTask -TaskName $env:LAGK_TASK_NAME; "
+            "Write-Output 'STARTED'"
+        )
+        try:
+            proc = _run_ps(ps, {"LAGK_TASK_NAME": clean_name}, timeout=20)
+        except Exception as exc:
+            return {"ok": False, "name": clean_name, "dry_run": False, "detail": f"PowerShell execution failed: {exc}"}
+        if proc.returncode != 0:
+            err = _clean_ps_output(proc.stderr or "").strip() or _clean_ps_output(proc.stdout or "").strip()
+            return {"ok": False, "name": clean_name, "dry_run": False, "detail": err[:250]}
+        return {"ok": True, "name": clean_name, "dry_run": False, "detail": f"Started Windows Scheduled Task '{clean_name}'."}
+    if sys.platform == "darwin":
+        label = _launchd_label(clean_name)
+        domain = _launchd_domain()
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+        if dry_run:
+            return {"ok": True, "name": label, "dry_run": True, "detail": f"[DRY-RUN] Would run 'launchctl bootstrap {domain} {plist_path}'"}
+        launchctl = shutil.which("launchctl")
+        if not launchctl:
+            return {"ok": False, "name": label, "dry_run": False, "detail": "'launchctl' was not found on PATH."}
+        if not plist_path.is_file():
+            return {"ok": False, "name": label, "dry_run": False, "detail": f"Plist not found: {plist_path}"}
+        proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[:250]
+            return {"ok": False, "name": label, "dry_run": False, "detail": err or f"launchctl bootstrap failed (rc={proc.returncode})"}
+        return {"ok": True, "name": label, "dry_run": False, "detail": f"Started macOS LaunchAgent '{label}'."}
+    unit_name = _systemd_unit_name(clean_name)
+    if dry_run:
+        return {"ok": True, "name": unit_name, "dry_run": True, "detail": f"[DRY-RUN] Would run 'systemctl --user start {unit_name}'"}
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return {"ok": False, "name": unit_name, "dry_run": False, "detail": "'systemctl' was not found on PATH."}
+    proc = subprocess.run([systemctl, "--user", "start", unit_name], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()[:250]
+        return {"ok": False, "name": unit_name, "dry_run": False, "detail": err or f"systemctl start failed (rc={proc.returncode})"}
+    return {"ok": True, "name": unit_name, "dry_run": False, "detail": f"Started systemd --user unit '{unit_name}'."}
 
 
 def render_service(
