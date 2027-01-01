@@ -30,6 +30,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -43,6 +44,25 @@ CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 MAX_LIVE_RUNNER_CHARS = 48_000
 MAX_PATCH_CONTEXT_CHARS = 44_000
+_AGY_INLINE_PROMPT_MAX_CHARS = 8000
+
+
+def _should_spill_agy_brief(binary_path: str, prompt_text: str) -> bool:
+    """Spill long prompts (>8000 chars) or Windows .cmd/.bat prompts to a brief file."""
+    if len(prompt_text) > _AGY_INLINE_PROMPT_MAX_CHARS:
+        return True
+    if IS_WIN:
+        raw_bin = str(binary_path or "").strip()
+        if raw_bin:
+            p = Path(raw_bin)
+            suf = p.suffix.lower()
+            if not suf:
+                found = shutil.which(raw_bin)
+                if found:
+                    suf = Path(found).suffix.lower()
+            if suf in (".cmd", ".bat"):
+                return True
+    return False
 DEFAULT_RUNNER_TIMEOUT_SEC = 900.0  # 15 min per node cap
 
 HEADLESS_ENGINE_ORDER: tuple[str, ...] = (
@@ -487,15 +507,24 @@ def build_engine_launch_spec(
         return argv, prompt_text, {}
 
     if engine == "antigravity":
+        extra_agy_args: list[str] = []
+        if _should_spill_agy_brief(binary_path, prompt_text):
+            brief_path = handoff_dir / "_task_brief.md"
+            brief_path.write_text(prompt_text, encoding="utf-8")
+            extra_agy_args.extend(["--add-dir", str(handoff_dir)])
+            agy_prompt = f"Read and execute the full engineering task in {brief_path} inside this isolated Git worktree."
+        else:
+            agy_prompt = prompt_text
         raw_args = [
-            "-p",
             "--mode",
             "accept-edits",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
+            *extra_agy_args,
+            f"-p={agy_prompt}",
         ]
         argv = mcp_discovery.resolve_launch_argv(binary_path, raw_args)
-        return argv, prompt_text, {}
+        return argv, None, {}
 
     if engine == "opencode":
         brief_path = handoff_dir / "_task_brief.md"
@@ -2516,8 +2545,14 @@ class CollabAutoRunner:
                 raw_args = ["-p", "Review the Git diff provided on stdin and output ONLY the <<<REVIEW_JSON>>> block."]
                 stdin_txt = prompt_text
             elif judge_eng == "antigravity":
-                raw_args = ["-p", "--mode", "plan", "--disable-slash-commands"]
-                stdin_txt = prompt_text
+                if _should_spill_agy_brief(bin_path, prompt_text):
+                    jb = judge_cwd / "_review_brief.md"
+                    jb.write_text(prompt_text, encoding="utf-8")
+                    judge_prompt = f"Read and follow the Git diff review instructions in {jb} and output ONLY the requested review JSON block."
+                else:
+                    judge_prompt = prompt_text
+                raw_args = ["--mode", "plan", "--disable-slash-commands", f"-p={judge_prompt}"]
+                stdin_txt = None
             else:
                 jb = judge_cwd / "_review_brief.md"
                 jb.write_text(prompt_text, encoding="utf-8")
@@ -2972,38 +3007,53 @@ def dispatch_text_to_worker(
                 pass
     else:
         run_dir = (cwd or (home_dir or Path.cwd())).expanduser().resolve()
-        if resolved_id == "codex":
-            raw_args = ["exec", "-C", str(run_dir), "-s", "read-only", "--ephemeral", "--color", "never", "-"]
-            stdin_txt: str | None = clean_prompt
-        elif resolved_id == "claude-code":
-            raw_args = ["-p"]
-            stdin_txt = clean_prompt
-        elif resolved_id == "gemini-cli":
-            raw_args = ["-p", "Respond to the prompt provided on stdin clearly in Markdown."]
-            stdin_txt = clean_prompt
-        elif resolved_id == "antigravity":
-            raw_args = ["-p", "--mode", "plan", "--disable-slash-commands"]
-            stdin_txt = clean_prompt
-        else:
-            raw_args = ["run", "--archived", clean_prompt[:3000]]
-            stdin_txt = None
-        argv = mcp_discovery.resolve_launch_argv(cli_bin, raw_args, env=env)
-        cp = subprocess.run(
-            argv,
-            input=stdin_txt,
-            cwd=str(run_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=safe_timeout,
-            check=False,
-            creationflags=CREATE_NO_WINDOW if IS_WIN else 0,
-        )
-        reply_text = (cp.stdout or "").strip()
-        if cp.returncode != 0 and not reply_text:
-            raise RuntimeError(f"CLI worker {label} exited with code {cp.returncode}: {_redact((cp.stderr or '')[:300])}")
+        temp_brief_dir: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            if resolved_id == "codex":
+                raw_args = ["exec", "-C", str(run_dir), "-s", "read-only", "--ephemeral", "--color", "never", "-"]
+                stdin_txt: str | None = clean_prompt
+            elif resolved_id == "claude-code":
+                raw_args = ["-p"]
+                stdin_txt = clean_prompt
+            elif resolved_id == "gemini-cli":
+                raw_args = ["-p", "Respond to the prompt provided on stdin clearly in Markdown."]
+                stdin_txt = clean_prompt
+            elif resolved_id == "antigravity":
+                extra_agy_args: list[str] = []
+                if _should_spill_agy_brief(cli_bin, clean_prompt):
+                    temp_brief_dir = tempfile.TemporaryDirectory(prefix="gb_agy_prompt_")
+                    pb_dir = Path(temp_brief_dir.name)
+                    pb = pb_dir / "_prompt_brief.md"
+                    pb.write_text(clean_prompt, encoding="utf-8")
+                    extra_agy_args.extend(["--add-dir", str(pb_dir)])
+                    agy_prompt = f"Read and respond to the prompt in {pb} clearly in Markdown."
+                else:
+                    agy_prompt = clean_prompt
+                raw_args = ["--mode", "plan", "--disable-slash-commands", *extra_agy_args, f"-p={agy_prompt}"]
+                stdin_txt = None
+            else:
+                raw_args = ["run", "--archived", clean_prompt[:3000]]
+                stdin_txt = None
+            argv = mcp_discovery.resolve_launch_argv(cli_bin, raw_args, env=env)
+            cp = subprocess.run(
+                argv,
+                input=stdin_txt,
+                cwd=str(run_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=safe_timeout,
+                check=False,
+                creationflags=CREATE_NO_WINDOW if IS_WIN else 0,
+            )
+            reply_text = (cp.stdout or "").strip()
+            if cp.returncode != 0 and not reply_text:
+                raise RuntimeError(f"CLI worker {label} exited with code {cp.returncode}: {_redact((cp.stderr or '')[:300])}")
+        finally:
+            if temp_brief_dir is not None:
+                temp_brief_dir.cleanup()
 
     return {
         "ok": True,

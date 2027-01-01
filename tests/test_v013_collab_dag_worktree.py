@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from typing import Any
 
 from gateway import collab_dag, collab_runner, collab_store, task_gateway, ui_bridge
@@ -409,17 +410,83 @@ class TestCollabDagAndWorktreeEngine(unittest.TestCase):
             home.mkdir()
             _init_git_repo(nested_repo)
 
-            # Verify agy CLI launch spec uses headless print + accept-edits + UTF-8 stdin
+            # Verify agy CLI launch spec attaches prompt to -p=<prompt> (after --mode) with stdin=None
             argv_agy, stdin_agy, _ = collab_runner.build_engine_launch_spec(
                 engine="antigravity",
-                binary_path=collab_runner._find_cli_binary("antigravity") or sys.executable,
+                binary_path=sys.executable,
                 worktree_dir=nested_repo,
                 handoff_dir=home,
                 prompt_text="Fix bug",
             )
-            self.assertIn("-p", argv_agy)
+            self.assertIn("-p=Fix bug", argv_agy)
             self.assertIn("accept-edits", argv_agy)
-            self.assertEqual(stdin_agy, "Fix bug")
+            self.assertLess(argv_agy.index("--mode"), argv_agy.index("-p=Fix bug"))
+            self.assertIsNone(stdin_agy)
+
+            # Verify long prompts (>8000 chars) spill cleanly to _task_brief.md with --add-dir
+            argv_agy_long, stdin_agy_long, _ = collab_runner.build_engine_launch_spec(
+                engine="antigravity",
+                binary_path=sys.executable,
+                worktree_dir=nested_repo,
+                handoff_dir=home,
+                prompt_text="x" * 9000,
+            )
+            p_arg_long = next(a for a in argv_agy_long if a.startswith("-p="))
+            self.assertIn("_task_brief.md", p_arg_long)
+            self.assertIn("--add-dir", argv_agy_long)
+            self.assertEqual(argv_agy_long[argv_agy_long.index("--add-dir") + 1], str(home))
+            self.assertLess(argv_agy_long.index("--add-dir"), argv_agy_long.index(p_arg_long))
+            self.assertEqual((home / "_task_brief.md").read_text(encoding="utf-8"), "x" * 9000)
+            self.assertIsNone(stdin_agy_long)
+
+            # Verify Windows .cmd shim forces brief spillover even for short multiline/metachar prompts
+            fake_cmd = home / "agy.cmd"
+            fake_cmd.write_text("@echo off\r\necho ok\r\n", encoding="utf-8")
+            with mock.patch.object(collab_runner, "IS_WIN", True):
+                argv_cmd, stdin_cmd, _ = collab_runner.build_engine_launch_spec(
+                    engine="antigravity",
+                    binary_path=str(fake_cmd),
+                    worktree_dir=nested_repo,
+                    handoff_dir=home,
+                    prompt_text="Line 1\nLine 2 & <tag>",
+                )
+            self.assertTrue(any(a.startswith("-p=") and "_task_brief.md" in a for a in argv_cmd))
+            self.assertEqual((home / "_task_brief.md").read_text(encoding="utf-8"), "Line 1\nLine 2 & <tag>")
+            self.assertIsNone(stdin_cmd)
+
+            # Verify direct read-only agy call spills long prompts to a temp dir (never polluting run_dir) and cleans up
+            seen_direct: dict[str, object] = {}
+
+            def _fake_direct_run(argv, **kwargs):
+                seen_direct["argv"] = list(argv)
+                seen_direct["input"] = kwargs.get("input")
+                add_idx = list(argv).index("--add-dir")
+                tmp_dir = Path(argv[add_idx + 1])
+                seen_direct["tmp_dir"] = tmp_dir
+                seen_direct["brief_exists_during_run"] = (tmp_dir / "_prompt_brief.md").is_file()
+                return subprocess.CompletedProcess(argv, 0, stdout="Direct AGY reply", stderr="")
+
+            with (
+                mock.patch.object(
+                    collab_runner,
+                    "_resolve_dispatch_worker",
+                    return_value=("antigravity", "Antigravity CLI (agy)", None, sys.executable),
+                ),
+                mock.patch.object(collab_runner.subprocess, "run", side_effect=_fake_direct_run),
+            ):
+                direct_res = collab_runner.dispatch_text_to_worker(
+                    home,
+                    worker_id="antigravity",
+                    prompt="y" * 9000,
+                    mode="ask",
+                    cwd=nested_repo,
+                )
+            self.assertTrue(direct_res["ok"])
+            self.assertEqual(direct_res["reply"], "Direct AGY reply")
+            self.assertIsNone(seen_direct["input"])
+            self.assertTrue(seen_direct["brief_exists_during_run"])
+            self.assertFalse((nested_repo / "_prompt_brief.md").exists())
+            self.assertFalse(seen_direct["tmp_dir"].exists())
 
             # Create a real local stdio JSON-RPC MCP Patch Worker script that fails Turn 1 verify and self-heals on Turn 2
             fake_mcp_script = home / "fake_patch_worker_mcp.py"
