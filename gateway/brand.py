@@ -27,26 +27,40 @@ import zlib
 BRAND_TITLE = "GemBridge"
 BRAND_WEBSITE_URL = "https://github.com/mingzi206-gh/GemBridge"
 
-# Inline monochrome UI emblem (inherits CSS `currentColor` across light/sage/dark themes).
+# Inline Porcelain Hardware UI emblem (zero <defs> IDs so hidden login-gate + visible
+# sidebar copies never hit cross-SVG display:none gradient ID collisions).
 BRAND_MARK_SVG = (
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-    'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-    '<path d="M4 19.5V11.5a8 8 0 0 1 16 0v8"/>'
-    '<path d="M2 19.5h20"/>'
-    '<path d="M9 19.5V15a3 3 0 0 1 6 0v4.5"/>'
+    '<svg width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true">'
+    '<path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" '
+    'fill="#F6F7FA" stroke="#C5D0DF" stroke-width="1.4"/>'
+    '<path d="M14 21C14 17.1 17.1 14 21 14H38.5C39.3 14 40 14.7 40 15.5V20C40 20.8 39.3 21.5 38.5 21.5H25L21.5 25V38.5'
+    'C21.5 39.3 20.8 40 20 40H15.5C14.7 40 14 39.3 14 38.5V21Z" fill="#111318"/>'
+    '<path d="M50 43C50 46.9 46.9 50 43 50H25.5C24.7 50 24 49.3 24 48.5V44C24 43.2 24.7 42.5 25.5 42.5H39L42.5 39V25.5'
+    'C42.5 24.7 43.2 24 44 24H48.5C49.3 24 50 24.7 50 25.5V43Z" fill="#111318"/>'
+    '<path d="M26.4 32 32 26.4 37.6 32 32 37.6Z" fill="#111318"/>'
+    '<circle cx="46.2" cy="17.8" r="2.9" fill="#FF4D1A"/>'
     "</svg>"
 )
 
-# Standalone 64x64 favicon SVG: dark ink rounded badge (#18181b) with subtle dark-tab
-# rim (#3f3f46) and crisp off-white (#fafafa) double-arch bridge glyph.
+# Standalone 64x64 favicon SVG: Porcelain Hardware (matte white ceramic squircle,
+# obsidian twin bridge brackets + central gem diamond, signal-orange LED dot).
 FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-    '<rect x="1" y="1" width="62" height="62" rx="14" fill="#18181b" stroke="#3f3f46" stroke-width="2"/>'
-    '<g fill="none" stroke="#fafafa" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round">'
-    '<path d="M18 46V32a14 14 0 0 1 28 0v14"/>'
-    '<path d="M14 46h36"/>'
-    '<path d="M26.5 46v-8a5.5 5.5 0 0 1 11 0v8"/>'
-    "</g></svg>"
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
+    "<defs>"
+    '<linearGradient id="t6" x2="0" y2="1"><stop stop-color="#fff"/><stop offset=".5" stop-color="#F6F7FA"/><stop offset="1" stop-color="#E7ECF2"/></linearGradient>'
+    '<linearGradient id="r6" x2="0" y2="1"><stop stop-color="#D3DCE7"/><stop offset="1" stop-color="#B3C0D2"/></linearGradient>'
+    '<linearGradient id="i6" x2="0" y2=".65"><stop stop-color="#fff" stop-opacity=".95"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>'
+    '<linearGradient id="j6" x2="0" y2="1"><stop stop-color="#242833"/><stop offset=".45" stop-color="#111318"/><stop offset="1" stop-color="#090A0D"/></linearGradient>'
+    '<linearGradient id="o6" x2="0" y2="1"><stop stop-color="#FF6330"/><stop offset=".5" stop-color="#FF4D1A"/><stop offset="1" stop-color="#D93608"/></linearGradient>'
+    "</defs>"
+    '<path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" fill="url(#t6)" stroke="url(#r6)" stroke-width="1.1"/>'
+    '<path d="M20.5 3.4H43.5C55.1 3.4 60.6 8.9 60.6 20.5V43.5C60.6 55.1 55.1 60.6 43.5 60.6H20.5C8.9 60.6 3.4 55.1 3.4 43.5V20.5C3.4 8.9 8.9 3.4 20.5 3.4Z" stroke="url(#i6)"/>'
+    '<path d="M14 21C14 17.1 17.1 14 21 14H38.5C39.3 14 40 14.7 40 15.5V20C40 20.8 39.3 21.5 38.5 21.5H25L21.5 25V38.5C21.5 39.3 20.8 40 20 40H15.5C14.7 40 14 39.3 14 38.5V21Z" fill="url(#j6)"/>'
+    '<path d="M50 43C50 46.9 46.9 50 43 50H25.5C24.7 50 24 49.3 24 48.5V44C24 43.2 24.7 42.5 25.5 42.5H39L42.5 39V25.5C42.5 24.7 43.2 24 44 24H48.5C49.3 24 50 24.7 50 25.5V43Z" fill="url(#j6)"/>'
+    '<path d="M26.4 32 32 26.4 37.6 32 32 37.6Z" fill="url(#j6)"/>'
+    '<path d="M20.5 14.7H38.5" stroke="#fff" opacity=".2" stroke-width=".85" stroke-linecap="round"/>'
+    '<circle cx="46.2" cy="17.8" r="2.9" fill="url(#o6)"/>'
+    "</svg>"
 )
 
 FAVICON_SVG_BYTES: bytes = FAVICON_SVG.encode("utf-8")
@@ -65,10 +79,36 @@ _PLACEHOLDER_HOSTS = ("your-host", "your-tailnet")
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
 
-# Base geometry parameters in canonical 64x64 space (matching FAVICON_SVG).
-_BG_RGB = (0x18, 0x18, 0x1B)
-_RIM_RGB = (0x3F, 0x3F, 0x46)
-_FG_RGB = (0xFA, 0xFA, 0xFA)
+# Base geometry parameters in canonical 64x64 space (matching Porcelain Hardware FAVICON_SVG).
+_TILE_TOP_RGB = (0xFF, 0xFF, 0xFF)
+_TILE_BOT_RGB = (0xE7, 0xEC, 0xF2)
+_RIM_TOP_RGB = (0xD3, 0xDC, 0xE7)
+_RIM_BOT_RGB = (0xB3, 0xC0, 0xD2)
+_INK_TOP_RGB = (0x24, 0x28, 0x33)
+_INK_BOT_RGB = (0x09, 0x0A, 0x0D)
+_DOT_TOP_RGB = (0xFF, 0x63, 0x30)
+_DOT_BOT_RGB = (0xD9, 0x36, 0x08)
+
+
+def _lerp_rgb(
+    c0: tuple[int, int, int], c1: tuple[int, int, int], t: float
+) -> tuple[float, float, float]:
+    clamped = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return (
+        c0[0] + (c1[0] - c0[0]) * clamped,
+        c0[1] + (c1[1] - c0[1]) * clamped,
+        c0[2] + (c1[2] - c0[2]) * clamped,
+    )
+
+
+def _sd_rect(px: float, py: float, x0: float, y0: float, x1: float, y1: float, radius: float) -> float:
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    hx = 0.5 * (x1 - x0)
+    hy = 0.5 * (y1 - y0)
+    qx = abs(px - cx) - (hx - radius)
+    qy = abs(py - cy) - (hy - radius)
+    return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - radius
 
 
 def _sd_rounded_box(px: float, py: float, half: float, radius: float) -> float:
@@ -79,22 +119,20 @@ def _sd_rounded_box(px: float, py: float, half: float, radius: float) -> float:
     return math.hypot(ox, oy) + min(max(qx, qy), 0.0) - radius
 
 
-def _sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
-    vx = bx - ax
-    vy = by - ay
-    wx = px - ax
-    wy = py - ay
-    denom = vx * vx + vy * vy
-    t = 0.0 if denom <= 0.0 else max(0.0, min(1.0, (wx * vx + wy * vy) / denom))
-    return math.hypot(wx - vx * t, wy - vy * t)
-
-
-def _sd_upper_semicircle(px: float, py: float, cx: float, cy: float, radius: float) -> float:
-    dx = px - cx
-    dy = py - cy
-    if dy <= 0.0:
-        return abs(math.hypot(dx, dy) - radius)
-    return min(math.hypot(px - (cx - radius), dy), math.hypot(px - (cx + radius), dy))
+def _sd_porcelain_l_bracket(px: float, py: float) -> float:
+    """Signed distance to upper-left Porcelain Hardware bracket (14..40, thickness 7.5, outer r=7, chamfered inner corner)."""
+    # Outer square 14..40 with outer rounded corner r=7 on top-left and small r=1.5 on bar tips
+    d_top = _sd_rect(px, py, 14.0, 14.0, 40.0, 21.5, 1.5)
+    d_left = _sd_rect(px, py, 14.0, 14.0, 21.5, 40.0, 1.5)
+    d_union = min(d_top, d_left)
+    # Round ONLY the outer top-left corner (14,14) to radius 7.0, keeping bar ends crisp r=1.5
+    d_outer_r7 = _sd_rect(px, py, 14.0, 14.0, 54.0, 54.0, 7.0)
+    d_shaped = max(d_union, d_outer_r7)
+    # Add subtle inner bevel triangle (21.5,21.5)-(25,21.5)-(21.5,25) via half-plane intersection
+    d_bevel_box = _sd_rect(px, py, 20.0, 20.0, 25.0, 25.0, 0.0)
+    d_diag = ((px - 21.5) + (py - 21.5) - 3.5) / math.sqrt(2.0)
+    d_inner_bevel = max(d_bevel_box, d_diag)
+    return min(d_shaped, d_inner_bevel)
 
 
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
@@ -104,55 +142,60 @@ def _png_chunk(tag: bytes, payload: bytes) -> bytes:
 
 
 def _render_brand_png(size: int) -> bytes:
-    """Deterministically rasterize FAVICON_SVG geometry into an RGBA PNG via analytic SDF AA."""
+    """Deterministically rasterize Porcelain Hardware FAVICON_SVG into an RGBA PNG via analytic SDF AA."""
     s = int(size)
     if s < 16 or s > 512:
         raise ValueError(f"Unsupported brand PNG size: {size}")
     px_per_unit = s / 64.0
     inv_scale = 64.0 / s
-    stroke_half = 2.2  # stroke-width 4.4 in 64x64 space
-    rim_half = 1.0  # stroke-width 2.0 centered on rect x=1..63 (half=31, rx=14)
-
-    bg_r, bg_g, bg_b = _BG_RGB
-    rim_r, rim_g, rim_b = _RIM_RGB
-    fg_r, fg_g, fg_b = _FG_RGB
+    rim_half = 0.6
 
     raw = bytearray()
     for iy in range(s):
         raw.append(0)  # PNG filter type 0 (None)
         uy = (iy + 0.5) * inv_scale
+        t_y = (uy - 2.0) / 60.0
+        tile_r, tile_g, tile_b = _lerp_rgb(_TILE_TOP_RGB, _TILE_BOT_RGB, t_y)
+        rim_r, rim_g, rim_b = _lerp_rgb(_RIM_TOP_RGB, _RIM_BOT_RGB, t_y)
+        t_ink = (uy - 14.0) / 36.0
+        ink_r, ink_g, ink_b = _lerp_rgb(_INK_TOP_RGB, _INK_BOT_RGB, t_ink)
+        t_dot = (uy - 14.9) / 5.8
+        dot_r, dot_g, dot_b = _lerp_rgb(_DOT_TOP_RGB, _DOT_BOT_RGB, t_dot)
         cy_box = uy - 32.0
+
         for ix in range(s):
             ux = (ix + 0.5) * inv_scale
-            d_box = _sd_rounded_box(ux - 32.0, cy_box, 31.0, 14.0)
-            # Outer fill extends to rim outer edge (d_box <= rim_half).
+            d_box = _sd_rounded_box(ux - 32.0, cy_box, 30.0, 14.5)
             tile_cov = max(0.0, min(1.0, 0.5 - (d_box - rim_half) * px_per_unit))
             if tile_cov <= 0.0:
                 raw.extend((0, 0, 0, 0))
                 continue
 
-            # Blend dark ink interior (#18181b) with subtle rim (#3f3f46) near border.
+            # Porcelain tile surface + metallic rim
             rim_dist = abs(d_box) - rim_half
             rim_cov = max(0.0, min(1.0, 0.5 - rim_dist * px_per_unit))
-            r = bg_r + (rim_r - bg_r) * rim_cov
-            g = bg_g + (rim_g - bg_g) * rim_cov
-            b = bg_b + (rim_b - bg_b) * rim_cov
+            r = tile_r + (rim_r - tile_r) * rim_cov
+            g = tile_g + (rim_g - tile_g) * rim_cov
+            b = tile_b + (rim_b - tile_b) * rim_cov
 
-            # Foreground double-arch bridge strokes (#fafafa).
-            d_fg = min(
-                _sd_segment(ux, uy, 18.0, 46.0, 18.0, 32.0),
-                _sd_segment(ux, uy, 46.0, 46.0, 46.0, 32.0),
-                _sd_upper_semicircle(ux, uy, 32.0, 32.0, 14.0),
-                _sd_segment(ux, uy, 14.0, 46.0, 50.0, 46.0),
-                _sd_segment(ux, uy, 26.5, 46.0, 26.5, 38.0),
-                _sd_segment(ux, uy, 37.5, 46.0, 37.5, 38.0),
-                _sd_upper_semicircle(ux, uy, 32.0, 38.0, 5.5),
-            ) - stroke_half
-            fg_cov = max(0.0, min(1.0, 0.5 - d_fg * px_per_unit))
-            if fg_cov > 0.0:
-                r = r + (fg_r - r) * fg_cov
-                g = g + (fg_g - g) * fg_cov
-                b = b + (fg_b - b) * fg_cov
+            # Obsidian twin brackets (upper-left + 180-deg rotated lower-right) + center diamond gem
+            d_l1 = _sd_porcelain_l_bracket(ux, uy)
+            d_l2 = _sd_porcelain_l_bracket(64.0 - ux, 64.0 - uy)
+            d_gem = (abs(ux - 32.0) + abs(uy - 32.0) - 5.6) / math.sqrt(2.0)
+            d_ink = min(d_l1, d_l2, d_gem)
+            ink_cov = max(0.0, min(1.0, 0.5 - d_ink * px_per_unit))
+            if ink_cov > 0.0:
+                r = r + (ink_r - r) * ink_cov
+                g = g + (ink_g - g) * ink_cov
+                b = b + (ink_b - b) * ink_cov
+
+            # Signal-orange LED dot at (46.2, 17.8), radius 2.9
+            d_dot = math.hypot(ux - 46.2, uy - 17.8) - 2.9
+            dot_cov = max(0.0, min(1.0, 0.5 - d_dot * px_per_unit))
+            if dot_cov > 0.0:
+                r = r + (dot_r - r) * dot_cov
+                g = g + (dot_g - g) * dot_cov
+                b = b + (dot_b - b) * dot_cov
 
             raw.append(int(round(r)))
             raw.append(int(round(g)))

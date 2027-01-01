@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GemBridge Collab Cockpit</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #f7f7f5);
+    --bg-card: var(--color-background-secondary, #ffffff);
+    --bg-sub: var(--color-background-tertiary, #f0efeb);
+    --fg: var(--color-text-primary, #1b1c1e);
+    --fg-2: var(--color-text-secondary, #5c616a);
+    --border: var(--color-border-primary, #dfddd6);
+    --ok-bg: var(--color-background-success, #e8f6ee);
+    --ok-fg: var(--color-text-success, #166534);
+    --ok-bd: var(--color-border-success, #a7e3be);
+    --warn-bg: var(--color-background-warning, #fef6e4);
+    --warn-fg: var(--color-text-warning, #92400e);
+    --warn-bd: var(--color-border-warning, #f6d38b);
+    --err-bg: var(--color-background-danger, #fdecec);
+    --err-fg: var(--color-text-danger, #991b1b);
+    --err-bd: var(--color-border-danger, #f5b8b8);
+    --info-bg: var(--color-background-info, #eaf2ff);
+    --info-fg: var(--color-text-info, #1d4ed8);
+    --info-bd: var(--color-border-info, #b7d2fe);
+    --font: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  [data-theme="dark"] {
+    --bg: var(--color-background-primary, #15171a);
+    --bg-card: var(--color-background-secondary, #1d2025);
+    --bg-sub: var(--color-background-tertiary, #252930);
+    --fg: var(--color-text-primary, #eef1f5);
+    --fg-2: var(--color-text-secondary, #9ea6b2);
+    --border: var(--color-border-primary, #303640);
+    --ok-bg: var(--color-background-success, #132c1f);
+    --ok-fg: var(--color-text-success, #6ee7a8);
+    --ok-bd: var(--color-border-success, #1e5b3a);
+    --warn-bg: var(--color-background-warning, #2e2412);
+    --warn-fg: var(--color-text-warning, #fbbf24);
+    --warn-bd: var(--color-border-warning, #614919);
+    --err-bg: var(--color-background-danger, #311719);
+    --err-fg: var(--color-text-danger, #fca5a5);
+    --err-bd: var(--color-border-danger, #6b2429);
+    --info-bg: var(--color-background-info, #14223a);
+    --info-fg: var(--color-text-info, #93c5fd);
+    --info-bd: var(--color-border-info, #1e3a6d);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .gb-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 960px;
+    margin: 0 auto;
+  }
+  .gb-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+  }
+  .gb-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .gb-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--ok-fg);
+    display: inline-block;
+  }
+  .gb-dot.is-off { background: var(--err-fg); }
+  .gb-head-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .gb-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-sub);
+    color: var(--fg);
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .gb-btn:hover { opacity: 0.9; }
+  .gb-btn:disabled { opacity: 0.5; cursor: default; }
+  .gb-btn-primary {
+    background: var(--info-fg);
+    color: #ffffff;
+    border-color: var(--info-fg);
+  }
+  .gb-select, .gb-input {
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .gb-quick {
+    display: flex;
+    gap: 6px;
+  }
+  .gb-quick .gb-input { flex: 1; min-width: 0; }
+  .gb-banner {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--warn-bd);
+    background: var(--warn-bg);
+    color: var(--warn-fg);
+    font-size: 12px;
+  }
+  .gb-banner.is-info {
+    border-color: var(--info-bd);
+    background: var(--info-bg);
+    color: var(--info-fg);
+  }
+  .gb-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .gb-tabs {
+    display: flex;
+    gap: 4px;
+  }
+  .gb-tab {
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--fg-2);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .gb-tab.is-active {
+    background: var(--fg);
+    color: var(--bg);
+    border-color: var(--fg);
+  }
+  .gb-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .gb-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-sub);
+    color: var(--fg-2);
+  }
+  .gb-chip.is-safe { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }
+  .gb-chip.is-caution { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }
+  .gb-chip.is-reject { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-bd); }
+  .gb-chip.is-info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-bd); }
+  .gb-mono { font-family: var(--mono); }
+  .gb-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .gb-card {
+    padding: 11px 12px;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .gb-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .gb-card-title {
+    font-weight: 700;
+    font-size: 13.5px;
+    color: var(--fg);
+  }
+  .gb-card-sub {
+    color: var(--fg-2);
+    font-size: 12px;
+    margin: 0;
+  }
+  .gb-judge-box {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-sub);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .gb-judge-box.is-safe { border-color: var(--ok-bd); }
+  .gb-judge-box.is-caution { border-color: var(--warn-bd); }
+  .gb-judge-box.is-reject { border-color: var(--err-bd); }
+  .gb-panel-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .gb-panel-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+  }
+  .gb-disagree {
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-bd);
+    color: var(--warn-fg);
+    font-size: 11.5px;
+  }
+  .gb-card-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .gb-empty {
+    padding: 20px;
+    text-align: center;
+    color: var(--fg-2);
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+  }
+  .gb-toast {
+    font-size: 12px;
+    color: var(--info-fg);
+    min-height: 16px;
+  }
+</style>
+</head>
+<body>
+<div class="gb-shell" id="app">
+  <header class="gb-head">
+    <div class="gb-brand">
+      <span class="gb-dot is-off" id="status-dot"></span>
+      <span>GemBridge Collab</span>
+      <span class="gb-chip gb-mono" id="port-chip">:8787</span>
+    </div>
+    <div class="gb-head-acts">
+      <select class="gb-select" id="panel-size-sel" aria-label="AI judge panel size">
+        <option value="1">1 Judge</option>
+        <option value="2">2 Judges</option>
+        <option value="3">3 Judges</option>
+      </select>
+      <button type="button" class="gb-btn" id="btn-refresh">Refresh</button>
+      <button type="button" class="gb-btn" id="btn-open-ui">Open /ui</button>
+    </div>
+  </header>
+
+  <form class="gb-quick" id="quick-form">
+    <input type="text" class="gb-input" id="quick-input" maxlength="1600" placeholder="Dispatch a safe-copy task to GemBridge Collab...">
+    <button type="submit" class="gb-btn gb-btn-primary" id="quick-submit">Run</button>
+  </form>
+
+  <div class="gb-banner" id="banner" hidden></div>
+
+  <div class="gb-meta-bar">
+    <div class="gb-tabs" role="tablist">
+      <button type="button" class="gb-tab is-active" data-filter="active">Active</button>
+      <button type="button" class="gb-tab" data-filter="all">All</button>
+      <button type="button" class="gb-tab" data-filter="merged">Merged</button>
+    </div>
+    <div class="gb-chips" id="summary-chips"></div>
+  </div>
+
+  <div class="gb-toast" id="toast" aria-live="polite"></div>
+  <div class="gb-list" id="task-list">
+    <div class="gb-empty">Connecting to GemBridge Collab...</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  let rpcSeq = 1;
+  const pending = new Map();
+  let hostCapabilities = {};
+  let currentFilter = "active";
+  let currentData = null;
+
+  function applyTheme(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      const root = document.documentElement;
+      Object.keys(vars).forEach(k => {
+        if (k.startsWith("--") && typeof vars[k] === "string") {
+          root.style.setProperty(k, vars[k]);
+        }
+      });
+    }
+  }
+
+  function sendNotification(method, params) {
+    try {
+      window.parent.postMessage({ jsonrpc: "2.0", method, params: params || {} }, "*");
+    } catch (e) {}
+  }
+
+  function sendRequest(method, params) {
+    const id = rpcSeq++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      try {
+        window.parent.postMessage({ jsonrpc: "2.0", id, method, params: params || {} }, "*");
+      } catch (e) {
+        pending.delete(id);
+        reject(e);
+      }
+      setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error("Host RPC timeout: " + method));
+        }
+      }, 120000);
+    });
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    if (el) el.textContent = msg || "";
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function reportSize() {
+    const h = Math.ceil(document.documentElement.scrollHeight || document.body.scrollHeight || 320);
+    sendNotification("ui/notifications/size-changed", { width: document.body.clientWidth || 420, height: h });
+  }
+
+  async function refreshData(filterOverride) {
+    if (filterOverride) currentFilter = filterOverride;
+    const btn = document.getElementById("btn-refresh");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await sendRequest("tools/call", {
+        name: "gembridge_cockpit",
+        arguments: { status: currentFilter }
+      });
+      if (res && res.structuredContent) {
+        renderSnapshot(res.structuredContent);
+      }
+    } catch (e) {
+      showToast("Refresh failed: " + (e && e.message ? e.message : String(e)));
+    } finally {
+      if (btn) btn.disabled = false;
+      reportSize();
+    }
+  }
+
+  async function runCockpitAction(args, busyMsg) {
+    showToast(busyMsg || "Running...");
+    try {
+      const res = await sendRequest("tools/call", {
+        name: "gembridge_cockpit_action",
+        arguments: args
+      });
+      if (res && res.isError) {
+        const msg = (res.content && res.content[0] && res.content[0].text) || "Action failed";
+        showToast(msg);
+      } else {
+        const msg = (res && res.content && res.content[0] && res.content[0].text) || "Done";
+        showToast(msg);
+        await refreshData();
+      }
+    } catch (e) {
+      showToast("Action error: " + (e && e.message ? e.message : String(e)));
+    }
+  }
+
+  function renderSnapshot(data) {
+    currentData = data || {};
+    const dot = document.getElementById("status-dot");
+    if (dot) dot.className = "gb-dot" + (data.gateway_online ? "" : " is-off");
+    const portChip = document.getElementById("port-chip");
+    if (portChip) portChip.textContent = ":" + (data.port || 8787);
+
+    const pSel = document.getElementById("panel-size-sel");
+    if (pSel && data.prefs && data.prefs.review_panel_size) {
+      pSel.value = String(Math.max(1, Math.min(3, Number(data.prefs.review_panel_size) || 1)));
+    }
+
+    const banner = document.getElementById("banner");
+    if (banner) {
+      if (!data.gateway_online) {
+        banner.hidden = false;
+        banner.className = "gb-banner";
+        banner.textContent = "GemBridge local gateway is offline. Run 'gembridge up' to enable live execution and Multi-Judge panel review.";
+      } else if (data.dirty && data.dirty.dirty_count > 0) {
+        banner.hidden = false;
+        banner.className = "gb-banner is-info";
+        banner.textContent = data.dirty.dirty_count + " uncommitted local file(s) will auto-sync into safe copies.";
+      } else {
+        banner.hidden = true;
+      }
+    }
+
+    const chips = document.getElementById("summary-chips");
+    if (chips) {
+      chips.textContent = "";
+      const c = data.counts || {};
+      chips.appendChild(el("span", "gb-chip", (c.total || 0) + " tasks"));
+      if (c.review > 0) chips.appendChild(el("span", "gb-chip is-info", c.review + " review"));
+      if (c.running > 0) chips.appendChild(el("span", "gb-chip is-caution", c.running + " running"));
+      chips.appendChild(el("span", "gb-chip", (c.installed_runners || 0) + " workers"));
+    }
+
+    document.querySelectorAll(".gb-tab").forEach(btn => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-filter") === currentFilter);
+    });
+
+    const list = document.getElementById("task-list");
+    if (!list) return;
+    list.textContent = "";
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    if (!tasks.length) {
+      list.appendChild(el("div", "gb-empty", "No tasks in this view. Type a request above to start an isolated safe-copy task."));
+      reportSize();
+      return;
+    }
+
+    const installedRunners = (data.runners || []).filter(r => r && r.installed).length;
+    const panelSize = Math.max(2, Math.min(3, Number((data.prefs && data.prefs.review_panel_size) || 2)));
+
+    tasks.forEach(tk => {
+      const card = el("article", "gb-card");
+
+      const top = el("div", "gb-card-top");
+      top.appendChild(el("div", "gb-card-title", tk.title || tk.task_id));
+      const metaChips = el("div", "gb-chips");
+      metaChips.appendChild(el("span", "gb-chip", tk.status || "queued"));
+      if (tk.agent) metaChips.appendChild(el("span", "gb-chip", tk.agent));
+      if (tk.changed_count > 0) {
+        metaChips.appendChild(el("span", "gb-chip gb-mono", tk.changed_count + " files (+" + (tk.total_additions || 0) + "/-" + (tk.total_deletions || 0) + ")"));
+      }
+      top.appendChild(metaChips);
+      card.appendChild(top);
+
+      if (tk.summary) {
+        card.appendChild(el("p", "gb-card-sub", tk.summary));
+      }
+
+      if (tk.ai_review) {
+        const rev = tk.ai_review;
+        const v = rev.verdict === "safe" ? "safe" : (rev.verdict === "reject" ? "reject" : "caution");
+        const jBox = el("div", "gb-judge-box is-" + v);
+
+        const jHead = el("div", "gb-chips");
+        jHead.appendChild(el("span", "gb-chip is-" + v, "Verdict: " + v));
+        if (rev.panel_size >= 2) {
+          jHead.appendChild(el("span", "gb-chip " + (rev.consensus === "unanimous" ? "is-safe" : "is-caution"), rev.consensus === "unanimous" ? ("Unanimous (" + rev.panel_size + ")") : ("Split (" + rev.panel_size + ")")));
+        }
+        if (rev.reviewer_label) {
+          jHead.appendChild(el("span", "gb-chip", rev.reviewer_label));
+        }
+        jBox.appendChild(jHead);
+
+        if (rev.headline) {
+          jBox.appendChild(el("div", "", rev.headline));
+        }
+        if (Array.isArray(rev.disagreements) && rev.disagreements.length) {
+          const dBox = el("div", "gb-disagree", "Disagreement: " + rev.disagreements.join(" | "));
+          jBox.appendChild(dBox);
+        }
+        if (Array.isArray(rev.panel) && rev.panel.length >= 2) {
+          const pRows = el("div", "gb-panel-rows");
+          rev.panel.forEach(m => {
+            const row = el("div", "gb-panel-row");
+            const left = el("span", "", (m.reviewer_label || m.reviewer || "Judge") + ": " + (m.error || m.headline || ""));
+            const mv = m.error ? "reject" : (m.verdict === "safe" ? "safe" : (m.verdict === "reject" ? "reject" : "caution"));
+            const right = el("span", "gb-chip is-" + mv, m.error ? "error" : mv);
+            row.appendChild(left);
+            row.appendChild(right);
+            pRows.appendChild(row);
+          });
+          jBox.appendChild(pRows);
+        }
+        card.appendChild(jBox);
+      }
+
+      if (data.gateway_online) {
+        const acts = el("div", "gb-card-acts");
+        if (tk.status === "pending_approval") {
+          const appBtn = el("button", "gb-btn gb-btn-primary", "Approve");
+          appBtn.type = "button";
+          appBtn.addEventListener("click", () => runCockpitAction({ op: "approve", task_id: tk.task_id }, "Approving task..."));
+          acts.appendChild(appBtn);
+        }
+        if (tk.changed_count > 0 && installedRunners >= 1) {
+          const judgeBtn = el("button", "gb-btn", installedRunners >= 2 ? ("Panel Review (" + Math.min(installedRunners, panelSize) + ")") : "AI Audit");
+          judgeBtn.type = "button";
+          judgeBtn.addEventListener("click", () => {
+            runCockpitAction(
+              {
+                op: "ai_review",
+                task_id: tk.task_id,
+                panel_size: installedRunners >= 2 ? Math.min(installedRunners, panelSize) : 1
+              },
+              "Running independent AI audit..."
+            );
+          });
+          acts.appendChild(judgeBtn);
+        }
+        if (acts.childNodes.length) card.appendChild(acts);
+      }
+
+      list.appendChild(card);
+    });
+    reportSize();
+  }
+
+  window.addEventListener("message", event => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+      const waiter = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) waiter.reject(new Error(msg.error.message || "RPC error"));
+      else waiter.resolve(msg.result);
+      return;
+    }
+
+    if (msg.method === "ping" && msg.id !== undefined) {
+      try {
+        window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+      } catch (e) {}
+      return;
+    }
+
+    if (msg.method === "ui/notifications/host-context-changed" && msg.params) {
+      applyTheme(msg.params);
+      return;
+    }
+
+    if (msg.method === "ui/notifications/tool-result" && msg.params) {
+      const sc = msg.params.structuredContent || (msg.params.result && msg.params.result.structuredContent);
+      if (sc) renderSnapshot(sc);
+      return;
+    }
+  });
+
+  document.getElementById("btn-refresh").addEventListener("click", () => refreshData());
+  document.getElementById("btn-open-ui").addEventListener("click", async () => {
+    const url = (currentData && currentData.ui_url) || "http://127.0.0.1:8787/ui";
+    if (hostCapabilities && hostCapabilities.openLinks) {
+      try {
+        await sendRequest("ui/open-link", { url });
+        return;
+      } catch (e) {}
+    }
+    showToast("Open in browser: " + url);
+  });
+
+  document.getElementById("panel-size-sel").addEventListener("change", ev => {
+    const sz = Math.max(1, Math.min(3, Number(ev.target.value) || 1));
+    runCockpitAction({ op: "save_panel_size", panel_size: sz }, "Saving panel size...");
+  });
+
+  document.getElementById("quick-form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    const inp = document.getElementById("quick-input");
+    const prompt = (inp && inp.value.trim()) || "";
+    if (!prompt) return;
+    inp.value = "";
+    await runCockpitAction({ op: "quick_dispatch", prompt }, "Dispatching task to safe copy...");
+  });
+
+  document.querySelectorAll(".gb-tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-filter") || "active";
+      refreshData(next);
+    });
+  });
+
+  async function init() {
+    try {
+      const res = await sendRequest("ui/initialize", {
+        appInfo: { name: "GemBridge Collab", version: "1.0.0" },
+        appCapabilities: {},
+        protocolVersion: "2026-01-26"
+      });
+      if (res && res.hostCapabilities) hostCapabilities = res.hostCapabilities;
+      if (res && res.hostContext) applyTheme(res.hostContext);
+      sendNotification("ui/notifications/initialized", {});
+      if (!currentData) {
+        await refreshData("active");
+      }
+    } catch (e) {
+      showToast("Standalone preview mode (" + (e && e.message ? e.message : "no host") + ")");
+    }
+  }
+
+  if (typeof ResizeObserver === "function") {
+    try {
+      new ResizeObserver(() => reportSize()).observe(document.body);
+    } catch (e) {}
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

@@ -912,6 +912,8 @@ async def handle_collab_posts_create(ctx: GatewayContext, request: Request) -> J
                 )
                 if should_judge_inline:
                     pref_rev = str(prefs.get("default_reviewer") or "")
+                    pref_revs = tuple(prefs.get("default_reviewers") or ())
+                    pref_ps = max(1, min(4, int(prefs.get("review_panel_size") or 1)))
                     for tk_r in res.get("tasks") or []:
                         if tk_r.get("status") == "review" and int(tk_r.get("changed_count") or 0) > 0:
                             if runner.schedule_ai_review_async(
@@ -919,6 +921,8 @@ async def handle_collab_posts_create(ctx: GatewayContext, request: Request) -> J
                                 home_dir=ctx.home_dir,
                                 task_id=str(tk_r["task_id"]),
                                 preferred_reviewer=pref_rev,
+                                preferred_reviewers=pref_revs,
+                                panel_size=pref_ps,
                             ):
                                 judge_scheduled_ids.append(str(tk_r["task_id"]))
                 res["auto_started"] = started_ids
@@ -1001,6 +1005,8 @@ async def handle_collab_posts_create(ctx: GatewayContext, request: Request) -> J
                         home_dir=ctx.home_dir,
                         task_id=tid,
                         preferred_reviewer=str(prefs_sub.get("default_reviewer") or ""),
+                        preferred_reviewers=tuple(prefs_sub.get("default_reviewers") or ()),
+                        panel_size=max(1, min(4, int(prefs_sub.get("review_panel_size") or 1))),
                     )
                 audit_event(ctx, ip, "POST", "/v1/collab/posts", 200, {"dag_op": "dag_submit", "task_id": tid, "has_changes": bool(raw_changes)})
                 _notify_ui_collab(ctx)
@@ -1050,6 +1056,13 @@ async def handle_collab_posts_create(ctx: GatewayContext, request: Request) -> J
             200,
             {"seq": res.get("seq"), "thread_id": thread_id, "kind": kind, "author": caller.author},
         )
+        _notify_ui_collab(ctx)
+        try:
+            from .. import collab_runner as collab_runner_mod
+
+            collab_runner_mod.maybe_trigger_board_auto_reply(ctx, res.get("post"))
+        except Exception:
+            pass
         return JSONResponse(res)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e))

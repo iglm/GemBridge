@@ -1,4 +1,10 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/logo.png?v=0.14.1" alt="GemBridge Logo" width="88" height="88" />
+
 # GemBridge
+
+**通过 HTTPS 将云端网页 AI（Gemini 网页端、Claude 网页端、Meta Muse）与本机编程智能体安全互联：仅 2 个核心依赖、改前自动快照、60fps 可拖拽星图 `/ui` 控制台。**
 
 [![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
@@ -8,9 +14,15 @@
 
 [English](https://github.com/mingzi206-gh/GemBridge/blob/main/README.md) | **简体中文** | [繁體中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh-TW.md) | [日本語](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ja.md) | [Español](https://github.com/mingzi206-gh/GemBridge/blob/main/README_es.md) | [한국어](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ko.md) | [安全策略](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [更新日志](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 
-GemBridge 让 **Gemini 网页端**、**Claude 网页端**、**Meta Muse** 等云端 AI 通过 HTTPS 安全读写并测试你本机的代码仓库，还能与本地编程智能体无损接力。它基于 Python 3.11+（仅 2 个核心依赖），内置改前自动快照、一键回滚与本机控制面板 `http://127.0.0.1:8787/ui`。
+<br/>
 
-![GemBridge 实机演示：6 语控制面板、2 分钟配对码、权限热切换、本地与在线 MCP 聚合及联邦、自动快照 Diff 与一键回滚](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
+<img src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif?v=0.14.1" alt="GemBridge v0.14 实机演示：60fps 可拖拽轨道星图拓扑、5 工具本地 IDE Stdio MCP 桥、2 分钟 OAuth 配对与零泄露重连替换、统一 MCP Hub 与自动快照 Diff 回滚" width="100%" />
+
+<sub>基于 Python 3.11+（仅 <code>starlette</code>、<code>uvicorn</code> 2 个核心依赖），内置 6 语本机回环控制面板 <code>http://127.0.0.1:8787/ui</code>。</sub>
+
+</div>
+
+---
 
 ## 快速开始
 
@@ -34,12 +46,12 @@ uvx gembridge up
 
 ## 核心特性
 
-- **安全副本协作工作台与独立 AI 交叉盲审**：从 `/ui` 或 **Gemini / Claude 网页端**（`collab_board(action='dag_plan')`）向独立 Git 安全副本派单，支持 **Claude Code、Codex、Gemini CLI、Antigravity、OpenCode** 或零 CLI 内联补丁施工，再由另一独立 AI 交叉审码给出大白话结论后一键合并。
-- **原生远程 MCP（`/mcp`）与 OAuth 2.1**：基于 Streamable HTTP，通过 Tailscale Funnel、`cloudflared` 或自建 HTTPS 代理直连 Gemini 网页端、Claude 网页端与 Meta Muse，支持 2 分钟一次性配对码与 PKCE。
-- **纯本机回环控制面板（`/ui`）**：本地 6 语控制面板对任何经由公网代理或隧道的请求一律返回 `404`，无头 Linux 可按需开启带私网白名单与 Token 登录的 `--ui-lan`。
+- **可拖拽轨道星图拓扑（`/ui`）**：以 `GemBridge Hub` 为中心同屏可视化所有已连接的云端网页客户端（**Gemini 网页端**、**Claude 网页端**、**Meta Muse**）与本机 IDE，支持 60fps 自由拖拽排布持久化、`collab_board` 方向流向点亮、超 24h 僵尸授权自动隐藏及球体详情卡直连 **重连替换 / 别名 / 吊销**。
+- **精简 5 工具本地 IDE Stdio MCP 桥（`gembridge mcp setup`）**：一条零明文密钥命令即可将 **Antigravity、Cursor、Codex CLI、Claude Code、VS Code 或 OpenCode** 接入本机网关（默认 `--preset ide` 仅暴露 `gembridge_status`、`gembridge_control`、`gembridge_dispatch`、`collab_board`、`memory_manage`，零云端 Schema 负担），支持开放式只读调研与多方审查派发（实验性协作板自动回复中继默认关闭且具 4 道 Fail-Closed 护栏）。
+- **原生远程 MCP（`/mcp`）与 OAuth 2.1 零泄露重连替换**：基于 Streamable HTTP，通过 Tailscale Funnel、`cloudflared` 或自建 HTTPS 代理直连云端客户端；支持 2 分钟一次性配对码、PKCE S256、公网 `/oauth/authorize` 零枚举同名自动替换与本机 `/ui` 一键槽位替换配对码。
+- **纯本机回环控制面板（`/ui`）**：本地 6 语控制面板配备可折叠左侧导航栏，对任何经由公网代理或隧道的请求一律返回 `404`，无头 Linux 可按需开启带私网白名单与 Token 登录的 `--ui-lan`。
 - **三档权限、自动快照与凭据脱敏**：支持在 `/ui` 热切换 `power` / `standard` / `readonly` 或走 `/mcp/ro`，改前自动快照、支持一键 Diff 回滚与 32 类凭据脱敏。
-- **统一 MCP Hub 与纯路由模式**：聚合本地 `stdio` 与远程 HTTP MCP（含多机联邦及一键免工作区纯 Hub 路由模式），支持 `direct`/`catalog` 分流、1-RTT 批量串行调用与 SWR 缓存刷新。
-- **Gemini 网页端增强**：内置 1-RTT 视觉回读及 `ImageContent` 视觉/系统离线 OCR 兜底、渐进式项目规则与技能加载，以及 SQLite FTS5 持久记忆。
+- **统一 MCP Hub、纯路由模式与隔离安全副本**：聚合本地 `stdio` 与远程 HTTP MCP（含多机联邦及一键免工作区纯 Hub 路由模式），支持 `direct`/`catalog` 分流、1-RTT 批量串行调用、SWR 缓存刷新、隔离 Git 安全副本与多裁判并行盲审。
 
 <details>
 <summary><strong>已经在用 Gemini 桌面客户端或 GitHub 网页集成？为什么还需要 GemBridge？</strong></summary>

@@ -233,6 +233,7 @@ class TestLocaleFilesAndPackaging(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )

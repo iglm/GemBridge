@@ -520,6 +520,7 @@ class GatewayContext:
     protect_subdir_governance: bool = False
     allow_setup_ui: bool = False
     ui_allow_lan: bool = False
+    check_updates: bool = True
     ui_allowed_cidrs: tuple[Any, ...] = ()
     ui_allowed_hosts: tuple[str, ...] = ()
     search_engine_pref: str = "auto"
@@ -596,6 +597,10 @@ class GatewayContext:
     _metrics_closed: bool = field(default=False, repr=False)
     _metrics_stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _metrics_thread: Any = field(default=None, repr=False)
+    _local_mcp_clients_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _local_mcp_clients: collections.OrderedDict[str, dict[str, Any]] = field(
+        default_factory=collections.OrderedDict, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not self._home_dir_canon_key:
@@ -722,6 +727,54 @@ class GatewayContext:
             if stop:
                 self._metrics_closed = True
                 self._metrics_flushing = False
+
+    def record_local_mcp_client(
+        self,
+        *,
+        client_id: str,
+        name: str,
+        transport: str = "http",
+        endpoint: str = "/mcp",
+        method: str = "",
+    ) -> None:
+        clean_name = "".join(ch for ch in " ".join(str(name or "").split()) if ord(ch) >= 32 and ord(ch) != 127).strip()[:64]
+        if not clean_name:
+            clean_name = "Local MCP"
+        slug = re.sub(r"[^a-z0-9._-]+", "-", clean_name.lower()).strip("-")[:48] or "local-mcp"
+        raw_cid = str(client_id or "").strip().lower()
+        clean_cid = re.sub(r"[^a-z0-9:._-]+", "-", raw_cid).strip("-")[:64] if raw_cid else f"local:{slug}"
+        clean_transport = "stdio" if str(transport or "").strip().lower() == "stdio" else "http"
+        clean_ep = "/mcp/ro" if str(endpoint or "").strip() == "/mcp/ro" else "/mcp"
+        clean_method = str(method or "").strip()[:48]
+        now_ts = int(time.time())
+        with self._local_mcp_clients_lock:
+            prev = self._local_mcp_clients.get(clean_cid)
+            prev_cnt = int(prev.get("call_count") or 0) if isinstance(prev, dict) else 0
+            first_seen = int(prev.get("first_seen_at") or now_ts) if isinstance(prev, dict) else now_ts
+            self._local_mcp_clients[clean_cid] = {
+                "id": clean_cid,
+                "name": clean_name,
+                "transport": clean_transport,
+                "endpoint": clean_ep,
+                "last_method": clean_method,
+                "first_seen_at": first_seen,
+                "last_seen_at": now_ts,
+                "call_count": prev_cnt + 1,
+            }
+            self._local_mcp_clients.move_to_end(clean_cid)
+            while len(self._local_mcp_clients) > 16:
+                self._local_mcp_clients.popitem(last=False)
+
+    def list_recent_local_clients(self, *, max_age_sec: int = 86400) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - max(60, int(max_age_sec))
+        with self._local_mcp_clients_lock:
+            items = [
+                dict(entry)
+                for entry in self._local_mcp_clients.values()
+                if int(entry.get("last_seen_at") or 0) >= cutoff
+            ]
+        items.sort(key=lambda x: int(x.get("last_seen_at") or 0), reverse=True)
+        return items
 
     def get_mcp_metrics_snapshot(self) -> dict[str, int]:
         with self.mcp_metrics_lock:
@@ -1588,6 +1641,17 @@ def init_context(
     protect_subdir_governance = _get_bool("TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE", False)
     allow_setup_ui = _get_bool("TASK_GATEWAY_ALLOW_SETUP_UI", False)
     ui_allow_lan = _get_bool("TASK_GATEWAY_UI_ALLOW_LAN", False)
+    check_updates = _get_bool("TASK_GATEWAY_CHECK_UPDATES", True)
+    oauth_refresh_reuse = _get_bool("TASK_GATEWAY_OAUTH_REFRESH_REUSE", False)
+    raw_oauth_grace = get_setting("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip()
+    oauth_refresh_grace_sec: float | None = None
+    if raw_oauth_grace:
+        try:
+            oauth_refresh_grace_sec = max(0.0, min(300.0, float(raw_oauth_grace)))
+        except ValueError:
+            oauth_refresh_grace_sec = None
+    if oauth_refresh_grace_sec is None:
+        oauth_refresh_grace_sec = 90.0 if oauth_refresh_reuse else 30.0
     raw_bind_host = get_setting("TASK_GATEWAY_BIND_HOST", "")
     if raw_bind_host:
         bind_host = cfg.validate_bind_host(raw_bind_host)
@@ -1745,7 +1809,12 @@ def init_context(
     )
     for rej in extra_path_rejected:
         main_log.warning("TASK_GATEWAY_EXTRA_PATH rejected entry: %s", rej)
-    oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
+    oauth_store = mcp_server.OAuthStore(
+        oauth_db,
+        runtime.get_api_token(),
+        refresh_grace_sec=oauth_refresh_grace_sec,
+        refresh_reuse=oauth_refresh_reuse,
+    )
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 
     ctx = GatewayContext(
@@ -1781,6 +1850,7 @@ def init_context(
         protect_subdir_governance=protect_subdir_governance,
         allow_setup_ui=allow_setup_ui,
         ui_allow_lan=ui_allow_lan,
+        check_updates=check_updates,
         ui_allowed_cidrs=ui_allowed_cidrs,
         ui_allowed_hosts=ui_allowed_hosts,
         search_engine_pref=search_engine_pref,

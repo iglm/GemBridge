@@ -12,6 +12,7 @@ from collections.abc import Sequence
 import csv
 import io
 import ipaddress
+import json
 import locale
 import os
 from pathlib import Path
@@ -186,6 +187,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_VISION_MODEL",
         "TASK_GATEWAY_VISION_API_KEY",
         "TASK_GATEWAY_VISION_AUTO",
+        "TASK_GATEWAY_CHECK_UPDATES",
     }
 )
 
@@ -662,6 +664,15 @@ def get_hub_only(env_map: dict[str, str] | None = None, *, home: Path | None = N
     return _get_bool_flag("TASK_GATEWAY_HUB_ONLY", env_map=env_map, home=home, default=False)
 
 
+def get_check_updates(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when non-intrusive PyPI version checks (TASK_GATEWAY_CHECK_UPDATES) are enabled.
+
+    GemBridge NEVER auto-downloads or auto-executes updates; disabling this flag ensures
+    the local UI performs zero outbound version checks (for air-gapped / strict offline setups).
+    """
+    return _get_bool_flag("TASK_GATEWAY_CHECK_UPDATES", env_map=env_map, home=home, default=True)
+
+
 def get_hub_empty_workspace_dir(home: Path) -> Path:
     """Return the dedicated empty sandbox directory path inside `home` (never `home` itself)."""
     return Path(home).expanduser().resolve(strict=False) / HUB_EMPTY_WORKSPACE_DIRNAME
@@ -721,6 +732,7 @@ WORKSTATION_SKILL_PRESETS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("claude", "~/.claude/skills", (".claude", "skills")),
     ("gemini", "~/.gemini/skills", (".gemini", "skills")),
     ("gemini_config", "~/.gemini/config/skills", (".gemini", "config", "skills")),
+    ("gemini_plugins", "~/.gemini/config/plugins/*/skills", (".gemini", "config", "plugins")),
     ("cursor", "~/.cursor/skills", (".cursor", "skills")),
 )
 _WORKSTATION_SKILL_PRESET_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -851,13 +863,62 @@ def format_semicolon_list(items: tuple[str, ...] | list[str]) -> str:
     return ";".join(str(x).strip() for x in items if str(x).strip())
 
 
-def detect_workstation_skill_presets() -> list[dict[str, Any]]:
+def load_antigravity_disabled_plugins(user_home: Path | None = None) -> frozenset[str]:
+    """Read disabled plugin folder names from `~/.gemini/config/config.json` without reading secrets."""
+    try:
+        home = (user_home or Path.home()).expanduser().resolve()
+    except (RuntimeError, OSError):
+        return frozenset()
+    cfg_path = home / ".gemini" / "config" / "config.json"
+    try:
+        if not os.path.lexists(cfg_path) or is_link_or_junction(cfg_path) or not cfg_path.is_file():
+            return frozenset()
+        raw = cfg_path.read_bytes()[: 256 * 1024]
+        doc = json.loads(raw.decode("utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return frozenset()
+    if not isinstance(doc, dict):
+        return frozenset()
+    plugins_obj = doc.get("plugins")
+    if not isinstance(plugins_obj, dict):
+        return frozenset()
+    disabled: set[str] = set()
+    for name, val in plugins_obj.items():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if isinstance(val, dict) and (val.get("enabled") is False or val.get("disabled") is True):
+            disabled.add(name.strip().lower())
+    return frozenset(disabled)
+
+
+def is_antigravity_plugin_disabled(plugin_dir: Path, disabled_names: frozenset[str] | set[str]) -> bool:
+    """Return True if an Antigravity plugin directory is symlinked or explicitly disabled."""
+    try:
+        if not os.path.lexists(plugin_dir) or is_link_or_junction(plugin_dir) or not plugin_dir.is_dir():
+            return True
+    except OSError:
+        return True
+    if plugin_dir.name.strip().lower() in disabled_names:
+        return True
+    manifest = plugin_dir / "plugin.json"
+    try:
+        if os.path.lexists(manifest) and not is_link_or_junction(manifest) and manifest.is_file():
+            doc = json.loads(manifest.read_bytes()[: 64 * 1024].decode("utf-8", errors="replace"))
+            if isinstance(doc, dict) and (doc.get("disabled") is True or doc.get("enabled") is False):
+                return True
+    except (OSError, json.JSONDecodeError):
+        pass
+    return False
+
+
+def detect_workstation_skill_presets(user_home: Path | None = None) -> list[dict[str, Any]]:
     """Probe standard workstation skill directories (1-level dir count, zero file reads) for `/ui` presets."""
     out: list[dict[str, Any]] = []
     try:
-        home = Path.home()
+        home = (user_home or Path.home()).expanduser().resolve()
     except (RuntimeError, OSError):
         return out
+    disabled_plugins = load_antigravity_disabled_plugins(home)
     for key, display_path, parts in WORKSTATION_SKILL_PRESETS:
         target = home.joinpath(*parts)
         exists = False
@@ -865,13 +926,37 @@ def detect_workstation_skill_presets() -> list[dict[str, Any]]:
         try:
             if os.path.lexists(target) and not is_link_or_junction(target) and target.is_dir():
                 exists = True
-                with os.scandir(target) as it:
-                    for idx, ent in enumerate(it):
-                        if idx >= 256:
-                            break
-                        if not ent.is_symlink() and ent.is_dir(follow_symlinks=False):
-                            if os.path.lexists(os.path.join(ent.path, "SKILL.md")):
+                if key == "gemini_plugins":
+                    with os.scandir(target) as pit:
+                        for pidx, pent in enumerate(pit):
+                            if pidx >= 128:
+                                break
+                            if pent.is_symlink() or not pent.is_dir(follow_symlinks=False):
+                                continue
+                            pdir = Path(pent.path)
+                            if is_antigravity_plugin_disabled(pdir, disabled_plugins):
+                                continue
+                            sdir = pdir / "skills"
+                            if not os.path.lexists(sdir) or is_link_or_junction(sdir) or not sdir.is_dir():
+                                continue
+                            direct_md = sdir / "SKILL.md"
+                            if os.path.lexists(direct_md) and not is_link_or_junction(direct_md):
                                 skill_count += 1
+                            with os.scandir(sdir) as sit:
+                                for sidx, sent in enumerate(sit):
+                                    if sidx >= 64:
+                                        break
+                                    if not sent.is_symlink() and sent.is_dir(follow_symlinks=False):
+                                        if os.path.lexists(os.path.join(sent.path, "SKILL.md")):
+                                            skill_count += 1
+                else:
+                    with os.scandir(target) as it:
+                        for idx, ent in enumerate(it):
+                            if idx >= 256:
+                                break
+                            if not ent.is_symlink() and ent.is_dir(follow_symlinks=False):
+                                if os.path.lexists(os.path.join(ent.path, "SKILL.md")):
+                                    skill_count += 1
         except OSError:
             exists = False
             skill_count = 0

@@ -717,20 +717,20 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
                 self.assertNotIn("diff.external=", diff_argv)
                 self.assertIn("--no-ext-diff", diff_argv)
                 self.assertIn("--no-textconv", diff_argv)
-                res_diff = subprocess.run(diff_argv, cwd=str(ws), capture_output=True, text=True, timeout=15)
+                res_diff = subprocess.run(diff_argv, cwd=str(ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                 self.assertEqual(res_diff.returncode, 0, f"git diff failed: {res_diff.stderr}")
                 self.assertIn("+x = 2", res_diff.stdout)
 
                 show_argv, _, _ = exec_policy._build_git_argv(ctx, ["show", "--stat", "HEAD"], ws)
                 self.assertIn("--no-ext-diff", show_argv)
                 self.assertIn("--no-textconv", show_argv)
-                res_show = subprocess.run(show_argv, cwd=str(ws), capture_output=True, text=True, timeout=15)
+                res_show = subprocess.run(show_argv, cwd=str(ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                 self.assertEqual(res_show.returncode, 0, f"git show failed: {res_show.stderr}")
 
                 log_argv, _, _ = exec_policy._build_git_argv(ctx, ["log", "-n", "1"], ws)
                 self.assertIn("--no-ext-diff", log_argv)
                 self.assertIn("--no-textconv", log_argv)
-                res_log = subprocess.run(log_argv, cwd=str(ws), capture_output=True, text=True, timeout=15)
+                res_log = subprocess.run(log_argv, cwd=str(ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                 self.assertEqual(res_log.returncode, 0, f"git log failed: {res_log.stderr}")
 
                 # 2) Safe .env.example templates & modern source extensions allowed; real secrets stay blocked

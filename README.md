@@ -1,7 +1,8 @@
 <p align="center"><img src="assets/readme-hero.svg" alt="GemBridge — Lucas Mateo Tabares Franco" width="100%"></p>
 
-<p align="center"><strong>Fork de Lucas Mateo Tabares Franco</strong> · Proyecto original: <a href="https://github.com/mingzi206-gh/GemBridge">mingzi206-gh/GemBridge</a> · Rama <code>casa</code>: integración de la casa</p>
+<p align="center"><strong>Fork de Lucas Mateo Tabares Franco</strong> · Proyecto original: <a href="https://github.com/mingzi206-gh/GemBridge">mingzi206-gh/GemBridge</a></p>
 
+**Bridge cloud AI web clients (Gemini Web, Claude Web, Meta Muse) and local coding agents safely over HTTPS: 2 Python deps, auto snapshots, and a 60fps orbital `/ui` console.**
 
 [![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/iglm/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/iglm/GemBridge/actions/workflows/ci.yml)
@@ -11,9 +12,11 @@
 
 **English** | [简体中文](https://github.com/iglm/GemBridge/blob/main/README_zh.md) | [繁體中文](https://github.com/iglm/GemBridge/blob/main/README_zh-TW.md) | [日本語](https://github.com/iglm/GemBridge/blob/main/README_ja.md) | [Español](https://github.com/iglm/GemBridge/blob/main/README_es.md) | [한국어](https://github.com/iglm/GemBridge/blob/main/README_ko.md) | [Security Policy](https://github.com/iglm/GemBridge/blob/main/SECURITY.md) | [Changelog](https://github.com/iglm/GemBridge/blob/main/CHANGELOG.md)
 
-GemBridge lets cloud AI web clients like **Gemini Web**, **Claude Web**, and **Meta Muse** read, edit, and test your local repositories safely over HTTPS, and hand off seamlessly with local coding agents. It runs on Python 3.11+ with two core dependencies, automatic file snapshots with 1-click rollback, and a local control console at `http://127.0.0.1:8787/ui`.
+<br/>
 
-![GemBridge Demo: 6-language /ui, 2-min OAuth pairing code, live permission hot-switch, unified Local + Remote HTTP MCP Hub, and snapshot diff rollback](https://raw.githubusercontent.com/iglm/GemBridge/main/assets/demo.gif)
+<img src="assets/demo.gif" alt="GemBridge v0.14 Demo" width="100%" />
+
+<sub>Runs locally on Python 3.11+ with two core dependencies (<code>starlette</code>, <code>uvicorn</code>) and a 6-language loopback control console at <code>http://127.0.0.1:8787/ui</code>.</sub>
 
 ## Quickstart
 
@@ -37,12 +40,12 @@ Need read-only audit mode? Run `uvx gembridge up --workspace /path/to/code --rea
 
 ## Why GemBridge
 
-- **Isolated-Worktree Collab Cockpit & Independent AI Cross-Review**: Dispatch tasks from `/ui` or **Gemini / Claude Web** (`collab_board(action='dag_plan')`) into isolated Git safe copies via **Claude Code, Codex, Gemini CLI, Antigravity, OpenCode**, or inline patches; an independent peer AI cross-reviews the diff and gives a plain-language merge verdict before 1-click merge.
-- **Native Remote MCP (`/mcp`) & OAuth 2.1**: Streamable HTTP for Gemini Web, Claude Web, and Meta Muse via Tailscale Funnel, `cloudflared`, or custom HTTPS proxies, protected by 2-min one-time pairing codes and PKCE.
-- **Loopback-Only Console (`/ui`)**: Local 6-language control panel returns `404` on any proxy request, with opt-in token-gated `--ui-lan` mode for headless Linux.
+- **Draggable Orbital Multi-Client Topology (`/ui`)**: Visualize connected cloud web clients (**Gemini Web**, **Claude Web**, **Meta Muse**) and local IDEs around the central `GemBridge Hub` orb with 60fps drag-and-drop layout persistence, live directional `collab_board` flow arrows, automatic zombie-grant filtering, and inline **Replace / Alias / Revoke** controls.
+- **Focused 5-Tool Local IDE Stdio MCP Bridge (`gembridge mcp setup`)**: Connect **Antigravity, Cursor, Codex CLI, Claude Code, VS Code, or OpenCode** in one zero-secret command (`--preset ide`: `gembridge_status`, `gembridge_control`, `gembridge_dispatch`, `collab_board`, `memory_manage`) with zero cloud schema bloat and provider-neutral read-only research/review dispatch (`collab_workers.json` or local CLIs; opt-in fail-closed board auto-reply relay is OFF by default).
+- **Native Remote MCP (`/mcp`) & Zero-Leak OAuth 2.1 Replace**: Streamable HTTP via Tailscale Funnel, `cloudflared`, or custom HTTPS proxies, protected by 2-min one-time pairing codes, PKCE S256, zero-enumeration `/oauth/authorize` same-alias auto-replacement, and 1-click loopback slot-targeted reconnect codes.
+- **Loopback-Only Console (`/ui`)**: Local 6-language control panel with collapsible sidebar returns `404` on any proxy request, with opt-in token-gated `--ui-lan` mode for headless Linux.
 - **Profiles, Snapshots & Redaction**: Live-switch `power`, `standard`, and `readonly` profiles or `/mcp/ro`, backed by pre-mutation snapshots, 1-click diff rollback, and 32-pattern secret redaction.
-- **Unified MCP Hub & Pure Router Mode**: Aggregate local `stdio` servers and remote HTTP MCPs (plus multi-device federation and 1-click folderless Hub-only routing) with `direct`/`catalog` modes, 1-RTT batch calls, and SWR refresh.
-- **Gemini Web Extras**: Built-in 1-RTT visual readback and vision/OS OCR fallback for stripped `ImageContent`, progressive rules/skills loading, and persistent SQLite FTS5 memory.
+- **Unified MCP Hub, Pure Router & Isolated Worktrees**: Aggregate local `stdio` servers and remote HTTP MCPs (plus multi-device federation and 1-click folderless Hub-only routing) with `direct`/`catalog` modes, 1-RTT batch calls, SWR refresh, isolated Git safe copies, and multi-judge parallel cross-review.
 
 <details>
 <summary><strong>Already using Gemini Desktop App or GitHub Web integration? Why GemBridge?</strong></summary>

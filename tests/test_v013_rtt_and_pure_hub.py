@@ -101,7 +101,7 @@ def _git_init_commit(repo_dir: Path, filename: str = "app.py", content: str = "x
         cwd=str(repo_dir),
         check=True,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         env=env,
     )
     return proc.stdout.strip()
@@ -1112,7 +1112,7 @@ class TestV013RttAndPureHub(unittest.TestCase):
                 cwd=str(REPO_ROOT),
                 env=env,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=30,
                 check=False,
             )
@@ -1161,7 +1161,7 @@ class TestV013RttAndPureHub(unittest.TestCase):
                 cwd=str(REPO_ROOT),
                 env=env,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=30,
                 check=False,
             )
@@ -1192,7 +1192,7 @@ class TestV013RttAndPureHub(unittest.TestCase):
                 cwd=str(REPO_ROOT),
                 env=env,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=30,
                 check=False,
             )

@@ -620,6 +620,12 @@ class StdioTransport:
         self._ensure_reaper_running()
 
         # MCP handshake: initialize -> notifications/initialized
+        # Package-runner cold starts (npx / uvx) on Windows often need >20s on first fetch;
+        # extend the default 20s budget to 35s without overriding explicit custom timeouts.
+        cmd_stem = Path(str(cfg.get("command") or "")).name.lower()
+        init_budget = float(timeout_sec)
+        if init_budget == 20.0 and cmd_stem in ("npx", "npx.cmd", "npx.exe", "uvx", "uvx.exe"):
+            init_budget = 35.0
         try:
             init_resp = await self.send_rpc(
                 rt,
@@ -630,7 +636,7 @@ class StdioTransport:
                     "capabilities": {"roots": {"listChanged": False}},
                     "clientInfo": {"name": HUB_CLIENT_NAME, "version": HUB_CLIENT_VERSION},
                 },
-                timeout_sec=timeout_sec,
+                timeout_sec=init_budget,
             )
             if "error" in init_resp:
                 err_obj = init_resp["error"]
